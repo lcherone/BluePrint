@@ -1,0 +1,35 @@
+# Agent-suggested next steps
+
+## Product intent
+
+Blueprint's development session can report relevant opportunities as it works in a project, including real usability findings, technical defects, tests or product ideas. Recommendations should help the user continue the project naturally from the main conversation. The existing development session, checklist, workbook and task review remain the underlying workflow.
+
+## Current workflow
+
+- A completed agent message can report a recommendation with a short stable title, priority, scope category, concrete reason or observed evidence, and proposed action. Both ordinary development and improvement passes can report findings. No separate inference request is required.
+- Blueprint retains the recommendation in the selected project's private improvement records. The conversation highlights the highest-priority new recommendation and the count. Dated development reports reference suggestions from the actual turn.
+- Review suggestions in the main chat. **Discuss** prepares a planning continuation without replacing an unfinished draft. **Add to checklist** saves the item in the persistent improvement checklist. **Prepare task** creates a scoped development proposal for explicit review. Approve it with **Run task** when idle without waiting work, or **Queue task** when another development task is active or approved tasks are already waiting. **Dismiss** retains the previous evidence for later inspection. **Reopen** restores a dismissed proposal to suggestions or a completed item to the checklist. Priority changes and editable follow-up notes are retained independently of the agent's reason and original action. **View source report** opens the saved development update in the full message reader. The recommendation and completion views render readable reports without exposing structured transport records.
+- A recommendation is not permission to create files, start a turn, modify source, or expand routine scope. A routine candidate may be queued for an authorized improvement run only if relevant to the original scope. New features, product direction and review-only proposals require the explicit task review even when saved in the checklist. Existing scoped development and approval boundaries still apply.
+- Actual outcomes and verification remain in chat and the workbook. A confirmed explicit suggestion task links its result to the corresponding finding. An incomplete, failed or unverified turn does not mark the recommendation completed. Replay, reconnect and a repeated recommendation do not override a user's dismissal, priority or reopened state.
+
+## Acceptance
+
+Capture recommendations from both primary and routine turns, including terminal-only and recovered history; keep them isolated per project and preserve older records. Verify that duplicate recommendations keep a stable identity, malformed reports cannot create actions, scope restrictions remain visible, and queued review-only work is excluded from the routine queue. Exercise the native next-step overview, review sheet, Discuss, Add to checklist, Prepare task and explicit task review, dismiss and reopen, plus restart and draft preservation. Agent-reported evidence is identified as such. Confirmed project requirements remain in the portable workbook; private recommendation state stays in the project store.
+
+See [current state](state.md) for actual verification and remaining gaps.
+
+## Context and recovery
+
+The overview projects only the recommendation count and highest-priority item. The planner receives separate bounded recommendation and checklist excerpts, preserving titles and review classification ahead of the larger reason/action text; the history tool can retrieve relevant recorded reports and matching findings. Scoped automatic follow-up passes omit unrelated queued recommendations and review-only items. Recommendation decisions remain durable project metadata. For compatibility with earlier installed bundles, protected recommendations serialize as blocked entries with explicit review guidance and retain their real lifecycle in optional recommendation metadata.
+
+## Recommendation review polish
+
+The overview uses singular and plural count labels and retains a review entry point when there are no new recommendations. Completed and dismissed findings use readable static priority text, while open findings retain their priority menu. Discuss prepares an editable Plan draft containing the selected finding's agent-reported reason, proposed action, recorded status, scope, latest result when distinct, and user follow-up when present. This keeps the selected context available even if it falls outside the bounded recent recommendation excerpt. The existing draft protection and explicit task review still apply. The sheet changes filters after a successful reopen and explains when private-state persistence prevents changes.
+
+### Named recommendation tasks from Plan
+
+An explicit request to implement a saved recommendation can use its exact title or UUID in the existing `prepare_development_task` tool. The client resolves the reference against a unique recommendation in the selected project and checks that the latest user's message names the same reference. Missing, ambiguous, partial, closed or working records are rejected for clarification. The prepared task shows the linked recommendation and retains its stable ID for the existing completion and verification flow. Ordinary task preparation can still omit a recommendation reference. The user approves execution with Run task or Queue task. The latter waits for the preceding development outcome.
+
+Both task preparation routes include the saved recommendation's reason, scope, proposed action, latest result and complete user follow-up in the review brief. Checklist context puts priority metadata in a separate field so the exact title remains stable. Previously copied priority-annotation duplicates are reconciled when they can be safely associated with an existing user-prioritized finding. Live progress renders inline Markdown through the existing bounded cache.
+
+The review sheet exposes individual controls for each recommendation. Linked tasks display **Task prepared**, **In development queue** or **Task running**, while ordinary pending checklist entries display **In checklist**. A linked task reserves its recommendation while waiting or running, avoiding accidental duplicate implementation proposals. The installed 23 December candidate was exercised through native accessibility to verify individually operable recommendation actions and the full source report reader. The [native recommendation capture](../docs/screenshots/recommendation-review-20261223.jpg) shows a real disposable-project finding with independently confirmed 4.09:1 contrast and an explicit 4.5:1 target.

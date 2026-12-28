@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="356" height="100" viewBox="0 0 356 100" role="img" aria-labelledby="title">
+  <title id="title">Blueprint logo for dark backgrounds</title>
+  <g transform="translate(4 4) scale(.36)" fill="#F5F2E9">
+    <path fill-rule="evenodd" d="M44 16h168a28 28 0 0 1 28 28v168a28 28 0 0 1-28 28H44a28 28 0 0 1-28-28V44a28 28 0 0 1 28-28Zm0 15a13 13 0 0 0-13 13v168a13 13 0 0 0 13 13h168a13 13 0 0 0 13-13V44a13 13 0 0 0-13-13Z"/>
+    <rect x="51" y="51" width="60" height="154" rx="6"/>
+    <rect x="126" y="51" width="79" height="70" rx="6"/>
+    <rect x="126" y="136" width="79" height="69" rx="6"/>
+  </g>
+  <text x="116" y="69" fill="#F5F2E9" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="55" font-weight="600" letter-spacing="-1.4">Blueprint</text>
+</svg>

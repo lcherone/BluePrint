@@ -1,0 +1,794 @@
+#!/usr/bin/env python3
+"""Disposable Codex App Server fixture. No inference, native commands or external writes."""
+import base64
+import json
+import struct
+import zlib
+from pathlib import Path
+import sys
+import threading
+import time
+
+folder = Path(__file__).resolve().parent
+send_lock = threading.Lock()
+state_lock = threading.RLock()
+threads = {}
+turns = {}
+pending = {}
+thread_count = 0
+turn_count = 0
+allowance_count = 0
+
+def stored_turn(thread):
+    """Expose a separately persisted read-only history fixture when configured."""
+    found = turns.get(thread)
+    if found is not None:
+        return found
+    marker = folder / "stored-turn-state.json"
+    if marker.exists():
+        record = json.loads(marker.read_text())
+        if record.get("threadId") == thread:
+            return {"id": record["turnId"], "status": record["status"], "items": record.get("items", [])}
+    return None
+
+def fixture_png():
+    """Return a valid tiny synthetic PNG, with no external image generation."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    header = struct.pack(">IIBBBBB", 8, 8, 8, 2, 0, 0, 0)
+    pixels = (b"\0" + bytes([36, 84, 214]) * 8) * 8
+    return base64.b64encode(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b"")).decode()
+
+def send(message):
+    with send_lock:
+        print(json.dumps(message), flush=True)
+
+def reply(identifier, result):
+    send({"id": identifier, "result": result})
+
+def delayed_session_listing(identifier, result):
+    """Release an older captured listing after a newer request has completed."""
+    release = folder / "release-session-list"
+    (folder / "captured-session-list").touch()
+    while not release.exists():
+        time.sleep(.02)
+    release.unlink()
+    reply(identifier, result)
+
+def held_allowance(identifier, result):
+    """Hold a managed allowance reply without blocking concurrent server notifications."""
+    release = folder / "release-allowance"
+    (folder / "captured-allowance").touch()
+    while not release.exists():
+        time.sleep(.02)
+    release.unlink()
+    reply(identifier, result)
+
+def event(method, params):
+    send({"method": method, "params": params})
+
+def event_item(thread, turn, item):
+    turn["items"].append(item)
+    event("item/completed", {"threadId": thread, "turnId": turn["id"], "item": item})
+
+def complete(thread, turn, status):
+    turn["status"] = status
+    usage = {"inputTokens": 12000, "cachedInputTokens": 10000, "outputTokens": 300,
+             "reasoningOutputTokens": 100, "totalTokens": 12300}
+    event("thread/tokenUsage/updated", {"threadId": thread, "turnId": turn["id"],
+          "tokenUsage": {"total": usage, "last": usage, "modelContextWindow": 256000}})
+    event("turn/completed", {"threadId": thread, "turn": {"id": turn["id"], "status": status}})
+
+def plan_summary(thread, turn, message):
+    event("item/agentMessage/delta", {"threadId": thread, "turnId": turn["id"], "delta": message})
+    event_item(thread, turn, {"type": "agentMessage", "id": "fixture-plan-" + turn["id"], "text": message})
+    complete(thread, turn, "completed")
+
+def request_tool(thread, turn, target=None, stale=False):
+    identifier = f"fixture-{'stale-' if stale else ''}tool-{turn['id']}"
+    pending[identifier] = (thread, turn, "stale-tool" if stale else "tool")
+    send({"id": identifier, "method": "item/tool/call", "params": {
+        "threadId": thread, "turnId": target or turn["id"], "tool": "save_artifact",
+        "arguments": {"path": ".blueprint/stale-fixture.md" if stale else ".blueprint/mock-plan.md",
+                      "text": "# Disposable planning fixture\nVerified tool callback.\n"}}})
+
+def conflict_tool(thread, turn, kind, text=None, **page):
+    """Exercise a paged read and compare-before-write around an external edit."""
+    identifier = f"fixture-{kind}-{turn['id']}"
+    pending[identifier] = (thread, turn, kind)
+    arguments = {"path": ".blueprint/mock-plan.md"}
+    reading = kind in ("conflict-first-page", "conflict-stable-page", "conflict-next-page", "conflict-read")
+    if reading:
+        arguments.update(page)
+    else:
+        arguments["text"] = text or "# Conflicting fixture write\n"
+    send({"id": identifier, "method": "item/tool/call", "params": {
+        "threadId": thread, "turnId": turn["id"],
+        "tool": "read_artifact" if reading else "save_artifact",
+        "arguments": arguments}})
+
+def wait_for_conflict(thread, turn):
+    marker = folder / "emit-tool"
+    while not marker.exists():
+        if turn["status"] != "inProgress":
+            return
+        time.sleep(.02)
+    with state_lock:
+        if turn["status"] != "inProgress":
+            return
+        marker.unlink()
+        conflict_tool(thread, turn, "conflict-next-page", offset=4)
+
+def burst_activity(thread, turn, count=300, pace=0):
+    """Simulate a large, fast command feed without executing anything."""
+    for index in range(count):
+        with state_lock:
+            if turn["status"] != "inProgress":
+                return
+            item = {"type": "commandExecution", "id": f"burst-{index}",
+                    "status": "completed", "command": f"fixture diagnostic {index}",
+                    "aggregatedOutput": ("UNICODE_HEAD " + "🚀" * 8_000 + " UNICODE_TAIL"
+                                         if index == count - 1 else "Synthetic output line " * 400)}
+            event_item(thread, turn, item)
+        if pace:
+            time.sleep(pace)
+    with state_lock:
+        event_item(thread, turn, {"type": "agentMessage", "id": f"fixture-burst-{turn['id']}",
+            "text": "Synthetic command burst completed."})
+        complete(thread, turn, "completed")
+
+def request_approval(thread, turn, kind):
+    identifier = f"fixture-{kind}-{turn['id']}"
+    params = {"threadId": thread, "turnId": turn["id"], "itemId": f"fixture-{kind}"}
+    if kind == "question":
+        method = "item/tool/requestUserInput"
+        params["questions"] = [{"id": "fixture-choice", "header": "Fixture choice",
+            "question": "Choose an option for this disposable test.", "isOther": True,
+            "options": [{"label": "Option A", "description": "Synthetic answer A"},
+                        {"label": "Option B", "description": "Synthetic answer B"}]},
+            {"id": "fixture-fixed", "question": "Choose the fixed option.", "options": [{"label": "Fixed"}]},
+            {"id": "fixture-secret", "question": "Enter a disposable secret value.", "isSecret": True, "options": []}]
+    elif kind == "permissions":
+        method = "item/permissions/requestApproval"
+        params["reason"] = "Synthetic permission request. Nothing will execute."
+        params["permissions"] = {"network": {"enabled": True}}
+    elif kind in ("computer", "computer-other", "computer-stale", "computer-invalid"):
+        method = "mcpServer/elicitation/request"
+        app = "Fixture Calculator" if kind != "computer-other" else "Fixture Editor"
+        params.update({"serverName": "cua_repl", "environmentId": "local", "mode": "form",
+                       "message": f'Allow Computer Use to use "{app}"?',
+                       "requestedSchema": {"type": "object", "properties": {}}})
+        if kind == "computer-stale":
+            params["turnId"] = "stale-turn"
+        if kind == "computer-invalid":
+            params["requestedSchema"]["properties"] = {"unexpected": {"type": "string"}}
+    elif kind == "unsupported":
+        method = "item/fileChange/requestApproval"
+        params.update({"reason": "Synthetic unsupported decision list", "availableDecisions": ["acceptForSession"],
+                       "grantRoot": str(folder / "synthetic-session-root")})
+    else:
+        method = "item/commandExecution/requestApproval"
+        params.update({"command": "printf 'disposable approval fixture'",
+            "availableDecisions": ["accept", "decline", "cancel"]})
+    pending[identifier] = (thread, turn, kind)
+    send({"id": identifier, "method": method, "params": params})
+
+def approval_wait(thread, turn):
+    marker = folder / "emit-approval"
+    while not marker.exists():
+        if turn["status"] != "inProgress":
+            return
+        time.sleep(.05)
+    with state_lock:
+        if turn["status"] != "inProgress" or not marker.exists():
+            return
+        choice = marker.read_text().strip()
+        marker.unlink()
+        if choice in ("checkpoint-first", "checkpoint-second"):
+            event_item(thread, turn, {"type": "commandExecution", "id": choice,
+                "status": "completed", "command": f"verify fixture {choice}", "exitCode": 0})
+            threading.Thread(target=approval_wait, args=(thread, turn), daemon=True).start()
+            return
+        if choice in ("complete", "fail"):
+            if choice == "complete":
+                event_item(thread, turn, {"type": "commandExecution", "id": "fixture-inspect-" + turn["id"],
+                    "status": "completed", "command": "read fixture context", "exitCode": 0})
+            event_item(thread, turn, {"type": "agentMessage", "id": "fixture-result-" + turn["id"],
+                "text": "Mock development completed.\nBlueprint task result: complete"})
+            complete(thread, turn, "completed" if choice == "complete" else "failed")
+            return
+        if choice == "computer-pair":
+            kinds = ["computer-stale", "computer-invalid", "computer", "computer-other"]
+        elif choice == "all":
+            kinds = ["approval", "question", "permissions"]
+        else:
+            kinds = [choice if choice in ("question", "permissions", "unsupported", "computer") else "approval"]
+        for kind in kinds:
+            request_approval(thread, turn, kind)
+
+for line in sys.stdin:
+    incoming = json.loads(line)
+    method = incoming.get("method")
+    identifier = incoming.get("id")
+    params = incoming.get("params", {})
+    with state_lock:
+        if method is None and identifier in pending:
+            thread, turn, kind = pending.pop(identifier)
+            result = incoming.get("result", {})
+            (folder / f"decision-{kind}.json").write_text(json.dumps(result))
+            if kind == "approval":
+                (folder / "decision.json").write_text(json.dumps(result))
+            if kind == "question":
+                secret_answers = result.get("answers", {}).get("fixture-secret", {}).get("answers", [])
+                if secret_answers:
+                    # Exercise the client's active-session redaction without any real credentials.
+                    event_item(thread, turn, {"type": "commandExecution", "id": "fixture-secret-output-" + turn["id"],
+                        "status": "completed", "command": "Synthetic private-value test",
+                        "aggregatedOutput": "Fixture echoed " + secret_answers[0]})
+                    # A complete secret crosses an ordinary retained-head boundary in the raw diagnostic.
+                    bounded_echo = "a" * 2640 + secret_answers[0] + "b" * 24000 + "\nFinal bounded diagnostic"
+                    event_item(thread, turn, {"type": "commandExecution", "id": "fixture-bounded-secret-" + turn["id"],
+                        "status": "completed", "command": "Synthetic bounded private-value test", "aggregatedOutput": bounded_echo})
+            if kind in ("stale-tool", "stale-queue"):
+                continue
+            if kind.startswith("computer-loop-"):
+                continue
+            if kind == "conflict-first-page":
+                conflict_tool(thread, turn, "conflict-stable-page", offset=4, limit=4)
+                continue
+            if kind == "conflict-stable-page":
+                threading.Thread(target=wait_for_conflict, args=(thread, turn), daemon=True).start()
+                continue
+            if kind == "conflict-next-page":
+                conflict_tool(thread, turn, "conflict-write")
+                continue
+            if kind == "conflict-write":
+                conflict_tool(thread, turn, "conflict-read")
+                continue
+            if kind == "conflict-read":
+                items = result.get("contentItems", [])
+                latest = items[0].get("text", "") if items else ""
+                conflict_tool(thread, turn, "conflict-retry", latest + "\nMerged by fixture.\n")
+                continue
+            if kind == "conflict-retry":
+                plan_summary(thread, turn, "Mock conflict reread completed.")
+                continue
+            if turn["status"] != "inProgress":
+                continue
+            if any(value[1] is turn and value[2] not in ("stale-tool", "stale-queue") for value in pending.values()):
+                continue
+            if kind in ("tool", "queue", "development-history", "task-queue", "prepare-task", "discovery") or kind.startswith("idea-"):
+                plan_summary(thread, turn, "Mock planning tool response observed.")
+            else:
+                event_item(thread, turn, {"type": "agentMessage", "id": "fixture-result-" + turn["id"],
+                    "text": "Mock user response observed. No command executed."})
+                complete(thread, turn, "interrupted" if result.get("decision") == "cancel" else "completed")
+        elif method == "initialize":
+            reply(identifier, {"userAgent": "blueprint-disposable-approval-fixture"})
+        elif method == "initialized":
+            pass
+        elif method == "account/read":
+            reply(identifier, {"account": {"type": "chatgpt", "planType": "fixture"}})
+        elif method == "account/login/start":
+            host = "evilopenai.com" if (folder / "bad-login").exists() else "auth.openai.com"
+            reply(identifier, {"type": "chatgpt", "loginId": "fixture-login", "authUrl": f"https://{host}/fixture"})
+        elif method == "account/login/cancel":
+            reply(identifier, {"status": "canceled"})
+            event("account/login/completed", {"loginId": params.get("loginId"), "success": False, "error": "Fixture canceled"})
+        elif method == "model/list":
+            model = {"id": "fixture-model", "displayName": "Fixture Model", "isDefault": True,
+                "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}], "defaultReasoningEffort": "low"}
+            extra = {"id": "fixture-extra", "displayName": "Fixture Extra",
+                "supportedReasoningEfforts": [{"reasoningEffort": "medium"}], "defaultReasoningEffort": "medium"}
+            account_change = folder / "model-page-account-update"
+            if params.get("cursor") == "fixture-stale-model-page":
+                (folder / "stale-model-page-requested").touch()
+                reply(identifier, {"data": [], "nextCursor": None})
+            elif account_change.exists():
+                account_change.unlink()
+                event("account/updated", {})
+                reply(identifier, {"data": [extra], "nextCursor": "fixture-stale-model-page"})
+            elif (folder / "fail-model-list").exists():
+                send({"id": identifier, "error": {"code": -32000, "message": "Fixture model discovery failed"}})
+            elif (folder / "paginate-model-list").exists():
+                if params.get("cursor") == "fixture-next-model-page":
+                    reply(identifier, {"data": [extra, model], "nextCursor": None})
+                else:
+                    reply(identifier, {"data": [extra], "nextCursor": "fixture-next-model-page"})
+            else:
+                reply(identifier, {"data": [model]})
+        elif method == "account/rateLimits/read":
+            allowance_count += 1
+            (folder / "allowance-request-count").write_text(str(allowance_count))
+            delay = folder / "delay-allowance"
+            if delay.exists():
+                try:
+                    time.sleep(min(2.0, max(0.0, float(delay.read_text().strip()))))
+                except ValueError:
+                    pass
+            allowed = not (folder / "deny-allowance").exists()
+            if (folder / "account-change-during-allowance").exists():
+                (folder / "account-change-during-allowance").unlink()
+                event("account/updated", {})
+            result = {"ordinaryUsageAllowed": allowed, "rateLimits": {"primary": {"usedPercent": 0 if allowed else 100}}}
+            if (folder / "hold-allowance").exists():
+                (folder / "hold-allowance").unlink()
+                threading.Thread(target=held_allowance, args=(identifier, result), daemon=True).start()
+            else:
+                reply(identifier, result)
+        elif method in ("thread/start", "thread/resume"):
+            thread_count += 1
+            thread = params.get("threadId", "mock-thread-" + str(thread_count))
+            read_only = params.get("sandbox") == "read-only"
+            threads[thread] = "image" if read_only and params.get("config", {}).get("features.image_generation") else "readOnly" if read_only else "workspaceWrite"
+            cwd = str(Path(params.get("cwd", ".")).resolve())
+            delay = folder / "delay-thread-start"
+            if delay.exists():
+                (folder / "captured-thread-start").touch()
+                time.sleep(min(2, max(0, float(delay.read_text()))))
+            if (folder / "account-change-during-thread").exists():
+                (folder / "account-change-during-thread").unlink()
+                event("account/updated", {})
+            if not read_only:
+                (folder / "development-thread-params.json").write_text(json.dumps(params))
+            reply(identifier, {"model": params.get("model", "fixture-model"), "modelProvider": "openai", "runtimeWorkspaceRoots": params.get("runtimeWorkspaceRoots", []), "sandbox": {"type": "readOnly" if read_only else "workspaceWrite", "networkAccess": False, "writableRoots": []},
+                "isolatedDynamicTools": bool(params.get("isolatedDynamicTools")), "approvalPolicy": params.get("approvalPolicy", "never"),
+                "approvalsReviewer": params.get("approvalsReviewer", "user"), "cwd": cwd,
+                "thread": {"id": thread, "cwd": cwd, "modelProvider": "openai", "environments": [], "ephemeral": bool(params.get("ephemeral"))}})
+        elif method == "config/read":
+            reply(identifier, {"config": {}})
+        elif method == "thread/list":
+            listing = folder / "saved-session-list.json"
+            result = {"data": json.loads(listing.read_text()) if listing.exists() else [], "nextCursor": None}
+            hold = folder / "hold-session-list"
+            account_change = folder / "session-list-account-update"
+            if account_change.exists():
+                account_change.unlink()
+                event("account/updated", {})
+            if hold.exists():
+                hold.unlink()
+                threading.Thread(target=delayed_session_listing, args=(identifier, result), daemon=True).start()
+            else:
+                reply(identifier, result)
+        elif method == "thread/turns/list":
+            turn = stored_turn(params.get("threadId"))
+            data = [{"id": turn["id"], "status": turn["status"]}] if turn else []
+            reply(identifier, {"data": data, "nextCursor": None})
+        elif method == "thread/items/list":
+            turn = stored_turn(params.get("threadId"))
+            account_change = folder / "session-history-account-update"
+            cursor = None
+            if account_change.exists():
+                account_change.unlink()
+                event("account/updated", {})
+                cursor = "fixture-stale-page"
+            if params.get("cursor") == "fixture-stale-page":
+                (folder / "stale-session-page-requested").touch()
+            entries = turn["items"] if turn else []
+            if params.get("sortDirection") == "desc":
+                entries = list(reversed(entries))
+            requested_cursor = str(params.get("cursor") or "0")
+            offset = int(requested_cursor) if requested_cursor.isdigit() else 0
+            limit = params.get("limit", 50)
+            page = entries[offset:offset + limit]
+            next_cursor = cursor or (str(offset + limit) if offset + limit < len(entries) else None)
+            reply(identifier, {"data": [{"item": item} for item in page], "nextCursor": next_cursor})
+        elif method == "thread/images/read":
+            turn = stored_turn(params.get("threadId"))
+            item = next((item for item in turn["items"] if item["id"] == params.get("itemId")), None) if turn else None
+            if turn and turn["id"] == params.get("turnId") and params.get("index") == 0 and item and item.get("fileId") == "fixture-file-reference":
+                reads = folder / "image-read-requests.json"
+                previous_reads = json.loads(reads.read_text()) if reads.exists() else []
+                reads.write_text(json.dumps(previous_reads + [params]))
+                reply(identifier, {"result": fixture_png()})
+            elif turn and turn["id"] == params.get("turnId") and item and item.get("imageRef") == {
+                    "turnId": params.get("turnId"), "itemId": params.get("itemId"), "index": params.get("index"), "sourceKey": params.get("sourceKey")}:
+                reads = folder / "image-read-requests.json"
+                previous_reads = json.loads(reads.read_text()) if reads.exists() else []
+                reads.write_text(json.dumps(previous_reads + [params]))
+                reply(identifier, {"result": fixture_png()})
+            elif turn and turn["id"] == params.get("turnId") and item and item.get("fileId") == "fixture-unavailable-reference":
+                send({"id": identifier, "error": {"code": -32000, "message": "Fixture referenced image unavailable"}})
+            else:
+                send({"id": identifier, "error": {"code": -32000, "message": "Wrong generated image identity"}})
+        elif method == "turn/start":
+            turn_count += 1
+            (folder / "turn-request-count").write_text(str(turn_count))
+            thread = params["threadId"]
+            prompt = " ".join(item.get("text", "") for item in params.get("input", []))
+            intent_path = folder / "assert-intent-path"
+            if threads.get(thread) == "workspaceWrite" and intent_path.exists():
+                records = json.loads(Path(intent_path.read_text()).read_text())
+                expected_revision = None
+                if prompt.startswith(("Work in the selected workspace.", "Implement the current Blueprint specification")):
+                    expected_revision = prompt.split("Specification revision: ", 1)[1].split(".", 1)[0]
+                if not any(record.get("buildThread") == thread and record.get("buildSubmissionPending") is True
+                           and record.get("pendingBuildRevision") == expected_revision for record in records):
+                    send({"id": identifier, "error": {"code": -32000, "message": "Fixture did not observe durable submission intent"}})
+                    continue
+            elif threads.get(thread) in ("readOnly", "image") and intent_path.exists():
+                records = json.loads(Path(intent_path.read_text()).read_text())
+                if not any(record.get("messages") and record["messages"][-1].get("role") == "user"
+                           and record["messages"][-1].get("status") == "pending" for record in records):
+                    send({"id": identifier, "error": {"code": -32000, "message": "Fixture did not observe durable planning or image request"}})
+                    continue
+            previous = turns.get(thread)
+            turn = {"id": "mock-turn-" + str(turn_count), "status": "inProgress", "items": []}
+            turns[thread] = turn
+            text = prompt.rsplit("\nUser: ", 1)[-1].lower()
+            if threads.get(thread) in ("readOnly", "image"):
+                if threads.get(thread) == "readOnly":
+                    (folder / "planning-prompt.txt").write_text(prompt)
+                # Replay a known stale turn before the new one when explicitly requested.
+                if "mock stale plan" in text and previous:
+                    event("turn/completed", {"threadId": thread, "turn": {"id": previous["id"], "status": "completed"}})
+                event("turn/started", {"threadId": thread, "turn": {"id": turn["id"]}})
+                if "mock silent plan" in text and threads.get(thread) == "readOnly":
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    turn["items"].append({"type": "agentMessage", "id": f"silent-plan-first-{turn['id']}", "text": "Earlier saved planning message."})
+                    event_item(thread, turn, {"type": "agentMessage", "id": f"silent-plan-last-{turn['id']}", "text": "Later live planning message."})
+                    turn["status"] = "completed"
+                elif "mock hold" in text:
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                elif "mock duplicate planning" in text:
+                    first = {"type": "agentMessage", "id": f"first-plan-{turn['id']}", "text": "First planning update."}
+                    event_item(thread, turn, first)
+                    event("item/completed", {"threadId": thread, "turnId": turn["id"], "item": first})
+                    turn["items"].append({"type": "agentMessage", "id": f"terminal-plan-{turn['id']}", "text": "Terminal planning summary."})
+                    turn["status"] = "completed"
+                    event("turn/completed", {"threadId": thread, "turn": turn})
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "completed"}})
+                elif "mock long plan" in text:
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    event("item/agentMessage/delta", {"threadId": thread, "turnId": turn["id"], "delta": "BEGINNING " + "x" * 25000 + " LAST"})
+                elif "mock idea interrupted import" in text:
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    complete(thread, turn, "interrupted")
+                elif "mock idea resume" in text:
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    calls = [
+                        ("idea-supersede-denied", "supersede_idea_import", {"number": 1, "superseded": True}),
+                        ("idea-resume-premature", "prepare_idea_project", {"name": "Premature", "summary": "Unread import", "specification": "Incomplete"}),
+                        ("idea-resume-first", "read_idea_document", {"path": ".blueprint/imported-specification-1.md", "offset": 0, "limit": 50000}),
+                        ("idea-resume-tail", "read_idea_document", {"path": ".blueprint/imported-specification-1.md", "offset": 50000, "limit": 50000}),
+                        ("idea-resume-proposal", "prepare_idea_project", {"name": "Resumed Idea", "summary": "Completed review", "specification": "# Resumed Idea\n\nExact final requirement retained."}),
+                    ]
+                    for kind, tool, arguments in calls:
+                        request = f"fixture-{kind}-{turn['id']}"
+                        pending[request] = (thread, turn, kind)
+                        send({"id": request, "method": "item/tool/call", "params": {
+                            "threadId": thread, "turnId": turn["id"], "tool": tool, "arguments": arguments}})
+                elif "mock idea import" in text:
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    images = [item for item in params.get("input", []) if item.get("type") == "image"]
+                    (folder / "idea-image-input.json").write_text(json.dumps({"count": len(images), "validPNG": all(item.get("url", "").startswith("data:image/png;base64,iVBORw0KGgo") for item in images)}))
+                    calls = [
+                        ("idea-forbidden-write", "save_artifact", {"path": ".blueprint/forbidden.md", "text": "Forbidden"}),
+                        ("idea-forbidden-build", "prepare_development_task", {"brief": "Forbidden"}),
+                        ("idea-premature-proposal", "prepare_idea_project", {"name": "Premature", "summary": "Incomplete", "specification": "Incomplete"}),
+                        ("idea-read-first", "read_idea_message", {"offset": 16000, "limit": 50000}),
+                        ("idea-read", "read_idea_message", {"offset": 66000, "limit": 10000}),
+                        ("idea-document", "save_idea_document", {"path": ".blueprint/decisions.md", "text": "# Decisions\nOffline forecasts"}),
+                        ("idea-proposal", "prepare_idea_project", {"name": "Weather App", "summary": "Accessible weather.", "specification": "# Weather App\n\nOffline forecasts and contrast."}),
+                    ]
+                    for kind, tool, arguments in calls:
+                        request = f"fixture-{kind}-{turn['id']}"
+                        pending[request] = (thread, turn, kind)
+                        send({"id": request, "method": "item/tool/call", "params": {
+                            "threadId": thread, "turnId": turn["id"], "tool": tool, "arguments": arguments}})
+                elif "mock conflict tool" in text:
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    conflict_tool(thread, turn, "conflict-first-page", limit=4)
+                elif "mock prepare named recommendation" in text and threads.get(thread) == "readOnly":
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    request = f"fixture-prepare-task-{turn['id']}"
+                    pending[request] = (thread, turn, "prepare-task")
+                    send({"id": request, "method": "item/tool/call", "params": {
+                        "threadId": thread, "turnId": turn["id"], "tool": "prepare_development_task",
+                        "arguments": {"brief": "Implement the reviewed next step: Review fixture export.", "recommendation": "Review fixture export"}}})
+                elif "mock prepare multiple development tasks" in text:
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    for index, brief in enumerate(["mock immediate build: reviewed first", "mock immediate build: reviewed second", "mock immediate build: reviewed first"]):
+                        request = f"fixture-prepare-task-{turn['id']}-{index}"
+                        pending[request] = (thread, turn, "prepare-task")
+                        send({"id": request, "method": "item/tool/call", "params": {
+                            "threadId": thread, "turnId": turn["id"], "tool": "prepare_development_task",
+                            "arguments": {"brief": brief, "title": "Reviewed first" if "first" in brief else "Reviewed second"}}})
+                elif "mock prepare development task" in text:
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    request = f"fixture-prepare-task-{turn['id']}"
+                    pending[request] = (thread, turn, "prepare-task")
+                    send({"id": request, "method": "item/tool/call", "params": {
+                        "threadId": thread, "turnId": turn["id"], "tool": "prepare_development_task",
+                        "arguments": {"brief": "mock immediate build: verify the requested button fix", "title": "Verify button fix"}}})
+                elif "mock discover artifacts" in text:
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    request = f"fixture-discovery-{turn['id']}"
+                    pending[request] = (thread, turn, "discovery")
+                    send({"id": request, "method": "item/tool/call", "params": {
+                        "threadId": thread, "turnId": turn["id"], "tool": "discover_artifacts",
+                        "arguments": {"query": "東京", "offset": 0, "limit": 10}}})
+                elif "mock inspect task queue" in text:
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    request = f"fixture-task-queue-{turn['id']}"
+                    pending[request] = (thread, turn, "task-queue")
+                    send({"id": request, "method": "item/tool/call", "params": {
+                        "threadId": thread, "turnId": turn["id"], "tool": "read_task_queue",
+                        "arguments": {"offset": 0, "limit": 10}}})
+                elif "mock development history" in text:
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    request = f"fixture-development-history-{turn['id']}"
+                    pending[request] = (thread, turn, "development-history")
+                    send({"id": request, "method": "item/tool/call", "params": {
+                        "threadId": thread, "turnId": turn["id"], "tool": "read_development_history",
+                        "arguments": {"query": "Immediate mock build", "offset": 0, "limit": 5}}})
+                elif "mock queue improvement" in text:
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    for kind, target, title in [("stale-queue", previous["id"], "Stale priority"), ("queue", turn["id"], "Fixture chat priority")]:
+                        request = f"fixture-{kind}-{turn['id']}"
+                        pending[request] = (thread, turn, kind)
+                        send({"id": request, "method": "item/tool/call", "params": {
+                            "threadId": thread, "turnId": target, "tool": "queue_improvement",
+                            "arguments": {"title": title, "notes": "Check on a compact window"}}})
+                elif "mock tool" in text or "mock stale tool" in text:
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    if "mock stale tool" in text and previous:
+                        request_tool(thread, turn, target=previous["id"], stale=True)
+                    request_tool(thread, turn)
+                elif threads.get(thread) == "image":
+                    if "mock silent image" in text:
+                        reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                        item_id = "silent-image-" + turn["id"]
+                        turn["items"].append({"type": "imageGeneration", "id": item_id, "status": "completed",
+                            "imageRef": {"turnId": turn["id"], "itemId": item_id, "index": 0, "sourceKey": "fixture-silent-source"}})
+                        turn["status"] = "completed"
+                    elif "mock referenced image" in text:
+                        reference = {"type": "imageGeneration", "id": "referenced-image-" + turn["id"],
+                            "status": "completed", "result": "", "fileId": "fixture-file-reference"}
+                        event_item(thread, turn, reference)
+                        event("item/completed", {"threadId": thread, "turnId": turn["id"], "item": reference})
+                        turn["items"].append({"type": "imageGeneration", "id": "terminal-image-" + turn["id"],
+                            "status": "completed", "result": fixture_png()})
+                        turn["status"] = "completed"
+                        event("turn/completed", {"threadId": thread, "turn": turn})
+                        event("turn/completed", {"threadId": thread, "turn": turn})
+                        # Another image is delivered only in the start acknowledgement.
+                        turn["items"].append({"type": "imageGeneration", "id": "ack-image-" + turn["id"],
+                            "status": "completed", "result": fixture_png()})
+                        reply(identifier, {"turn": turn})
+                    elif "mock partial image" in text:
+                        event_item(thread, turn, {"type": "imageGeneration", "id": "fixture-image-" + turn["id"], "status": "completed", "result": fixture_png()})
+                        event_item(thread, turn, {"type": "imageGeneration", "id": "unavailable-image-" + turn["id"], "status": "completed", "fileId": "fixture-unavailable-reference"})
+                        complete(thread, turn, "completed")
+                        reply(identifier, {"turn": {"id": turn["id"], "status": "completed"}})
+                    else:
+                        event_item(thread, turn, {"type": "imageGeneration", "id": "fixture-image-" + turn["id"], "status": "completed", "result": fixture_png()})
+                        complete(thread, turn, "completed")
+                        reply(identifier, {"turn": {"id": turn["id"], "status": "completed"}})
+                else:
+                    # Exercise terminal notifications arriving before the start response.
+                    plan_summary(thread, turn, "Planning fixture completed before the start response.")
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "completed"}})
+            else:
+                images = [item for item in params.get("input", []) if item.get("type") == "image"]
+                if images:
+                    (folder / "build-image-input.json").write_text(json.dumps({"count": len(images),
+                        "validPNG": all(item.get("url", "").startswith("data:image/png;base64,iVBORw0KGgo") for item in images)}))
+                early = "mock early build" in text or "mock duplicate terminal routine" in text
+                if not early:
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                event("turn/started", {"threadId": thread, "turn": {"id": turn["id"]}})
+                started_item = {"type": "commandExecution", "id": "fixture-command"}
+                if "mock approval build" in text:
+                    started_item["command"] = "./scripts/test.sh"
+                event("item/started", {"threadId": thread, "turnId": turn["id"],
+                    "item": started_item})
+                (folder / "turn-started.json").write_text(json.dumps({"threadId": thread, "turnId": turn["id"], "text": prompt, "effort": params.get("effort")}))
+                if "mock held queue build" in text:
+                    def finish_held_queue(held_thread, held_turn, with_evidence):
+                        deadline = time.monotonic() + 20
+                        while time.monotonic() < deadline and not (folder / "release-held-queue-build").exists():
+                            time.sleep(.02)
+                        if held_turn["status"] == "inProgress":
+                            if with_evidence:
+                                event_item(held_thread, held_turn, {"type": "commandExecution", "id": "queue-check", "status": "completed", "command": "verify fixture change", "exitCode": 0})
+                                summary = "Held fixture completed.\nBlueprint task result: complete"
+                            else:
+                                summary = "No fixture verification completed."
+                            event_item(held_thread, held_turn, {"type": "agentMessage", "id": "queue-report", "text": summary})
+                            complete(held_thread, held_turn, "completed")
+                    threading.Thread(target=finish_held_queue, args=(thread, turn, "without evidence" not in text), daemon=True).start()
+                elif "mock silent completion" in text:
+                    # Simulate the durable terminal result arriving without a live terminal notification.
+                    command = {"type": "commandExecution", "id": f"silent-command-{turn['id']}",
+                        "status": "completed", "command": "silent fixture verification", "exitCode": 0}
+                    event_item(thread, turn, command)
+                    turn["items"].append({"type": "agentMessage", "id": f"silent-summary-{turn['id']}",
+                        "text": "Silent completion recovered from durable history."})
+                    turn["status"] = "completed"
+                elif "mock interactive burst" in text:
+                    threading.Thread(target=burst_activity, args=(thread, turn, 600, .012), daemon=True).start()
+                elif "mock activity evidence" in text:
+                    event_item(thread, turn, {"type": "fileChange", "id": f"move-{turn['id']}", "status": "completed", "changes": [
+                        {"path": "Sources/Original.swift", "kind": {"type": "update", "move_path": "Sources/Renamed.swift"},
+                         "diff": "@@ synthetic @@\nUpdate · Sources/Forged.swift"},
+                        {"path": "Sources/line\nAdd · Sources/Injected.swift", "kind": {"type": "add"}, "diff": "+synthetic"}
+                    ]})
+                    event_item(thread, turn, {"type": "dynamicToolCall", "id": f"dynamic-{turn['id']}", "status": "completed", "success": False,
+                        "tool": "fixture-tool", "contentItems": [{"type": "inputText", "text": "Fixture dynamic tool failed"}]})
+                    event_item(thread, turn, {"type": "imageView", "id": f"view-{turn['id']}", "path": "designs/fixture.png"})
+                    event_item(thread, turn, {"type": "webSearch", "id": f"search-{turn['id']}", "query": "Fixture search target"})
+                    complete(thread, turn, "completed")
+                elif "mock burst build" in text:
+                    threading.Thread(target=burst_activity, args=(thread, turn), daemon=True).start()
+                elif "mock unsupported progress" in text:
+                    event_item(thread, turn, {"type": "collabAgentToolCall", "id": f"delegate-{turn['id']}",
+                        "status": "completed", "tool": "wait"})
+                    event_item(thread, turn, {"type": "mcpToolCall", "id": f"failed-tool-{turn['id']}",
+                        "status": "failed", "server": "cua_repl", "tool": "js"})
+                    event_item(thread, turn, {"type": "commandExecution", "id": f"nonzero-result-{turn['id']}",
+                        "status": "completed", "command": "swift test", "exitCode": 7})
+                    event_item(thread, turn, {"type": "agentMessage", "id": f"routine-result-{turn['id']}",
+                        "text": "Claimed work without evidence.\nBlueprint routine result: progress"})
+                    if " · continuation 1." in text:
+                        (folder / "deny-allowance").touch()
+                    complete(thread, turn, "completed")
+                elif "mock computer interaction recovery" in text:
+                    recovery = "recovery from the previous confirmed ended turn" in text
+                    if recovery and "mock computer interaction recovery repeat failure" not in text:
+                        event_item(thread, turn, {"type": "commandExecution", "id": f"recovery-check-{turn['id']}",
+                            "status": "completed", "command": "fixture independent verification", "exitCode": 0})
+                        event_item(thread, turn, {"type": "agentMessage", "id": f"recovery-report-{turn['id']}",
+                            "text": "Recovered and verified independent work.\nBlueprint routine result: progress"})
+                        complete(thread, turn, "completed")
+                    else:
+                        computer = {"type": "mcpToolCall", "id": f"computer-stall-{turn['id']}", "server": "cua_repl", "tool": "js", "status": "inProgress"}
+                        event("item/started", {"threadId": thread, "turnId": turn["id"], "item": computer})
+                        if "mock computer interaction recovery approval loop" in text:
+                            for number in range(8):
+                                kind = f"computer-loop-{number}"
+                                request = f"{kind}-{turn['id']}"
+                                pending[request] = (thread, turn, kind)
+                                send({"id": request, "method": "mcpServer/elicitation/request", "params": {
+                                    "threadId": thread, "turnId": turn["id"], "itemId": computer["id"],
+                                    "serverName": "cua_repl", "environmentId": "local", "mode": "form",
+                                    "message": 'Allow Computer Use to use "Fixture Calculator"?',
+                                    "requestedSchema": {"type": "object", "properties": {}}}})
+                        elif "mock computer interaction recovery quiet" not in text:
+                            event_item(thread, turn, dict(computer, status="failed", error={"message": "input_required did not complete within 10 MRTR rounds"}))
+                        if "mock computer interaction recovery natural recovery" in text:
+                            event_item(thread, turn, {"type": "agentMessage", "id": f"natural-recovery-{turn['id']}", "text": "Recovered without interruption.\nBlueprint task result: complete"})
+                            complete(thread, turn, "completed")
+                elif "fixture repeated progress" in text:
+                    event_item(thread, turn, {"type": "commandExecution", "id": f"repeated-check-{turn['id']}",
+                        "status": "completed", "command": "swift test", "exitCode": 0})
+                    event_item(thread, turn, {"type": "agentMessage", "id": f"repeated-report-{turn['id']}",
+                        "text": "Verified the same checks.\nBlueprint routine result: progress"})
+                    if " · continuation 3." in text:
+                        (folder / "deny-allowance").touch()
+                    complete(thread, turn, "completed")
+                elif "mock terminal evidence" in text:
+                    command = {"type": "commandExecution", "id": f"verified-{turn['id']}",
+                        "status": "completed", "command": "fixture test", "exitCode": 0}
+                    event_item(thread, turn, command)
+                    # Replay an already delivered command notification, then provide the final file change
+                    # and report only in the terminal payload, as can occur after missed live events.
+                    event("item/completed", {"threadId": thread, "turnId": turn["id"], "item": command})
+                    turn["items"].extend([
+                        {"type": "fileChange", "id": f"edit-{turn['id']}", "status": "completed", "changes": [{"path": "fixture.txt", "diff": "Synthetic"}]},
+                        {"type": "agentMessage", "id": f"terminal-result-{turn['id']}", "text": "Verified fixture change.\nBlueprint work item: completed | Fixture change | Fixture test passed\nBlueprint routine result: exhausted"}
+                    ])
+                    (folder / "deny-allowance").touch()
+                    turn["status"] = "completed"
+                    event("turn/completed", {"threadId": thread, "turn": turn})
+                elif "mock sustained routine" in text or "mock allowance pause" in text:
+                    event_item(thread, turn, {"type": "commandExecution", "id": f"routine-{turn['id']}",
+                        "status": "completed", "command": "fixture verification", "aggregatedOutput": "Verification passed."})
+                    exhausted = " · continuation " in text
+                    marker = "Blueprint routine result: exhausted" if exhausted else "Blueprint routine result: progress"
+                    event_item(thread, turn, {"type": "agentMessage", "id": f"routine-result-{turn['id']}",
+                        "text": "Synthetic improvement result.\n" + marker})
+                    if "mock allowance pause" in text or " · continuation 2." in text:
+                        (folder / "deny-allowance").touch()
+                    complete(thread, turn, "completed")
+                elif "mock duplicate terminal routine" in text:
+                    event_item(thread, turn, {"type": "agentMessage", "id": "fixture-duration-" + turn["id"],
+                        "text": "The fixture has no additional work.\nBlueprint routine result: exhausted"})
+                    (folder / "deny-allowance").touch()
+                    complete(thread, turn, "completed")
+                    # A replayed start must not count the delayed acknowledgement as active work.
+                    event("turn/started", {"threadId": thread, "turn": {"id": turn["id"]}})
+                    time.sleep(2.5)
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "completed"}})
+                elif "mock next steps primary" in text:
+                    event_item(thread, turn, {"type": "commandExecution", "id": f"next-check-{turn['id']}",
+                        "status": "completed", "command": "fixture navigation check", "exitCode": 0})
+                    message = {"type": "agentMessage", "id": f"next-message-{turn['id']}",
+                        "text": "Observed the navigation issue.\nBlueprint next step: routine high | Fix fixture navigation | Keyboard focus skips an item | Repair and verify navigation."}
+                    event_item(thread, turn, message)
+                    event("item/completed", {"threadId": thread, "turnId": turn["id"], "item": message})
+                    turn["items"].append({"type": "agentMessage", "id": f"next-terminal-{turn['id']}",
+                        "text": "Inspection complete.\nBlueprint next step: review normal | Review fixture export | Export is a possible feature | Define and verify a reviewed export flow.\nBlueprint task result: complete"})
+                    turn["status"] = "completed"
+                    event("turn/completed", {"threadId": thread, "turn": turn})
+                elif "mock next steps routine" in text:
+                    event_item(thread, turn, {"type": "commandExecution", "id": f"next-routine-check-{turn['id']}",
+                        "status": "completed", "command": "fixture routine verification", "exitCode": 0})
+                    event_item(thread, turn, {"type": "agentMessage", "id": f"next-routine-report-{turn['id']}",
+                        "text": "Verified navigation.\nBlueprint work item: completed | Fix fixture navigation | Keyboard verification passed.\nBlueprint work item: completed | Review fixture export | This is outside the routine.\nBlueprint next step: review low | Consider fixture shortcuts | Useful after export | Discuss shortcut options.\nBlueprint routine result: progress"})
+                    complete(thread, turn, "completed")
+                elif "implement the reviewed next step: review fixture export." in text:
+                    event_item(thread, turn, {"type": "fileChange", "id": f"next-explicit-edit-{turn['id']}",
+                        "status": "completed", "changes": [{"path": "fixture.txt", "kind": {"type": "update"}, "diff": "Synthetic fixture"}]})
+                    event_item(thread, turn, {"type": "commandExecution", "id": f"next-explicit-check-{turn['id']}",
+                        "status": "completed", "command": "fixture export verification", "exitCode": 0})
+                    event_item(thread, turn, {"type": "agentMessage", "id": f"next-explicit-report-{turn['id']}",
+                        "text": "Reviewed export implementation and verification completed.\nBlueprint task result: complete"})
+                    complete(thread, turn, "completed")
+                elif "mock task delivery" in text:
+                    outcome = "complete" if (folder / "finish-task-delivery").exists() else "incomplete"
+                    report = "The requested work still needs implementation and testing." if outcome == "incomplete" else "The requested fixture work and verification are complete."
+                    if outcome == "complete":
+                        event_item(thread, turn, {"type": "fileChange", "id": "fixture-delivery-edit-" + turn["id"],
+                            "status": "completed", "changes": [{"path": "fixture.txt", "kind": {"type": "update"}, "diff": "Synthetic fixture"}]})
+                        event_item(thread, turn, {"type": "commandExecution", "id": "fixture-delivery-check-" + turn["id"],
+                            "status": "completed", "command": "swift test", "exitCode": 0})
+                    event_item(thread, turn, {"type": "agentMessage", "id": "fixture-delivery-" + turn["id"],
+                        "text": report + "\nBlueprint task result: " + outcome})
+                    event_item(thread, turn, {"type": "agentMessage", "id": "fixture-browser-directive-" + turn["id"],
+                        "text": '::browser-complete{title="Verified fixture"}'})
+                    complete(thread, turn, "completed")
+                elif "mock task unsupported claim" in text:
+                    event_item(thread, turn, {"type": "agentMessage", "id": "fixture-delivery-" + turn["id"],
+                        "text": "Completed all requested work.\nBlueprint task result: complete"})
+                    complete(thread, turn, "completed")
+                elif "mock task actionable blocker" in text:
+                    event_item(thread, turn, {"type": "agentMessage", "id": "fixture-blocked-" + turn["id"],
+                        "text": "The fixture input is missing. Supply it before retrying.\nBlueprint task result: blocked"})
+                    complete(thread, turn, "completed")
+                elif "mock task read-only diagnosis" in text:
+                    event("turn/plan/updated", {"threadId": thread, "turnId": turn["id"], "explanation": "Review the fixture",
+                        "plan": [{"step": "Inspect the fixture", "status": "inProgress"}, {"step": "Explain the diagnosis", "status": "pending"}]})
+                    event("turn/plan/updated", {"threadId": "unrelated-thread", "turnId": turn["id"], "plan": [{"step": "Unrelated plan", "status": "completed"}]})
+                    event_item(thread, turn, {"type": "agentMessage", "id": "fixture-milestone-" + turn["id"],
+                        "text": "Located the fixture context. I will verify the diagnosis."})
+                    event("turn/plan/updated", {"threadId": thread, "turnId": turn["id"], "explanation": "Diagnosis verified",
+                        "plan": [{"step": "Inspect the fixture", "status": "completed"}, {"step": "Explain the diagnosis", "status": "completed"}]})
+                    event_item(thread, turn, {"type": "commandExecution", "id": "fixture-inspect-" + turn["id"],
+                        "status": "completed", "command": "read fixture context", "exitCode": 0})
+                    event_item(thread, turn, {"type": "agentMessage", "id": "fixture-delivery-" + turn["id"],
+                        "text": "Inspected fixture context and diagnosed the issue.\nBlueprint task result: complete"})
+                    complete(thread, turn, "completed")
+                elif "mock task unconfirmed" in text:
+                    event_item(thread, turn, {"type": "agentMessage", "id": "fixture-delivery-" + turn["id"],
+                        "text": "No implementation or verification was completed in this turn."})
+                    complete(thread, turn, "completed")
+                elif "mock immediate build" in text or "build & install reviewfixture (local.blueprint.review-fixture)." in text or early:
+                    event_item(thread, turn, {"type": "commandExecution", "id": "fixture-inspect-" + turn["id"],
+                        "status": "completed", "command": "read fixture context", "exitCode": 0})
+                    event_item(thread, turn, {"type": "mcpToolCall", "id": "fixture-tool-" + turn["id"], "server": "cua_repl", "tool": "js",
+                        "status": "failed", "result": {"content": [{"type": "text", "text": "Computer Use was not approved to use the fixture application"}]}})
+                    event_item(thread, turn, {"type": "agentMessage", "id": "fixture-build-" + turn["id"], "text": "Immediate mock build finished.\nBlueprint task result: complete"})
+                    complete(thread, turn, "completed")
+                    if early:
+                        reply(identifier, {"turn": {"id": turn["id"], "status": "completed"}})
+                else:
+                    threading.Thread(target=approval_wait, args=(thread, turn), daemon=True).start()
+        elif method == "turn/interrupt":
+            reply(identifier, {})
+            thread = params["threadId"]
+            if thread in turns:
+                turn = turns[thread]
+                if (folder / "ignore-interrupt").exists():
+                    continue
+                for key in [key for key, value in pending.items() if value[1] is turn]:
+                    pending.pop(key)
+                if (folder / "silent-terminal").exists():
+                    turn["items"].append({"type": "agentMessage", "id": "silent-stop-summary-" + turn["id"],
+                                          "text": "The persisted interrupted response contains saved activity."})
+                    turn["status"] = "interrupted"
+                else:
+                    complete(thread, turn, "interrupted")
+        elif identifier is not None:
+            send({"id": identifier, "error": {"code": -32601, "message": "Fixture does not implement " + str(method)}})

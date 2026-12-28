@@ -1,0 +1,4699 @@
+import SwiftUI
+import UniformTypeIdentifiers
+import CryptoKit
+import Observation
+import Combine
+
+/// Owns workspace state with property-specific observation for native views.
+@MainActor @Observable final class Workspace {
+    private enum StopTarget { case plan, image, build }
+    private enum PlanRecovery: Equatable { case live, recovered, historyUnavailable }
+    /// Limit durable status checks to quiet confirmed turns and a bounded polling cadence.
+    private struct TurnWatch {
+        private var notification: SuspendingClock.Instant?
+        private var lastCheck: SuspendingClock.Instant?
+
+        /// Record the latest matching notification or accepted acknowledgement.
+        mutating func record() { notification = SuspendingClock().now }
+
+        /// Permit a bounded status probe only after silence and with a minimum interval between probes.
+        mutating func shouldCheck() -> Bool {
+            let now = SuspendingClock().now
+            guard let notification, notification.duration(to: now) >= .seconds(12),
+                  lastCheck.map({ $0.duration(to: now) >= .seconds(12) }) != false else { return false }
+            lastCheck = now
+            return true
+        }
+    }
+    enum InstructionSaveStatus { case unchanged, saving, saved }
+    @ObservationIgnored @Published private var storedProjects: [Project] = []
+    /// Track the persisted collection separately from transient composer and activity state.
+    var projects: [Project] {
+        get {
+            access(keyPath: \.projects)
+            return storedProjects
+        }
+        set {
+            withMutation(keyPath: \.projects) { storedProjects = newValue }
+        }
+    }
+    /// Retain removed projects privately so opening the same folder restores its conversation.
+    var visibleProjects: [Project] { projects.filter { $0.removedFromWorkspace != true } }
+    /// Private ideas hidden from the daily workspace remain available to restore.
+    var archivedIdeas: [Project] { projects.filter { $0.isIdea && $0.removedFromWorkspace == true } }
+    /// Observe project snapshots for the persistence and event-coalescing lifecycle checks.
+    var projectSnapshots: Published<[Project]>.Publisher { $storedProjects }
+    private(set) var loadingProjects = true
+    private(set) var privateStoreError: String?
+    private(set) var privateStoreInUse = false
+    private(set) var blockingDialogs: Set<String> = []
+    private(set) var cleaningTemporaryFiles = false
+    private var projectScope = ProjectScope()
+    private var clearedIdeaScope: UUID?
+    private var openingProject = false
+    private var creatingIdeaProject = false
+    var selected: UUID? { projectScope.selected }
+    var artifacts: [Artifact] = [] {
+        didSet {
+            revision = ArtifactRevision.full(artifacts)
+            queueScopeRevision = ArtifactRevision.queueScope(artifacts)
+        }
+    }
+    private(set) var artifactWarnings: [String] = []
+    var status = "Connecting…"
+    var connected = false
+    private(set) var signingIn = false
+    private var pendingLoginID: String?
+    var loginPending: Bool { pendingLoginID != nil }
+    private(set) var allowance: UsageAllowance?
+    private(set) var checkingAllowance = false
+    private(set) var allowanceError: String?
+    private(set) var revealInspectorRequest = UUID()
+    /// A link may request a review, but cannot perform the update itself.
+    struct LocalUpdateReviewRequest: Equatable {
+        let id = UUID()
+        let projectID: UUID
+    }
+    private(set) var localUpdateReviewRequest: LocalUpdateReviewRequest?
+    private(set) var buildInstallTarget: BuildInstallTarget?
+    private(set) var instructionError: String?
+    private(set) var instructionLoadFailed = false
+    private(set) var reloadingInstructions = false
+    private(set) var instructionSaveStatus: InstructionSaveStatus = .unchanged
+    private(set) var projectPersistenceError: String?
+    private(set) var preparingToQuit = false
+    var models: [CatalogModel] = []
+    var model = "" {
+        didSet { preferences.set(model, forKey: "planningModel") }
+    }
+    var effort = "" {
+        didSet { preferences.set(effort, forKey: "planningEffort") }
+    }
+    var developmentModel = "" {
+        didSet { preferences.set(developmentModel, forKey: "developmentModel") }
+    }
+    var developmentReasoning = "" {
+        didSet { preferences.set(developmentReasoning, forKey: "developmentReasoning") }
+    }
+    var inferenceBudget: InferenceBudget = .efficient {
+        didSet { preferences.set(inferenceBudget.rawValue, forKey: "inferenceBudget") }
+    }
+    private(set) var livePlanningUsage: ThreadTokenUsage?
+    private(set) var liveDevelopmentUsage: ThreadTokenUsage?
+    private var planningStateFingerprint: String?
+    var planningUsage: ThreadTokenUsage? { livePlanningUsage ?? project?.planningTokenUsage }
+    var developmentUsage: ThreadTokenUsage? { liveDevelopmentUsage ?? project?.developmentTokenUsage }
+
+    /// The selected model's advertised reasoning levels, or the common levels for automatic selection.
+    var developmentReasoningOptions: [String] {
+        if let selected = models.first(where: { $0.id == developmentModel }) { return selected.efforts }
+        return models.first(where: { $0.id == defaultManagedModel })?.efforts ?? []
+    }
+    private var defaultManagedModel = ""
+
+    /// A compact presentation state lets the conversation react to draft affordances without tracking every character.
+    struct ComposerPresentation: Equatable {
+        var isEmpty = true
+        var hasContent = false
+        enum CommandKind: Equatable { case specification, scoped, missingBrief }
+        var command: CommandKind?
+        var isDevelopmentCommand: Bool { command != nil }
+    }
+    private(set) var composerPresentation = ComposerPresentation()
+    private(set) var composerCommand: ComposerPresentation.CommandKind?
+    @ObservationIgnored private var composerText = ""
+    @ObservationIgnored private let composerContent = CurrentValueSubject<Bool, Never>(false)
+    /// Deliver draft availability directly to the native send button without invalidating SwiftUI layout.
+    var composerContentChanges: AnyPublisher<Bool, Never> { composerContent.eraseToAnyPublisher() }
+
+    /// Externally requested draft replacements are observable so the native editor can reconcile them.
+    var composer: String {
+        get {
+            access(keyPath: \.composer)
+            return composerText
+        }
+        set {
+            guard composerText != newValue else { return }
+            withMutation(keyPath: \.composer) { updateComposerFromEditor(newValue) }
+        }
+    }
+
+    /// Native edits already exist in the text view. Keep persistence current without echoing the edit into SwiftUI.
+    func updateComposerFromEditor(_ text: String) {
+        guard composerText != text else { return }
+        composerText = text
+        let command: ComposerPresentation.CommandKind?
+        switch project?.isIdea == true ? nil : ExplicitDevelopmentRequest.kind(text) {
+        case .specification: command = .specification
+        case .scoped: command = .scoped
+        case .missingBrief: command = .missingBrief
+        case nil: command = nil
+        }
+        let presentation = ComposerPresentation(isEmpty: text.isEmpty,
+            hasContent: text.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }, command: command)
+        if presentation != composerPresentation { composerPresentation = presentation }
+        if composerContent.value != presentation.hasContent { composerContent.send(presentation.hasContent) }
+        if command != composerCommand { composerCommand = command }
+        scheduleDraftSave()
+    }
+    var attachments: [URL] = [] { didSet { scheduleDraftSave() } }
+    private(set) var importingAttachments = false
+    private(set) var capturingAttachment = false
+    var planning = false
+    var building = false
+    var imageGenerating = false
+    var imageStatus = ""
+    private(set) var startingPlan = false
+    private(set) var stoppingPlan = false
+    private(set) var stoppingImage = false
+    private(set) var startingBuild = false
+    var error: String?
+    var approval: Approval?
+    private(set) var computerUseDecisions: [String: String] = [:]
+    private(set) var buildLogRetention = BuildHistory.defaultRetention
+    /// Present requests that need a user decision, including failed automatic responses.
+    var approvalForReview: Approval? {
+        if approvalError == nil, let approval, automaticApproval(for: approval) != nil { return nil }
+        return approval
+    }
+    var pendingApprovalCount: Int { (approval == nil ? 0 : 1) + approvalQueue.count }
+    private(set) var submittingApproval = false
+    private(set) var approvalError: String?
+    var tab = "Specification"
+    var selectedArtifact: String?
+    var savedSessions: [SavedSession] = []
+    var savedSessionEvents: [String] = []
+    var savedSessionStatus = ""
+    var savedSessionError: String?
+    private(set) var savedSessionContextRevision = UUID()
+    var undo: (Artifact, String)? { project?.artifactChanges?.last.map { ($0.before, $0.afterHash) } }
+    var undoCount: Int { project?.artifactChanges?.count ?? 0 }
+    var stream = ""
+    private(set) var planPreviewTruncated = false
+    var buildStream = ""
+    private(set) var commandOutput = ""
+    var currentActivity = ""
+    private(set) var specialists: [SpecialistActivity] = []
+    private(set) var latestDevelopmentUpdate = ""
+    private(set) var developmentProgress = DevelopmentProgress()
+    var buildStarted: Date?
+    var instructions = Planning.instructions { didSet { scheduleInstructionSave() } }
+    private let relay: Relay
+    private let preferences: UserDefaults
+    private let storeLocation: URL
+    private let store: ProjectStoreWriter
+    private let openLoginURL: (URL) -> Bool
+    private var storeLease: ProjectStoreLease?
+    private var storeLeaseTask: (id: UUID, task: Task<ProjectStoreLease, Error>)?
+    private var accountReadID = UUID()
+    private var allowanceConfirmation: (accountReadID: UUID, connectionID: UUID)?
+    private var allowanceRead: (id: UUID, account: UUID, connection: UUID, task: Task<UsageAllowance, Error>)?
+    private var canceledLoginID: String?
+    private var earlyLoginCompletions: Set<String> = []
+    private var planThread: String?
+    private var planTurn: String?
+    private var previousPlanTurn: String?
+    private var submittingPlanTurn = false
+    private var planInterruptSent = false
+    private var planWatch = TurnWatch()
+    private var buildTurn: String?
+    private var previousBuildTurn: String?
+    private var buildThread: String?
+    private var developmentEffort: String?
+    private var bundledMissionSupplied = false
+    private var queueDispatchID: UUID?
+    private var queueAcceptanceID: UUID?
+    private var queueRunOnceID: UUID?
+    private var pendingPasses: [ImprovementPass] = []
+    private var activePass: ImprovementPass?
+    var activeImprovementPass: ImprovementPass? { activePass }
+    var queuedImprovementPassCount: Int { pendingPasses.count }
+    private(set) var routineTiming: ImprovementTiming?
+    private var routineDiscoveryReason: String?
+    private(set) var latestImprovementUpdate = ""
+    private var routineTurnEvidence = ImprovementTurnEvidence()
+    private var routineEligibleSuggestionIDs: Set<UUID> = []
+    private var routineLastPassConfirmed = false
+    private var lastRoutineCheckpoint: SuspendingClock.Instant?
+    private var routineScope = ""
+    private var developmentBrief: String?
+    private var stopBuildRequested = false
+    private var buildInterruptSent = false
+    private var submittingBuildTurn = false
+    private var submittedDevelopmentTurn = false
+    private var deferredBuildTerminals: [String: String] = [:]
+    private var buildRunID: UUID?
+    private var buildWatch = TurnWatch()
+    /// A confirmed interaction failure or repeated authorization loop awaiting recovery.
+    private struct ComputerInteractionStall {
+        let reason: String
+        let detectedAt: SuspendingClock.Instant
+        let detectedDate: Date
+        var interruptRequestedAt: SuspendingClock.Instant?
+        var interruptRequested: Bool { interruptRequestedAt != nil }
+    }
+    private var computerInteractionStall: ComputerInteractionStall?
+    private var computerInteractionID: String?
+    private var computerInteractionLastActivity: SuspendingClock.Instant?
+    private var computerApprovalCounts: [String: Int] = [:]
+    private var computerRecoveryRetries = 0
+    private var computerRecoveryInstruction: String?
+    private let computerRecoveryDelay: Duration
+    private let computerQuietDelay: Duration
+    var stalledSessionElapsed: TimeInterval? {
+        guard let stall = computerInteractionStall, let start = buildStarted else { return nil }
+        return max(0, stall.detectedDate.timeIntervalSince(start))
+    }
+    private var recordedBuildKeys: Set<String> = []
+    private var pendingBuildItems: [(text: String, key: String)] = []
+    private var imageThread: String?
+    private var imageTurn: String?
+    private var imageFolder: URL?
+    private var generatedOutputs: [GeneratedImage.Output] = []
+    private var generatedOutputFailures: [String: String] = [:]
+    private var submittingImageTurn = false
+    private var deferredImageTerminal: String?
+    private var imageInterruptSent = false
+    private var imageWatch = TurnWatch()
+    private var imageFailure: String?
+    private(set) var finishingImage = false
+    private var approvalQueue: [Approval] = []
+    private var secretAnswers: Set<String> = []
+    private var reconciling = false
+    private var recoveredTurnCheckedAt: SuspendingClock.Instant?
+    private var inspectedSessionID: String?
+    private var inspectionRequest: UUID?
+    private var savedSessionListRequest: UUID?
+    private var applyingArtifact = false
+    private var changedFiles: [String] = []
+    private var stagedInferenceMessage: (projectID: UUID, messageID: UUID)?
+    private var knownHashes: [String: String] = [:]
+    private var lastPlanText = ""
+    private var stagedDevelopmentTasks: [PreparedDevelopmentTask] = []
+    private var stagedIdeaProposal: IdeaProposal?
+    private var stagedIdeaTitle: String?
+    private var ideaImportCoverage: [Int: IdeaImportCoverage] = [:]
+    private var recordedPlanItems: Set<String> = []
+    private var planDelta = ""
+    private var planPartial = ""
+    private var buildDelta = ""
+    private var buildPartial = ""
+    private var buildRawPreview = ""
+    private var commandRawPreview = ""
+    private var commandDelta = ""
+    private var commandItem: String?
+    private var streamFlush: Task<Void, Never>?
+    private var lastBuildText = ""
+    private var polling: Task<Void, Never>?
+    private var artifactPolling: Task<Void, Never>?
+    private var historyPolling: Task<Void, Never>?
+    private var planFolder: URL?
+    private var plannerSession: (thread: String, project: UUID, fingerprint: String, account: UUID, connection: UUID, documentHashes: [String: String], offeredHashes: [String: String], selectedPath: String?)?
+    private var refreshInProgress: (scope: UUID, task: Task<Bool, Never>)?
+    private var scanRevision: (scope: UUID, revision: String)?
+    private var projectLoadTask: Task<(ProjectStoreLoadResult, PlannerInstructionLoadResult), Never>?
+    private var lastRefreshError: String?
+    private var refreshRetryAfter: SuspendingClock.Instant?
+    private var draftSave: Task<Void, Never>?
+    private var draftSaveDeadline: SuspendingClock.Instant?
+    private var buildCheckpoint: Task<Void, Never>?
+    private var restoringDraft = false
+    private var draftNeedsPersistence = false
+    private var projectSaveRevision = UUID()
+    private var instructionSave: Task<Void, Never>?
+    private var instructionRevision = UUID()
+    private var restoringInstructions = false
+
+    var index: Int? { projects.firstIndex { $0.id == selected } }
+    var project: Project? { index.map { projects[$0] } }
+
+    /// Observe activity-only checkpoints in Build without invalidating the conversation.
+    var activityProject: Project? {
+        access(keyPath: \.activityProject)
+        return project
+    }
+
+    /// Keep Storage's retention preview current as active sessions record more events.
+    var activityRecordCounts: [Int] {
+        access(keyPath: \.activityProject)
+        return projects.map { $0.events.count }
+    }
+
+    var isIdea: Bool { project?.isIdea == true }
+    /// Use the private idea asset scope for thumbnails and reference images before a project exists.
+    var conversationImageRoot: String? {
+        guard let project else { return nil }
+        return project.isIdea ? ProjectStore.ideaImageRoot(at: storeLocation, id: project.id).path : project.root
+    }
+    private var planningScopeReady: Bool {
+        isIdea ? clearedIdeaScope == projectScope.requestID : projectScope.isReady
+    }
+    /// The remembered parent is only a suggestion; creation still requires explicit review.
+    private(set) var preferredIdeaParent: String?
+    var ideaProjectParent: String {
+        let suggested = preferredIdeaParent ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Projects").path
+        let url = URL(fileURLWithPath: suggested, isDirectory: true)
+        if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { return url.resolvingSymlinksInPath().path }
+        return FileManager.default.homeDirectoryForCurrentUser.path
+    }
+    private(set) var revision = ArtifactRevision.full([])
+    private(set) var queueScopeRevision = ArtifactRevision.queueScope([])
+    var canComposeRequest: Bool {
+        connected && projectPersistenceError == nil && queueAcceptanceID == nil && !preparingToQuit && !signingIn && !loginPending && !checkingAllowance && planningScopeReady && !openingProject && !startingBuild && !startingPlan && !planning && !imageGenerating && !applyingArtifact && !importingAttachments && !capturingAttachment
+    }
+    var busy: Bool { cleaningTemporaryFiles || queueAcceptanceID != nil || preparingToQuit || loadingProjects || privateStoreError != nil || signingIn || loginPending || checkingAllowance || planning || building || imageGenerating || startingPlan || startingBuild || applyingArtifact || importingAttachments || capturingAttachment || reconciling || openingProject }
+
+    /// Initialize the workspace with the local app store and bundled transport by default.
+    init(relay: Relay? = nil, storeLocation: URL = ProjectStore.directory, preferences: UserDefaults = .standard, store: ProjectStoreWriter? = nil, openLoginURL: ((URL) -> Bool)? = nil, computerRecoveryDelay: Duration = .seconds(30), computerQuietDelay: Duration = .seconds(90)) {
+        self.computerRecoveryDelay = computerRecoveryDelay
+        self.computerQuietDelay = computerQuietDelay
+        self.relay = relay ?? Relay()
+        self.preferences = preferences
+        self.storeLocation = storeLocation
+        self.store = store ?? (storeLocation == ProjectStore.directory ? .shared : ProjectStoreWriter(location: storeLocation))
+        self.openLoginURL = openLoginURL ?? { NSWorkspace.shared.open($0) }
+        computerUseDecisions = (preferences.dictionary(forKey: "computerUseDecisions") as? [String: String] ?? [:])
+            .filter { $0.value == "accept" || $0.value == "decline" }
+        let retention = preferences.integer(forKey: "buildLogRetention")
+        if BuildHistory.retentionLimits.contains(retention) { buildLogRetention = retention }
+        model = preferences.string(forKey: "planningModel") ?? ""
+        effort = preferences.string(forKey: "planningEffort") ?? ""
+        developmentModel = preferences.string(forKey: "developmentModel") ?? ""
+        developmentReasoning = preferences.string(forKey: "developmentReasoning") ?? ""
+        inferenceBudget = InferenceBudget(rawValue: preferences.string(forKey: "inferenceBudget") ?? "") ?? .efficient
+        preferredIdeaParent = preferences.string(forKey: "ideaProjectParent")
+        self.relay.onEvent = { [weak self] event in self?.receive(event) }
+    }
+
+    /// Load private state off the main thread before opening any project or connection.
+    private func loadProjects() async {
+        guard loadingProjects, storeLease != nil else { return }
+        let task: Task<(ProjectStoreLoadResult, PlannerInstructionLoadResult), Never>
+        if let existing = projectLoadTask { task = existing }
+        else {
+            let location = storeLocation, preferences = preferences
+            task = Task.detached(priority: .userInitiated) {
+                (ProjectStore.loadResult(from: location), ProjectStore.loadInstructionResult(from: location, preferences: preferences))
+            }
+            projectLoadTask = task
+        }
+        let (result, loadedInstructions) = await task.value
+        guard loadingProjects else { return }
+        projects = result.projects
+        instructions = loadedInstructions.text
+        instructionError = loadedInstructions.warning
+        instructionLoadFailed = loadedInstructions.warning != nil
+        let selectedPreference = preferences.string(forKey: "selectedProject")
+        let stored = selectedPreference.flatMap(UUID.init(uuidString:))
+        projectScope.select(selectedPreference == "none" ? nil : visibleProjects.first(where: { $0.id == stored })?.id ?? visibleProjects.first?.id)
+        var historyChanged = false
+        for i in projects.indices {
+            if let intent = projects[i].ideaStudio?.creation {
+                if intent.wasPublished() {
+                    let imageRoot = ProjectStore.ideaImageRoot(at: storeLocation, id: projects[i].id)
+                    projects[i].promoteIdea(intent, privateImageRoot: imageRoot)
+                }
+                else {
+                    intent.discardUnpublishedStaging()
+                    projects[i].ideaStudio?.creation = nil
+                }
+                historyChanged = true
+            }
+            if BuildHistory.trim(&projects[i], to: buildLogRetention) { historyChanged = true }
+            if BuildHistory.retainLatestTurnIdentities(in: &projects[i]) { historyChanged = true }
+            if var items = projects[i].improvementWorkItems, items.contains(where: { $0.status == .working }) {
+                for index in items.indices where items[index].status == .working { items[index].status = .pending }
+                projects[i].improvementWorkItems = items
+                historyChanged = true
+            }
+            if !(projects[i].developmentQueue ?? []).isEmpty {
+                projects[i].restoreDevelopmentQueue()
+                historyChanged = true
+            }
+            if projects[i].buildStatus == "Building" {
+                projects[i].buildStatus = "Disconnected · reconcile before continuing"
+                if projects[i].improvementProgress != nil {
+                    projects[i].improvementProgress = "Previous sequence interrupted · remaining passes were not restarted"
+                    projects[i].improvementSequenceStatus = "Interrupted"
+                    if let timing = projects[i].improvementTiming { projects[i].improvementTiming = timing + " · last recorded time before interruption; not restarted" }
+                }
+            }
+            if projects[i].messages.last?.status == "pending" {
+                projects[i].messages[projects[i].messages.count - 1].status = nil
+                projects[i].messages.append(Message(role: "assistant", text: "The previous session ended before its response was received.", status: "interrupted"))
+            }
+        }
+        restoreDraft()
+        projectLoadTask = nil
+        loadingProjects = false
+        if let warning = result.warning { error = warning }
+        if historyChanged { persist() }
+    }
+
+    /// Refuse to load or mutate shared private state until this application instance owns its lease.
+    private func acquirePrivateStore() async -> Bool {
+        if storeLease != nil { return true }
+        let acquisition: (id: UUID, task: Task<ProjectStoreLease, Error>)
+        if let existing = storeLeaseTask { acquisition = existing }
+        else {
+            let location = storeLocation
+            acquisition = (UUID(), Task.detached(priority: .userInitiated) { try ProjectStore.acquireInstanceLease(at: location) })
+            storeLeaseTask = acquisition
+        }
+        do {
+            let lease = try await acquisition.task.value
+            guard storeLeaseTask?.id == acquisition.id else { return storeLease != nil }
+            storeLease = lease
+            storeLeaseTask = nil
+            if privateStoreError != nil { loadingProjects = true; error = nil }
+            privateStoreError = nil; privateStoreInUse = false
+            return true
+        } catch {
+            guard storeLeaseTask?.id == acquisition.id else { return storeLease != nil }
+            storeLeaseTask = nil
+            loadingProjects = false; connected = false
+            privateStoreError = error.localizedDescription
+            privateStoreInUse = error is ProjectStoreLeaseError
+            status = privateStoreInUse ? "Blueprint already open" : "Private state unavailable"
+            return false
+        }
+    }
+
+    /// Activate the already-running native app from a duplicate instance's blocked state.
+    func activateExistingInstance() {
+        guard privateStoreInUse, let bundle = Bundle.main.bundleIdentifier,
+              let existing = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first(where: {
+                  $0.processIdentifier != ProcessInfo.processInfo.processIdentifier && !$0.isTerminated
+              }), existing.activate(options: [.activateAllWindows]) else {
+            error = "Could not activate the other Blueprint instance. Switch to it in the Dock or close it before retrying."
+            return
+        }
+    }
+
+    /// Delay approval presentation while another application modal is being reviewed.
+    func setBlockingDialog(_ id: String, presented: Bool) {
+        if presented {
+            if !blockingDialogs.contains(id) { blockingDialogs.insert(id) }
+        } else if blockingDialogs.contains(id) { blockingDialogs.remove(id) }
+    }
+
+    /// Prevent cleanup while a development turn is active or its terminal state is unknown.
+    var canCleanTemporaryFiles: Bool {
+        guard !busy, let project, project.buildSubmissionPending != true else { return false }
+        let status = project.buildStatus.lowercased()
+        return status != "building" && !status.contains("still active") && !status.contains("disconnected") && status != "history unavailable"
+    }
+
+    /// Pause new development dispatch while reviewed temporary entries are removed off the main thread.
+    func cleanTemporaryFiles(_ entries: [TemporaryStorage.Entry], projectID: UUID) async -> [String] {
+        guard selected == projectID, canCleanTemporaryFiles else { return ["Wait for development and history reconciliation to finish."] }
+        cleaningTemporaryFiles = true
+        defer { cleaningTemporaryFiles = false; scheduleQueuedDevelopment() }
+        return await Task.detached(priority: .utility) { TemporaryStorage.clean(entries) }.value
+    }
+
+    /// Connect to Codex using managed ChatGPT authentication only.
+    func connect() async {
+        guard await acquirePrivateStore() else { return }
+        if loadingProjects { await loadProjects() }
+        guard !busy else { return }
+        openingProject = true
+        defer { openingProject = false }
+        projectScope.invalidate()
+        clearedIdeaScope = nil
+        scanRevision = nil; refreshRetryAfter = nil
+        clearPlannerSession()
+        connected = false; status = "Connecting…"; invalidateAllowance(); allowanceError = nil
+        do {
+            try await relay.start()
+            try await readAccount()
+            if let project { try await bindProject(project) }
+            else { _ = try await relay.local("clear") }
+            if polling == nil {
+                polling = Task { [weak self] in
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                        guard let self else { return }
+                        self.pollCurrentState()
+                    }
+                }
+            }
+        } catch { connected = false; status = "Disconnected"; report(error) }
+    }
+
+    /// Keep elapsed-time checkpoints and artifact discovery independent from slow saved-history reads.
+    private func pollCurrentState() {
+        checkRoutineCheckpoint()
+        scheduleQueuedDevelopment()
+        if artifactPolling == nil {
+            artifactPolling = Task { [weak self] in
+                guard let self else { return }
+                defer { self.artifactPolling = nil }
+                guard !Task.isCancelled else { return }
+                await self.refresh()
+            }
+        }
+        if historyPolling == nil {
+            historyPolling = Task { [weak self] in
+                guard let self else { return }
+                defer { self.historyPolling = nil }
+                guard !Task.isCancelled else { return }
+                await self.checkRecoveredTurn()
+                await self.checkLiveDevelopmentTurn()
+                await self.checkLivePlanningTurn()
+                await self.checkLiveImageTurn()
+            }
+        }
+    }
+
+    /// Read the active managed account and discover the actual model catalog.
+    private func readAccount() async throws {
+        let request = accountReadID
+        let connection = relay.connectionID
+        do {
+            let result = try await relay.request("account/read", ["refreshToken": false]) as? JSON
+            guard request == accountReadID, connection == relay.connectionID else { return }
+            guard let account = result?["account"] as? JSON, account["type"] as? String == "chatgpt" else {
+                connected = false; status = "Sign in with ChatGPT"; models = []; invalidateAllowance(); return
+            }
+            var catalog: [JSON] = []
+            var cursor: String?
+            var cursors = Set<String>(), modelIDs = Set<String>()
+            repeat {
+                var params: JSON = [:]
+                if let cursor { params["cursor"] = cursor }
+                let list = try await relay.request("model/list", params) as? JSON
+                guard request == accountReadID, connection == relay.connectionID else { return }
+                guard let page = list?["data"] as? [JSON] else {
+                    throw BlueprintError(message: "Could not discover the managed account's available models.")
+                }
+                catalog += page.filter { item in
+                    guard let id = item["id"] as? String, !id.isEmpty else { return false }
+                    return modelIDs.insert(id).inserted
+                }
+                cursor = list?["nextCursor"] as? String
+                if let cursor, !cursors.insert(cursor).inserted { throw BlueprintError(message: "Repeated model catalog cursor.") }
+            } while cursor != nil
+            let available = catalog.compactMap { item -> CatalogModel? in
+                guard let id = item["id"] as? String else { return nil }
+                let efforts = (item["supportedReasoningEfforts"] as? [JSON] ?? []).compactMap { $0["reasoningEffort"] as? String }
+                return CatalogModel(id: id, name: item["displayName"] as? String ?? id, efforts: efforts, defaultEffort: item["defaultReasoningEffort"] as? String ?? "medium")
+            }
+            if available != models { models = available }
+            defaultManagedModel = catalog.first(where: { $0["isDefault"] as? Bool == true })?["id"] as? String ?? models.first?.id ?? ""
+            if !developmentModel.isEmpty, !models.contains(where: { $0.id == developmentModel }) { developmentModel = "" }
+            if !developmentReasoning.isEmpty, !developmentReasoningOptions.contains(developmentReasoning) { developmentReasoning = "" }
+            if !models.contains(where: { $0.id == model }) {
+                model = catalog.first(where: { $0["isDefault"] as? Bool == true })?["id"] as? String ?? models.first?.id ?? ""
+            }
+            if let selectedModel = models.first(where: { $0.id == model }), !selectedModel.efforts.contains(effort) {
+                effort = selectedModel.efforts.contains("low") ? "low" : selectedModel.defaultEffort
+            }
+            if !connected { connected = true }
+            let accountStatus = "ChatGPT · \(account["planType"] as? String ?? "Connected")"
+            if status != accountStatus { status = accountStatus }
+        } catch {
+            guard request == accountReadID, connection == relay.connectionID else { return }
+            connected = false; status = "Account verification failed · reconnect"; models = []; invalidateAllowance()
+            throw error
+        }
+    }
+
+    /// Revoke the previous account's readiness immediately and verify only the current notification's context.
+    private func refreshManagedAccount() {
+        if let i = index, hasWaitingDevelopmentTasks, projects[i].developmentQueuePaused != true {
+            projects[i].developmentQueuePaused = true
+            projects[i].developmentQueueNotice = "The account connection changed. Review waiting work before resuming."
+            persist()
+        }
+        invalidateAllowance()
+        connected = false; status = "Connecting…"
+        let request = accountReadID, connection = relay.connectionID
+        Task { [weak self] in
+            guard let self, self.accountReadID == request, self.relay.connectionID == connection else { return }
+            do { try await self.readAccount() } catch { self.report(error) }
+        }
+    }
+
+    /// Share an in-flight managed allowance check between simultaneous planning and development preparations.
+    private func readAllowance() async throws -> UsageAllowance {
+        let account = accountReadID
+        guard let connection = relay.connectionID else { throw BlueprintError(message: "Reconnect before checking included usage.") }
+        if let current = allowanceRead, current.account == account, current.connection == connection {
+            return try await current.task.value
+        }
+        allowanceConfirmation = nil
+        let id = UUID()
+        let task = Task { try await fetchAllowance(account: account, connection: connection) }
+        allowanceRead = (id, account, connection, task)
+        defer { if allowanceRead?.id == id { allowanceRead = nil } }
+        return try await task.value
+    }
+
+    /// Read managed identity and the server's actual included-usage snapshot for the confirmed connection.
+    private func fetchAllowance(account: UUID, connection: UUID) async throws -> UsageAllowance {
+        let auth: JSON?
+        do { auth = try await relay.request("account/read", ["refreshToken": true]) as? JSON }
+        catch {
+            if account == accountReadID, connection == relay.connectionID {
+                connected = false; status = "Sign in again or reconnect"; models = []; invalidateAllowance()
+            }
+            throw error
+        }
+        guard account == accountReadID, connection == relay.connectionID else {
+            throw BlueprintError(message: "The managed account changed during the allowance check. Recheck before retrying.")
+        }
+        guard AccountAccess.managed(auth) else {
+            connected = false; status = "Sign in with ChatGPT"; models = []; invalidateAllowance()
+            throw BlueprintError(message: "Managed ChatGPT sign-in is required.")
+        }
+        let response = try await relay.request("account/rateLimits/read") as? JSON
+        guard account == accountReadID, connection == relay.connectionID else {
+            throw BlueprintError(message: "The managed account changed during the allowance check. Recheck before retrying.")
+        }
+        guard let snapshot = UsageAllowance(response: response) else {
+            allowance = nil
+            throw BlueprintError(message: "Included ChatGPT usage could not be confirmed.")
+        }
+        allowance = snapshot
+        allowanceError = nil
+        allowanceConfirmation = snapshot.permitted ? (account, connection) : nil
+        return snapshot
+    }
+
+    /// Invalidate any in-flight account response and previous allowance on an identity or connection change.
+    private func invalidateAllowance() {
+        accountReadID = UUID()
+        allowanceRead = nil
+        allowanceConfirmation = nil
+        allowance = nil
+        allowanceError = nil
+        invalidateSavedSessionContext()
+    }
+
+    /// Reject turn submission if the account or connection changed during intervening preparation.
+    private func requireCurrentAllowance() throws {
+        guard connected, let confirmation = allowanceConfirmation,
+              confirmation.accountReadID == accountReadID,
+              confirmation.connectionID == relay.connectionID else {
+            throw BlueprintError(message: "Included usage is no longer confirmed for the current account. Recheck before starting another turn.")
+        }
+    }
+
+    /// Verify included usage before starting any inference turn.
+    private func checkAllowance() async throws {
+        let snapshot: UsageAllowance
+        do { snapshot = try await readAllowance() }
+        catch { allowanceError = error.localizedDescription; throw error }
+        guard snapshot.permitted else {
+            throw BlueprintError(message: "Included ChatGPT usage is exhausted or unavailable. Check the account allowance and retry after it is restored.")
+        }
+    }
+
+    /// Refresh subscription allowance on explicit request without starting inference.
+    func refreshAllowance() async {
+        guard connected, !busy else { return }
+        checkingAllowance = true; allowanceError = nil
+        defer { checkingAllowance = false }
+        do { _ = try await readAllowance() }
+        catch { allowanceError = error.localizedDescription }
+    }
+
+    /// Open one official managed sign-in flow and retain its identity until completion.
+    func signIn() async {
+        guard !busy else { return }
+        signingIn = true; canceledLoginID = nil; earlyLoginCompletions.removeAll()
+        defer { signingIn = false }
+        do {
+            let result = try await relay.request("account/login/start", ["type": "chatgpt"]) as? JSON
+            guard result?["type"] as? String == "chatgpt", let id = result?["loginId"] as? String else {
+                throw BlueprintError(message: "Managed ChatGPT sign-in was not confirmed.")
+            }
+            if earlyLoginCompletions.remove(id) != nil { return }
+            guard let address = result?["authUrl"] as? String, let target = URL(string: address),
+                  target.scheme == "https", target.user == nil, target.password == nil,
+                  let host = target.host?.lowercased(), host == "openai.com" || host.hasSuffix(".openai.com") else {
+                canceledLoginID = id
+                _ = try? await relay.request("account/login/cancel", ["loginId": id])
+                throw BlueprintError(message: "No supported sign-in URL was returned.")
+            }
+            pendingLoginID = id
+            guard openLoginURL(target) else {
+                canceledLoginID = id
+                _ = try? await relay.request("account/login/cancel", ["loginId": id])
+                pendingLoginID = nil
+                throw BlueprintError(message: "Could not open the sign-in page.")
+            }
+        } catch { report(error) }
+    }
+
+    /// Cancel the current official login without logging out or changing an existing account.
+    func cancelSignIn() async {
+        guard !signingIn, let id = pendingLoginID else { return }
+        signingIn = true
+        canceledLoginID = id
+        invalidateAllowance()
+        defer { signingIn = false }
+        do {
+            let result = try await relay.request("account/login/cancel", ["loginId": id]) as? JSON
+            guard let status = result?["status"] as? String, ["canceled", "notFound"].contains(status) else {
+                throw BlueprintError(message: "The sign-in cancellation was not confirmed.")
+            }
+            if pendingLoginID == id { pendingLoginID = nil }
+            try await readAccount()
+        } catch {
+            if pendingLoginID == id { canceledLoginID = nil }
+            report(error)
+        }
+    }
+
+    /// Ask the user to choose or create the local project directory.
+    func chooseProject() {
+        guard !busy else { return }
+        openingProject = true
+        let panel = NSOpenPanel()
+        panel.appearance = preferredPanelAppearance
+        panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
+        panel.prompt = "Open project"
+        guard panel.runModal() == .OK, let url = panel.url else { openingProject = false; return }
+        Task {
+            do {
+                let result = try await Task.detached(priority: .userInitiated) { try Self.inspectFolder(url) }.value
+                openingProject = false
+                if let existing = projects.first(where: { $0.root == result.0.path }) { select(existing.id); return }
+                var project = Project(name: url.lastPathComponent, root: result.0.path)
+                project.newProject = result.1
+                projects.append(project)
+                select(project.id)
+            } catch {
+                openingProject = false
+                report(error)
+            }
+        }
+    }
+
+    /// Start a blank private idea without inspecting or creating a project directory.
+    func newIdea() {
+        guard !busy, projectPersistenceError == nil else { return }
+        checkpointDraft()
+        if let empty = visibleProjects.first(where: { project in
+            guard let studio = project.ideaStudio else { return false }
+            return project.messages.isEmpty && project.draft == nil && studio.proposal == nil
+                && studio.documents.isEmpty && studio.importedPrompts.isEmpty
+                && studio.customTitle != true && !studio.importingSpecification && studio.creation == nil
+        }) {
+            select(empty.id)
+            return
+        }
+        var idea = Project(name: "Untitled idea", root: "")
+        idea.ideaStudio = IdeaStudioState()
+        projects.insert(idea, at: 0)
+        select(idea.id)
+    }
+
+    /// Mark the next submitted message as an imported specification and preserve its exact text.
+    func beginIdeaImport() {
+        guard isIdea, let i = index, !busy else { return }
+        projects[i].ideaStudio?.importingSpecification = true
+        persist()
+    }
+
+    /// Return to ordinary brainstorming without removing the unsent text.
+    func cancelIdeaImport() {
+        guard isIdea, let i = index, !busy else { return }
+        projects[i].ideaStudio?.importingSpecification = false
+        persist()
+    }
+
+    /// Apply the user's explicit import status decision and require a fresh proposal.
+    @discardableResult func setIdeaImportSuperseded(_ importIndex: Int, superseded: Bool) -> Bool {
+        guard isIdea, let i = index, !busy, projectPersistenceError == nil,
+              var studio = projects[i].ideaStudio, studio.creation == nil,
+              !studio.importingSpecification, studio.importedPrompts.indices.contains(importIndex),
+              (studio.supersededImports ?? []).contains(importIndex) != superseded else { return false }
+        studio.setImportSuperseded(importIndex, superseded: superseded)
+        projects[i].ideaStudio = studio
+        persist()
+        return true
+    }
+
+    /// Dismiss an outdated proposal while retaining all exploratory conversation and draft documents.
+    func dismissIdeaProposal() {
+        guard isIdea, let i = index, !busy else { return }
+        projects[i].ideaStudio?.proposal = nil
+        persist()
+    }
+
+    /// Choose the parent of a prospective project without creating anything.
+    func chooseIdeaParent(current: String? = nil) -> String? {
+        guard !busy else { return nil }
+        let panel = NSOpenPanel()
+        panel.appearance = preferredPanelAppearance
+        panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
+        panel.directoryURL = URL(fileURLWithPath: current ?? ideaProjectParent)
+        panel.prompt = "Choose parent folder"
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        return url.resolvingSymlinksInPath().path
+    }
+
+    /// Change the default suggestion while retaining explicit destination review for each new project.
+    func setIdeaProjectParent() {
+        guard let parent = chooseIdeaParent() else { return }
+        preferredIdeaParent = parent
+        preferences.set(parent, forKey: "ideaProjectParent")
+    }
+
+    /// Convert the selected idea only after the user reviews the exact name, folder and specification.
+    @discardableResult func createIdeaProject(_ proposal: IdeaProposal, parent: String, folder: String) async -> Bool {
+        guard isIdea, !busy, projectPersistenceError == nil, let i = index,
+              let studio = projects[i].ideaStudio else { return false }
+        guard studio.canCreateProject, studio.proposal?.id == proposal.id else {
+            error = "Review the current project proposal and any newly imported requirements before creating a folder."
+            return false
+        }
+        let projectID = projects[i].id
+        checkpointDraft()
+        let imageRoot = ProjectStore.ideaImageRoot(at: storeLocation, id: projectID)
+        let references = Set(projects[i].messages.flatMap(\.images) + (projects[i].draft?.images ?? []))
+        let imagePaths = references.compactMap { RasterImage.referencePath(URL(fileURLWithPath: $0), root: imageRoot.path) }.sorted()
+        guard imagePaths.count == references.count else {
+            error = "A referenced idea image is outside the private idea scope. Resolve the reference before creating a project."
+            return false
+        }
+        let intent = IdeaCreationIntent(parent: parent, folder: folder, proposal: proposal, imagePaths: imagePaths)
+        error = nil
+        openingProject = true; creatingIdeaProject = true
+        defer { openingProject = false; creatingIdeaProject = false }
+        do {
+            guard studio.creation == nil else { throw BlueprintError(message: "A project creation is already pending.") }
+            try intent.validate()
+            projects[i].ideaStudio?.creation = intent
+            projects[i].ideaStudio?.proposal = proposal
+            persist()
+            try await flushProjectCheckpoint()
+            try await Task.detached(priority: .userInitiated) { try intent.create(studio: studio, privateImageRoot: imageRoot) }.value
+            guard selected == projectID, let current = index else { return false }
+            clearPlannerSession()
+            projects[current].promoteIdea(intent, privateImageRoot: imageRoot)
+            restoreDraft()
+            projectScope.select(projectID)
+            clearedIdeaScope = nil
+            preferences.set(parent, forKey: "ideaProjectParent")
+            preferredIdeaParent = parent
+            tab = "Specification"
+            selectedArtifact = ".blueprint/product.md"
+            revealInspectorRequest = UUID()
+            persist()
+            try await flushProjectCheckpoint()
+            if connected, let project { try await bindProject(project) }
+            return true
+        } catch {
+            if selected == projectID, let current = index, projects[current].isIdea,
+               projects[current].ideaStudio?.creation?.id == intent.id, !intent.wasPublished() {
+                projects[current].ideaStudio?.creation = nil
+                persist()
+            }
+            report(error)
+            return !isIdea
+        }
+    }
+
+    /// Match explicit application appearance while preserving system appearance for the System setting.
+    private var preferredPanelAppearance: NSAppearance? {
+        switch preferences.string(forKey: "appearance") {
+        case "Dark": return NSAppearance(named: .darkAqua)
+        case "Light": return NSAppearance(named: .aqua)
+        default: return nil
+        }
+    }
+
+    /// Inspect only the first meaningful entry so large folders do not block project opening.
+    private nonisolated static func inspectFolder(_ url: URL) throws -> (URL, Bool) {
+        let folder = url.resolvingSymlinksInPath()
+        guard let entries = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil,
+                                                           options: [.skipsSubdirectoryDescendants]) else {
+            throw BlueprintError(message: "Could not inspect the selected folder.")
+        }
+        for case let entry as URL in entries where entry.lastPathComponent != ".DS_Store" { return (folder, false) }
+        return (folder, true)
+    }
+
+    /// Switch the active project and reload its portable artifacts.
+    func select(_ id: UUID?) {
+        guard !busy, id != selected else { return }
+        if let id {
+            guard let target = projects.firstIndex(where: { $0.id == id }) else { return }
+            if projects[target].removedFromWorkspace == true { projects[target].removedFromWorkspace = nil }
+        }
+        if let i = index, hasWaitingDevelopmentTasks, projects[i].developmentQueuePaused != true {
+            projects[i].developmentQueuePaused = true
+            projects[i].developmentQueueNotice = "Paused when you switched projects."
+        }
+        queueRunOnceID = nil
+        clearPlannerSession()
+        livePlanningUsage = nil; liveDevelopmentUsage = nil
+        checkpointDraft()
+        specialists = []
+        projectScope.select(id)
+        buildInstallTarget = nil
+        clearedIdeaScope = nil
+        restoreDraft()
+        artifacts = []; artifactWarnings = []; scanRevision = nil; refreshRetryAfter = nil; selectedArtifact = nil; recoveredTurnCheckedAt = nil
+        invalidateSavedSessionContext()
+        preferences.set(id?.uuidString ?? "none", forKey: "selectedProject")
+        persist()
+        guard let project else {
+            openingProject = true
+            Task {
+                defer { openingProject = false }
+                _ = try? await relay.local("clear")
+            }
+            return
+        }
+        openingProject = true
+        Task {
+            defer { openingProject = false }
+            do { try await bindProject(project) }
+            catch { connected = false; status = "Project unavailable · reconnect"; report(error) }
+        }
+    }
+
+    /// Remove a project from the sidebar while preserving files, drafts and conversation history.
+    @discardableResult func removeProjectFromWorkspace(_ id: UUID) -> Bool {
+        guard projects.first(where: { $0.id == id })?.isIdea == false else { return false }
+        return hideWorkspaceItem(id)
+    }
+
+    /// Archive a private idea without losing its conversation, specification or reference images.
+    @discardableResult func archiveIdea(_ id: UUID) -> Bool {
+        guard let studio = projects.first(where: { $0.id == id })?.ideaStudio, studio.creation == nil else { return false }
+        return hideWorkspaceItem(id)
+    }
+
+    /// Permanently remove an archived idea's saved workspace record.
+    @discardableResult func removeArchivedIdea(_ id: UUID) -> Bool {
+        guard !busy, projectPersistenceError == nil, selected != id,
+              let target = projects.firstIndex(where: { $0.id == id }),
+              projects[target].removedFromWorkspace == true,
+              let studio = projects[target].ideaStudio, studio.creation == nil else { return false }
+        projects.remove(at: target)
+        persist()
+        return true
+    }
+
+    /// Keep a workspace item privately recoverable when the user removes or archives it.
+    private func hideWorkspaceItem(_ id: UUID) -> Bool {
+        guard !busy, projectPersistenceError == nil,
+              let target = projects.firstIndex(where: { $0.id == id }),
+              projects[target].removedFromWorkspace != true else { return false }
+        projects[target].removedFromWorkspace = true
+        if selected == id {
+            select(visibleProjects.first(where: { !$0.isIdea })?.id ?? visibleProjects.first?.id)
+        } else {
+            persist()
+        }
+        return true
+    }
+
+    /// Confirm the filesystem root before permitting any access to its artifacts.
+    private func bindProject(_ project: Project) async throws {
+        let request = projectScope.requestID
+        if project.isIdea {
+            guard let reply = try await relay.local("clear") as? JSON, reply["cleared"] as? Bool == true,
+                  request == projectScope.requestID, selected == project.id else {
+                throw BlueprintError(message: "Could not confirm the idea's isolated planning scope.")
+            }
+            clearedIdeaScope = request
+            return
+        }
+        _ = try await relay.local("select", ["root": project.root])
+        projectScope.confirm(project.id, request: request)
+        guard projectScope.isReady else { throw BlueprintError(message: "Project opening was interrupted. Reconnect before continuing.") }
+        await refresh()
+        await reconcile()
+    }
+
+    /// Update the private display name without renaming project files.
+    func rename(_ name: String) {
+        guard let i = index, !name.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        projects[i].name = name
+        if projects[i].isIdea { projects[i].ideaStudio?.customTitle = true }
+        persist()
+    }
+
+    /// A linked recommendation is reserved by an approved waiting task or the active writer.
+    func isRecommendationReserved(_ id: UUID) -> Bool {
+        project?.hasQueuedRecommendation(id) == true || (building && project?.developmentTaskRun?.workItemID == id)
+    }
+
+    /// Add or prioritize a finding for the next authorized improvement turn, retaining user follow-ups.
+    @discardableResult func addImprovementWorkItem(_ title: String, notes: String? = nil) -> Bool {
+        guard let i = index, !projects[i].isIdea, !preparingToQuit, projectPersistenceError == nil else { return false }
+        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let note = notes?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.count <= 200, !clean.contains("|"), !clean.contains("\n"), (note?.count ?? 0) <= 2000 else { return false }
+        var items = projects[i].improvementWorkItems ?? []
+        var item = ImprovementWorkItem(title: clean, detail: "Requested by user", userPriority: true, priority: .high, prioritySetByUser: true)
+        if let existing = items.firstIndex(where: { ImprovementWorkItem.titleKey($0.title) == ImprovementWorkItem.titleKey(clean) }) {
+            guard !isRecommendationReserved(items[existing].id) else {
+                error = "This recommendation already has an approved development task. Review the development queue."
+                return false
+            }
+            item = items.remove(at: existing)
+            item.userPriority = true
+            item.priority = .high
+            item.prioritySetByUser = true
+            if item.status == .completed || !item.isChecklistItem { item.status = .pending }
+        }
+        if let note, !note.isEmpty, item.userNotes != note {
+            item.userNotes = String(([item.userNotes, note].compactMap { $0 }.joined(separator: "\n")).suffix(4000))
+        }
+        items.insert(item, at: 0)
+        projects[i].improvementWorkItems = items
+        persist()
+        return true
+    }
+
+    /// Explicitly add an agent recommendation to the existing checklist without widening routine authority.
+    @discardableResult func queueSuggestion(_ id: UUID) -> Bool {
+        guard let i = index, !projects[i].isIdea, !preparingToQuit, projectPersistenceError == nil,
+              let offset = projects[i].improvementWorkItems?.firstIndex(where: { $0.id == id }),
+              let item = projects[i].improvementWorkItems?[offset], item.status == .suggested,
+              !isRecommendationReserved(id) else { return false }
+        projects[i].improvementWorkItems?[offset].status = .pending
+        projects[i].improvementWorkItems?[offset].prioritySetByUser = true
+        projects[i].improvementWorkItems?[offset].userPriority = item.effectivePriority == .high
+        persist()
+        return true
+    }
+
+    /// Dismiss or reopen a proposal without removing its evidence or altering current work.
+    @discardableResult func setSuggestionDismissed(_ id: UUID, dismissed: Bool) -> Bool {
+        guard let i = index, !preparingToQuit, !startingBuild, projectPersistenceError == nil,
+              let offset = projects[i].improvementWorkItems?.firstIndex(where: { $0.id == id }),
+              let item = projects[i].improvementWorkItems?[offset], item.suggestion != nil else { return false }
+        if dismissed {
+            guard item.status == .suggested || item.status == .pending || item.status == .blocked else { return false }
+            guard !isRecommendationReserved(id) else {
+                error = "This recommendation has an approved waiting or active development task. Review that task before dismissing the recommendation."
+                return false
+            }
+            for task in projects[i].preparedTasks where task.workItemID == id {
+                projects[i].removePreparedTask(task.id)
+            }
+            projects[i].improvementWorkItems?[offset].status = .dismissed
+        } else {
+            guard item.status == .dismissed || item.status == .completed else { return false }
+            projects[i].improvementWorkItems?[offset].status = item.status == .completed ? .pending : .suggested
+        }
+        persist()
+        return true
+    }
+
+    /// Prepare an existing suggestion for explicit review without sending a planning or build request.
+    @discardableResult func prepareSuggestion(_ id: UUID) -> Bool {
+        guard let i = index, !projects[i].isIdea, !preparingToQuit, projectPersistenceError == nil,
+              !planning, !startingPlan, !startingBuild, !isRecommendationReserved(id),
+              !projects[i].preparedTasks.contains(where: { $0.workItemID == id }),
+              let item = projects[i].improvementWorkItems?.first(where: { $0.id == id }),
+              let context = item.recommendationTaskContext, [.suggested, .pending, .blocked].contains(item.status) else { return false }
+        let request = "Implement the reviewed next step: \(item.title)."
+        let brief = "\(request)\n\n\(context)" +
+            "\n\nInspect the actual project, confirm the finding, implement only this reviewed scope, verify the result with appropriate checks, and update the relevant workbook documents. Report evidence and remaining opportunities."
+        projects[i].addPreparedTask(PreparedDevelopmentTask(brief: brief, requestedMessage: request,
+                                                            images: [], workItemID: id, specificationRevision: revision, shortTitle: item.title,
+                                                            scopeRevision: queueScopeRevision))
+        persist()
+        return true
+    }
+
+    /// Save the user's own follow-up without changing a suggestion's queue or review status.
+    @discardableResult func setSuggestionNotes(_ id: UUID, notes: String) -> Bool {
+        guard let i = index, !preparingToQuit, projectPersistenceError == nil,
+              let offset = projects[i].improvementWorkItems?.firstIndex(where: { $0.id == id }),
+              projects[i].improvementWorkItems?[offset].suggestion != nil else { return false }
+        let clean = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.count <= 4000 else { return false }
+        projects[i].improvementWorkItems?[offset].userNotes = clean.isEmpty ? nil : clean
+        persist()
+        return true
+    }
+
+    /// Change a finding's explicit priority without losing its status, notes or evidence.
+    func setImprovementPriority(_ id: UUID, priority: ImprovementWorkItem.Priority) {
+        guard let i = index, !preparingToQuit, projectPersistenceError == nil, var items = projects[i].improvementWorkItems,
+              let offset = items.firstIndex(where: { $0.id == id }) else { return }
+        items[offset].priority = priority
+        items[offset].prioritySetByUser = true
+        items[offset].userPriority = priority == .high
+        projects[i].improvementWorkItems = items
+        persist()
+    }
+
+    /// Save project mappings and private conversation history atomically.
+    func persist() {
+        guard storeLease != nil else { return }
+        flushBuildActivity()
+        for i in projects.indices where projects[i].events.count > buildLogRetention {
+            BuildHistory.trim(&projects[i], to: buildLogRetention)
+        }
+        buildCheckpoint?.cancel()
+        buildCheckpoint = nil
+        updateDraft()
+        draftNeedsPersistence = false
+        let revision = UUID()
+        projectSaveRevision = revision
+        store.save(projects, onSuccess: { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.projectSaveRevision == revision else { return }
+                if let failure = self.projectPersistenceError {
+                    if self.error == failure { self.error = nil }
+                    self.projectPersistenceError = nil
+                }
+            }
+        }) { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self, self.projectSaveRevision == revision else { return }
+                // A failed snapshot has not been persisted, even when the in-memory draft is unchanged.
+                self.draftNeedsPersistence = true
+                self.projectPersistenceError = self.redacted(error.localizedDescription)
+                self.report(error)
+            }
+        }
+    }
+
+    /// Change the app-wide retention limit and immediately save the bounded activity of each project.
+    func setBuildLogRetention(_ limit: Int) {
+        guard BuildHistory.retentionLimits.contains(limit), limit != buildLogRetention else { return }
+        buildLogRetention = limit
+        preferences.set(limit, forKey: "buildLogRetention")
+        persist()
+    }
+
+    /// Restore the selected project's draft without scheduling a redundant save.
+    private func restoreDraft() {
+        restoringDraft = true
+        composer = project?.draft?.text ?? ""
+        attachments = project?.draft?.images.map { URL(fileURLWithPath: $0) } ?? []
+        restoringDraft = false
+    }
+
+    /// Save drafts after a short editing pause; project changes and quit checkpoint immediately.
+    private func scheduleDraftSave() {
+        guard !restoringDraft, selected != nil else { return }
+        let clock = SuspendingClock()
+        draftSaveDeadline = clock.now.advanced(by: .milliseconds(400))
+        guard draftSave == nil else { return }
+        draftSave = Task { [weak self] in
+            while let deadline = self?.draftSaveDeadline {
+                do { try await clock.sleep(until: deadline) } catch { return }
+                guard let self else { return }
+                if self.draftSaveDeadline == deadline {
+                    self.checkpointDraft()
+                    return
+                }
+            }
+        }
+    }
+
+    /// Copy current composer contents into the selected project's private snapshot.
+    @discardableResult private func updateDraft() -> Bool {
+        guard !restoringDraft, let i = index else { return false }
+        let draft = ProjectDraft(text: composer, images: attachments.map(\.path))
+        let value = draft.isEmpty ? nil : draft
+        guard storedProjects[i].draft != value else { return false }
+        // Draft checkpoints are private persistence state. The live composer already supplies the text.
+        storedProjects[i].draft = value
+        return true
+    }
+
+    /// Persist the latest unsent input before switching project or closing the app.
+    func checkpointDraft() {
+        draftSave?.cancel()
+        draftSave = nil
+        draftSaveDeadline = nil
+        if updateDraft() || draftNeedsPersistence || projectPersistenceError != nil { persist() }
+    }
+
+    /// Debounce edits to global planner instructions without blocking the editor.
+    private func scheduleInstructionSave() {
+        guard storeLease != nil, !loadingProjects, !restoringInstructions else { return }
+        instructionSave?.cancel()
+        instructionRevision = UUID()
+        instructionLoadFailed = false
+        instructionError = nil
+        instructionSaveStatus = .saving
+        instructionSave = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+            self?.checkpointInstructions()
+        }
+    }
+
+    /// Retry reading the existing private instructions without saving the temporary fallback.
+    func retryInstructionLoad() async {
+        guard storeLease != nil, instructionLoadFailed, !reloadingInstructions, !loadingProjects, !preparingToQuit else { return }
+        reloadingInstructions = true
+        defer { reloadingInstructions = false }
+        let revision = instructionRevision, location = storeLocation, preferences = preferences
+        let loaded = await Task.detached(priority: .userInitiated) {
+            ProjectStore.loadInstructionResult(from: location, preferences: preferences, createIfMissing: false)
+        }.value
+        guard instructionRevision == revision, instructionLoadFailed else { return }
+        instructionError = loaded.warning
+        instructionLoadFailed = loaded.warning != nil
+        if !instructionLoadFailed {
+            restoringInstructions = true
+            instructions = loaded.text
+            restoringInstructions = false
+            instructionSaveStatus = .unchanged
+        }
+    }
+
+    /// Queue pending instructions, or retry a previous write failure.
+    private func checkpointInstructions() {
+        guard storeLease != nil, instructionSave != nil || (instructionError != nil && !instructionLoadFailed) else { return }
+        instructionSave?.cancel()
+        instructionSave = nil
+        let revision = instructionRevision
+        instructionError = nil
+        instructionSaveStatus = .saving
+        store.saveInstructions(instructions) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.instructionRevision == revision else { return }
+                switch result {
+                case .success: self.instructionSaveStatus = .saved
+                case .failure(let error):
+                    self.instructionSaveStatus = .unchanged
+                    self.instructionError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    /// Checkpoint all current private editor state before quitting or retrying its save.
+    func checkpointPrivateState() {
+        checkpointDraft()
+        if buildCheckpoint != nil { persist() }
+        checkpointInstructions()
+    }
+
+    /// Confirm private editor state before stopping sessions, then confirm their final recorded outcome.
+    func prepareForQuit() async -> Bool {
+        guard !preparingToQuit, canFinalizeQuit() else { return false }
+        if storeLease == nil { return true }
+        preparingToQuit = true
+        defer { preparingToQuit = false }
+        if loadingProjects { await loadProjects() }
+        do { try await checkpointAndFlushLatestPrivateState() }
+        catch {
+            reportQuitFailure(error)
+            return false
+        }
+        guard canFinalizeQuit() else { return false }
+
+        polling?.cancel()
+        polling = nil
+        artifactPolling?.cancel()
+        historyPolling?.cancel()
+        discardStagedInferenceMessage()
+        if planning { finishPlan("interrupted") }
+        if building { finishBuild("interrupted") }
+        if imageGenerating {
+            if let i = index, projects[i].messages.last?.status == "pending" {
+                projects[i].messages[projects[i].messages.count - 1].status = nil
+                projects[i].messages.append(Message(role: "assistant", text: "Blueprint closed before image generation finished.", status: "interrupted"))
+                persist()
+            }
+            imageGenerating = false; finishingImage = false; generatedOutputs = []; generatedOutputFailures = [:]; deferredImageTerminal = nil
+            imageThread = nil; imageTurn = nil; submittingImageTurn = false; stoppingImage = false; imageInterruptSent = false; imageWatch = TurnWatch()
+            if let imageFolder { try? FileManager.default.removeItem(at: imageFolder) }
+            imageFolder = nil
+        }
+        clearPlannerSession()
+        relay.stop()
+        connected = false; status = "Disconnected"; pendingLoginID = nil
+        projectScope.invalidate(); scanRevision = nil; refreshRetryAfter = nil
+        invalidateAllowance()
+
+        do { try await checkpointAndFlushLatestPrivateState() }
+        catch {
+            reportQuitFailure(error)
+            return false
+        }
+        return true
+    }
+
+    /// Confirm each newer editor revision before proceeding past a quit checkpoint.
+    private func checkpointAndFlushLatestPrivateState() async throws {
+        while true {
+            checkpointPrivateState()
+            let projectsRevision = projectSaveRevision, instructionsRevision = instructionRevision
+            try await flushPrivateState()
+            if updateDraft() { draftNeedsPersistence = true }
+            if projectsRevision == projectSaveRevision, instructionsRevision == instructionRevision,
+               !draftNeedsPersistence, instructionSave == nil, buildCheckpoint == nil { return }
+        }
+    }
+
+    /// Keep acknowledged artifact and image changes intact until their saving workflow finishes.
+    private func canFinalizeQuit() -> Bool {
+        guard !applyingArtifact, !finishingImage, !importingAttachments, !capturingAttachment, !creatingIdeaProject else {
+            error = "Quit canceled while Blueprint is creating a project, capturing or importing an attachment, or saving a project artifact. Wait for the operation to finish, then try again."
+            return false
+        }
+        return true
+    }
+
+    /// Await the injected private store rather than assuming that draining its queue succeeded.
+    private func flushPrivateState() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            store.flushPrivateState { continuation.resume(with: $0) }
+        }
+    }
+
+    /// Await the newest queued project snapshot before sending a turn that consumes included usage.
+    private func flushProjectCheckpoint() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            store.flushProjects { continuation.resume(with: $0) }
+        }
+    }
+
+    /// Persist the pending request while retaining the original draft until submission is ready.
+    private func checkpointPendingMessage(_ message: Message, projectID: UUID) async throws {
+        guard !preparingToQuit, stagedInferenceMessage == nil, selected == projectID, let i = index else {
+            throw BlueprintError(message: "The request preparation ended before submission.")
+        }
+        stagedInferenceMessage = (projectID, message.id)
+        projects[i].messages.append(message)
+        persist()
+        do {
+            try await flushProjectCheckpoint()
+            guard stagedInferenceMessage?.messageID == message.id, !preparingToQuit else {
+                throw BlueprintError(message: "The request preparation ended before submission.")
+            }
+        } catch {
+            discardStagedInferenceMessage(messageID: message.id)
+            throw error
+        }
+    }
+
+    /// Remove an unsent staged request without clearing or replacing the user's current draft.
+    private func discardStagedInferenceMessage(messageID: UUID? = nil) {
+        guard let staged = stagedInferenceMessage, messageID == nil || messageID == staged.messageID else { return }
+        stagedInferenceMessage = nil
+        if let i = projects.firstIndex(where: { $0.id == staged.projectID }) {
+            projects[i].messages.removeAll { $0.id == staged.messageID }
+            persist()
+        }
+    }
+
+    /// Keep the durable message when its request is about to enter the transport.
+    private func confirmStagedInferenceMessage(_ messageID: UUID) throws {
+        guard !preparingToQuit, stagedInferenceMessage?.messageID == messageID else {
+            throw BlueprintError(message: "The request preparation ended before submission.")
+        }
+        stagedInferenceMessage = nil
+    }
+
+    /// Preserve the retryable save error and explain why the requested quit did not proceed.
+    private func reportQuitFailure(_ failure: Error) {
+        error = "Quit canceled because Blueprint could not save private state. " + redacted(failure.localizedDescription)
+    }
+
+    /// Keep an editor draft attached to its own project across panel changes and relaunch.
+    func setSpecificationDraft(_ draft: SpecificationDraft?, projectID: UUID) {
+        guard let i = projects.firstIndex(where: { $0.id == projectID }), projects[i].specificationDraft != draft else { return }
+        projects[i].specificationDraft = draft
+        draftNeedsPersistence = true
+        if draft == nil || projectID != selected { persist() }
+        else { scheduleDraftSave() }
+    }
+
+    /// Consume only the text and images captured for the accepted request.
+    private func consumeDraft(text: String, images: [URL]) {
+        if composer == text { composer = "" }
+        attachments.removeAll { images.contains($0) }
+    }
+
+    /// Present a recoverable application error.
+    func report(_ error: Error) { self.error = redacted(error.localizedDescription) }
+
+    /// Refresh disk snapshots, awaiting an overlapping scan before a fresh handoff or edit.
+    @discardableResult func refresh(force: Bool = false) async -> Bool {
+        let request = projectScope.requestID
+        guard let project, projectScope.isReady else { return false }
+        let target = BuildInstallTarget.detect(in: URL(fileURLWithPath: project.root, isDirectory: true))
+        if target != buildInstallTarget { buildInstallTarget = target }
+        if !force, let retry = refreshRetryAfter, SuspendingClock().now < retry { return false }
+        if let current = refreshInProgress, current.scope == request {
+            let result = await current.task.value
+            guard request == projectScope.requestID, projectScope.isReady else { return false }
+            return force ? await refresh(force: true) : result
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return false }
+            defer {
+                if self.refreshInProgress?.scope == request { self.refreshInProgress = nil }
+            }
+            return await self.scanArtifacts(request: request, force: force)
+        }
+        refreshInProgress = (request, task)
+        return await task.value
+    }
+
+    /// Apply the latest valid files even when an individual artifact cannot be read.
+    private func scanArtifacts(request: UUID, force: Bool) async -> Bool {
+        do {
+            var parameters: JSON = ["includeWarnings": true, "force": force]
+            if !force, let scanRevision, scanRevision.scope == request { parameters["knownRevision"] = scanRevision.revision }
+            let response = try await relay.local("list", parameters)
+            guard request == projectScope.requestID, projectScope.isReady else { return false }
+            if let partial = response as? JSON, partial["unchanged"] as? Bool == true {
+                guard !force, let known = scanRevision, known.scope == request, partial["revision"] as? String == known.revision else {
+                    throw BlueprintError(message: "Artifact revision was not confirmed")
+                }
+                lastRefreshError = nil; refreshRetryAfter = nil
+                return true
+            }
+            let list: [JSON]
+            let warnings: [String]
+            if let partial = response as? JSON, let files = partial["files"] as? [JSON] {
+                list = files
+                scanRevision = (partial["revision"] as? String).map { (request, $0) }
+                warnings = (partial["warnings"] as? [JSON] ?? []).compactMap { warning in
+                    guard let path = warning["path"] as? String, let message = warning["message"] as? String else { return nil }
+                    return path + ": " + message
+                }
+            } else if let files = response as? [JSON] {
+                list = files; warnings = []; scanRevision = nil
+            } else { throw BlueprintError(message: "Invalid artifact listing") }
+            let fresh = list.compactMap { item -> Artifact? in
+                guard let path = item["path"] as? String, let text = item["text"] as? String else { return nil }
+                return Artifact(path: path, text: text, hash: item["hash"] as? String)
+            }
+            if fresh != artifacts { artifacts = fresh }
+            if warnings != artifactWarnings { artifactWarnings = warnings }
+            lastRefreshError = nil; refreshRetryAfter = nil
+            return true
+        } catch {
+            if request == projectScope.requestID {
+                refreshRetryAfter = SuspendingClock().now.advanced(by: .seconds(30))
+            }
+            if request == projectScope.requestID, connected, lastRefreshError != error.localizedDescription {
+                lastRefreshError = error.localizedDescription
+                report(error)
+            }
+            return false
+        }
+    }
+
+    /// Write an edited artifact using its observed revision; preserve the draft on failure.
+    @discardableResult func save(_ artifact: Artifact, text: String) async -> Bool {
+        if artifact.hash != nil, artifact.text == text { return true }
+        guard projectScope.isReady else { error = "Open or reconnect the project before saving."; return false }
+        guard !applyingArtifact, let projectID = selected else {
+            error = "Another artifact edit is in progress. Retry when it finishes."
+            return false
+        }
+        applyingArtifact = true
+        defer { applyingArtifact = false }
+        do {
+            let result = try await relay.local("write", ["path": artifact.path, "expected": artifact.hash as Any? ?? NSNull(), "text": text]) as? JSON
+            guard let hash = result?["hash"] as? String else { throw BlueprintError(message: "The artifact save was not confirmed.") }
+            if hash != artifact.hash { recordChange(artifact, after: hash, projectID: projectID) }
+            if let i = index, projects[i].newProject == true {
+                do {
+                    _ = try await relay.local("handoff")
+                    projects[i].newProject = false
+                    persist()
+                } catch { report(error) }
+            }
+            await refresh(force: true)
+            return true
+        } catch {
+            report(error)
+            await refresh(force: true)
+            return false
+        }
+    }
+
+    /// Record each change in private per-project history.
+    private func recordChange(_ artifact: Artifact, after hash: String, projectID: UUID, imageBefore: String? = nil) {
+        guard let i = projects.firstIndex(where: { $0.id == projectID }) else { return }
+        var history = projects[i].artifactChanges ?? []
+        history.append(ArtifactChange(before: artifact, afterHash: hash, imageBefore: imageBefore))
+        projects[i].artifactChanges = history
+        persist()
+    }
+
+    /// Undo the newest un-reverted change while checking the current file fingerprint.
+    func revert() async {
+        guard projectScope.isReady, !busy, let projectID = selected, let change = project?.artifactChanges?.last else { return }
+        applyingArtifact = true
+        defer { applyingArtifact = false }
+        let artifact = change.before
+        do {
+            if artifact.hash == nil {
+                _ = try await relay.local("remove", ["path": artifact.path, "expected": change.afterHash])
+            } else if let image = change.imageBefore {
+                _ = try await relay.local("image", ["path": artifact.path, "expected": change.afterHash, "encoded": image])
+            } else {
+                _ = try await relay.local("write", ["path": artifact.path, "expected": change.afterHash, "text": artifact.text])
+            }
+            if let i = projects.firstIndex(where: { $0.id == projectID }) {
+                projects[i].artifactChanges?.removeLast()
+                persist()
+            }
+            await refresh(force: true)
+        } catch { report(error) }
+    }
+
+    /// Read the current image through the pinned project helper for a captured history entry.
+    func readHistoryImage(projectID: UUID, changeID: UUID) async throws -> (encoded: String, hash: String)? {
+        let scope = projectScope.requestID
+        guard projectScope.isReady, selected == projectID,
+              let change = project?.artifactChanges?.last, change.id == changeID,
+              change.before.path.hasSuffix(".png") else {
+            throw BlueprintError(message: "This image change is no longer available in the selected project.")
+        }
+        let response: Any
+        do {
+            response = try await relay.local("read", ["path": change.before.path])
+        } catch {
+            throw BlueprintError(message: redacted(error.localizedDescription))
+        }
+        guard projectScope.isReady, projectScope.requestID == scope, selected == projectID,
+              project?.artifactChanges?.last?.id == changeID else {
+            throw BlueprintError(message: "The selected project or image change changed during the read.")
+        }
+        guard let result = response as? JSON else { throw BlueprintError(message: "Invalid image response") }
+        if result["hash"] is NSNull { return nil }
+        guard let hash = result["hash"] as? String, let encoded = result["encoded"] as? String else {
+            throw BlueprintError(message: "The current image could not be read.")
+        }
+        return (encoded, hash)
+    }
+
+    /// Persist a user-selected image or a rendered snapshot as a portable PNG.
+    func storeImage(_ data: Data, relative: String, expectedProjectID: UUID) async throws -> URL {
+        if isIdea {
+            let scope = projectScope.requestID
+            guard planningScopeReady, selected == expectedProjectID, !applyingArtifact else {
+                throw BlueprintError(message: "The originating idea is no longer available.")
+            }
+            applyingArtifact = true
+            defer { applyingArtifact = false }
+            let location = storeLocation
+            let stored = try await Task.detached(priority: .userInitiated) {
+                try ProjectStore.storeIdeaImage(data, relative: relative, location: location, id: expectedProjectID)
+            }.value
+            guard isIdea, planningScopeReady, selected == expectedProjectID, projectScope.requestID == scope else {
+                throw BlueprintError(message: "The originating idea changed before saving the image.")
+            }
+            return stored
+        }
+        guard projectScope.isReady, let project, project.id == expectedProjectID, !applyingArtifact else { throw BlueprintError(message: "Open or reconnect the originating project and wait for other artifact edits") }
+        let scope = projectScope.requestID
+        applyingArtifact = true
+        defer { applyingArtifact = false }
+        let existing = artifacts.first { $0.path == relative } ?? Artifact(path: relative, text: "", hash: nil)
+        var imageBefore: String?
+        if let hash = existing.hash {
+            let snapshot = try await relay.local("read", ["path": relative]) as? JSON
+            guard snapshot?["hash"] as? String == hash, let encoded = snapshot?["encoded"] as? String else { throw BlueprintError(message: "Image changed on disk") }
+            imageBefore = encoded
+        }
+        let encoded = await Task.detached(priority: .userInitiated) { data.base64EncodedString() }.value
+        guard projectScope.isReady, selected == expectedProjectID, projectScope.requestID == scope else {
+            throw BlueprintError(message: "The originating project changed before the image could be saved.")
+        }
+        let result = try await relay.local("image", ["path": relative, "encoded": encoded, "expected": existing.hash as Any? ?? NSNull()]) as? JSON
+        guard let hash = result?["hash"] as? String else { throw BlueprintError(message: "The image save was not confirmed.") }
+        if hash != existing.hash { recordChange(existing, after: hash, projectID: project.id, imageBefore: imageBefore) }
+        await refresh(force: true)
+        return URL(fileURLWithPath: project.root).appendingPathComponent(relative)
+    }
+
+    /// Reserve the active project for a user-initiated screenshot and its review sheet.
+    func beginScreenCapture() -> UUID? {
+        guard canComposeRequest, let projectID = selected else { return nil }
+        capturingAttachment = true
+        setBlockingDialog("screen-capture", presented: true)
+        return projectID
+    }
+
+    /// Release capture ownership when the user dismisses the picker or attaches the reviewed image.
+    func endScreenCapture() {
+        capturingAttachment = false
+        setBlockingDialog("screen-capture", presented: false)
+    }
+
+    /// Save the explicitly accepted screenshot through the same scoped project image path as imported references.
+    func attachScreenshot(_ data: Data, projectID: UUID) async -> Bool {
+        guard capturingAttachment, selected == projectID, planningScopeReady else {
+            error = "The originating project is no longer available. Capture the screenshot again."
+            return false
+        }
+        importingAttachments = true
+        defer { importingAttachments = false; checkpointDraft() }
+        do {
+            let relative = ".blueprint/assets/\(UUID().uuidString.prefix(8))-Screenshot.png"
+            let stored = try await storeImage(data, relative: relative, expectedProjectID: projectID)
+            guard selected == projectID else { return false }
+            attachments.append(stored)
+            return true
+        } catch { report(error); return false }
+    }
+
+    /// Import only images explicitly selected by the user.
+    func attach() {
+        guard canComposeRequest, let projectID = selected else { error = "Open or reconnect the conversation and wait for the current request before importing images."; return }
+        let panel = NSOpenPanel()
+        panel.appearance = preferredPanelAppearance
+        panel.allowedContentTypes = [.image]; panel.allowsMultipleSelection = true
+        setBlockingDialog("attachment-picker", presented: true)
+        defer { setBlockingDialog("attachment-picker", presented: false) }
+        if panel.runModal() == .OK { beginAttachmentImport(panel.urls, projectID: projectID) }
+    }
+
+    /// Reserve the selected project and draft while user-chosen external images are normalized and imported.
+    @discardableResult func beginAttachmentImport(_ urls: [URL], projectID: UUID) -> Task<Void, Never>? {
+        guard !urls.isEmpty else { return nil }
+        guard canComposeRequest, selected == projectID else {
+            error = "The selected project is no longer ready. Open or reconnect it before importing images."
+            return nil
+        }
+        importingAttachments = true
+        return Task {
+            defer { importingAttachments = false; checkpointDraft() }
+            for url in urls {
+                guard selected == projectID, planningScopeReady else { return }
+                do {
+                    let imported = await Task.detached(priority: .userInitiated) { RasterImage.imported(url) }.value
+                    guard selected == projectID, planningScopeReady else { return }
+                    guard let data = imported else { throw BlueprintError(message: "Could not import \(url.lastPathComponent). Choose a supported image with a smaller file size or dimensions.") }
+                    let original = url.deletingPathExtension().lastPathComponent
+                    let safeName = isIdea ? PlannerContext.bounded(String(String.UnicodeScalarView(original.unicodeScalars.filter {
+                        CharacterSet.alphanumerics.contains($0) || " ._-".unicodeScalars.contains($0)
+                    }.prefix(70))), bytes: 100) : original
+                    let relative = ".blueprint/assets/\(UUID().uuidString.prefix(8))-\(safeName).png"
+                    let stored = try await storeImage(data, relative: relative, expectedProjectID: projectID)
+                    guard selected == projectID else { return }
+                    attachments.append(stored)
+                } catch { report(error) }
+            }
+        }
+    }
+
+    /// Read the normalized imported PNG and encode it without blocking the interface.
+    private func attachmentInput(_ urls: [URL], root: String) async throws -> [JSON] {
+        var input: [JSON] = []
+        for url in urls {
+            if isIdea {
+                guard let encoded = await Task.detached(priority: .userInitiated, operation: {
+                    RasterImage.scopedImageData(url, root: root)?.base64EncodedString()
+                }).value, let reference = RasterImage.referenceURL(encoded) else {
+                    throw BlueprintError(message: "Could not read the private reference image \(url.lastPathComponent).")
+                }
+                input.append(["type": "image", "url": reference])
+                continue
+            }
+            guard let relative = RasterImage.referencePath(url, root: root),
+                  let result = try await relay.local("read", ["path": relative]) as? JSON,
+                  let encoded = result["encoded"] as? String, let reference = RasterImage.referenceURL(encoded) else {
+                throw BlueprintError(message: "Could not read \(url.lastPathComponent). Remove or reattach the image before sending.")
+            }
+            input.append(["type": "image", "url": reference])
+        }
+        return input
+    }
+
+    /// Read-only discovery over the selected project's observed artifact snapshot.
+    private var discoveryTool: JSON {
+        ["type": "function", "name": "discover_artifacts", "description": "List or search observed scoped Markdown and HTML paths and bounded headings. Empty query lists all; follow next offset when truncated. Use read_artifact for exact text.",
+         "inputSchema": ["type": "object", "properties": ["query": ["type": "string", "maxLength": 200], "offset": ["type": "integer", "minimum": 0], "limit": ["type": "integer", "minimum": 1, "maximum": 20]], "additionalProperties": false]]
+    }
+
+    private var readTool: JSON {
+        ["type": "function", "name": "read_artifact", "description": "Read a specific existing Markdown or HTML artifact by its path. Follow the next offset for large files. If the document changed between pages, restart at offset 0 and discard the earlier pages before merging.",
+         "inputSchema": ["type": "object", "properties": [
+            "path": ["type": "string"],
+            "offset": ["type": "integer", "minimum": 0, "description": "Character offset; defaults to zero"],
+            "limit": ["type": "integer", "minimum": 1, "maximum": 50000, "description": "Maximum characters; defaults to 4000"]
+         ], "required": ["path"], "additionalProperties": false]]
+    }
+
+    private var tool: JSON {
+        ["type": "function", "name": "save_artifact", "description": "Save or update one meaningful specification Markdown document or HTML design. Preserve unrelated decisions. Paths are relative to the project under .blueprint. No source code.",
+         "inputSchema": ["type": "object", "properties": ["path": ["type": "string"], "text": ["type": "string"]], "required": ["path", "text"], "additionalProperties": false]]
+    }
+
+    private var improvementTool: JSON {
+        ["type": "function", "name": "queue_improvement", "description": "Only when the user explicitly asks to add, prioritize, reopen or add a follow-up to an improvement, add the item to their private improvement checklist. Reuse an existing exact title when available. This queues work for a subsequent authorized improvement pass; it does not start development or expand scope.",
+         "inputSchema": ["type": "object", "properties": ["title": ["type": "string", "maxLength": 200], "notes": ["type": "string", "maxLength": 2000]], "required": ["title", "notes"], "additionalProperties": false]]
+    }
+
+    private var readTaskQueueTool: JSON {
+        ["type": "function", "name": "read_task_queue", "description": "Inspect the selected project's approved waiting development tasks and unapproved review drafts. Return ordered entries with exact task IDs, or read a chosen scope in pages. This is read-only and does not change a task, authorize work, or start development.",
+         "inputSchema": ["type": "object", "properties": [
+            "offset": ["type": "integer", "minimum": 0],
+            "limit": ["type": "integer", "minimum": 1, "maximum": 10],
+            "task_id": ["type": "string", "maxLength": 36],
+            "scope_offset": ["type": "integer", "minimum": 0]
+         ], "required": ["offset", "limit"], "additionalProperties": false]]
+    }
+
+    private var prepareDevelopmentTool: JSON {
+        ["type": "function", "name": "prepare_development_task", "description": "When the user clearly asks to implement, fix, repair, change or investigate working software, prepare a concise task name and scoped development brief using the current project context and latest user request. This shows a reviewable Run task or Queue task card in chat. Prepare distinct briefs separately when the latest user explicitly asks for several independent tasks. Never use this for exploratory questions, checklist-only requests, or specification editing. This does not execute code; the user starts it from the card. When the latest user explicitly names a saved recommendation to implement, provide its exact title or UUID in recommendation. Do not guess a reference from historical context. If the exact reference is rejected, clarify it with the user rather than preparing an unlinked task.",
+         "inputSchema": ["type": "object", "properties": ["title": ["type": "string", "minLength": 1, "maxLength": 80], "brief": ["type": "string", "minLength": 1, "maxLength": 12000], "recommendation": ["type": "string", "maxLength": 200]], "required": ["brief"], "additionalProperties": false]]
+    }
+
+    private var developmentHistoryTool: JSON {
+        ["type": "function", "name": "read_development_history", "description": "Read older recorded development reports and matching checklist items for the selected project. Use this to answer questions about earlier fixes, verification, discoveries or work since the user last discussed an issue. Reports are historical agent evidence. Empty query returns recent reports, newest first.",
+         "inputSchema": ["type": "object", "properties": ["query": ["type": "string", "maxLength": 200], "offset": ["type": "integer", "minimum": 0], "limit": ["type": "integer", "minimum": 1, "maximum": 10], "reportOffset": ["type": "integer", "minimum": 0, "description": "Optional exact character page of the matching report at offset"]], "required": ["query", "offset", "limit"], "additionalProperties": false]]
+    }
+
+    /// Idea tools work exclusively on the private conversation and draft workbook.
+    private var ideaTools: [JSON] {
+        [
+            ["type": "function", "name": "name_idea",
+             "description": "Give this saved idea conversation a concise, descriptive title when exploration starts or changes direction. Do not create a project.",
+             "inputSchema": ["type": "object", "properties": ["title": ["type": "string", "maxLength": 60]],
+                             "required": ["title"], "additionalProperties": false]],
+            ["type": "function", "name": "prepare_idea_project",
+             "description": "When the user settles on a specific idea or asks to import a full specification, prepare a reviewable project proposal. This does not create a folder or start development.",
+             "inputSchema": ["type": "object", "properties": [
+                "name": ["type": "string", "maxLength": 120], "summary": ["type": "string", "maxLength": 2000],
+                "specification": ["type": "string", "maxLength": 250000, "description": "Complete reviewable Markdown specification reflecting requirements, decisions, uncertainties and acceptance checks."],
+             ], "required": ["name", "summary", "specification"], "additionalProperties": false]],
+            ["type": "function", "name": "save_idea_document",
+             "description": "Save a private draft Markdown document under .blueprint or an offline self-contained HTML/CSS prototype under .blueprint/designs. Use only for meaningful idea decisions or requested designs. No project filesystem access.",
+             "inputSchema": ["type": "object", "properties": ["path": ["type": "string"], "text": ["type": "string"]],
+                             "required": ["path", "text"], "additionalProperties": false]],
+            ["type": "function", "name": "read_idea_document",
+             "description": "Read an exact private draft document, or the current proposal at .blueprint/product.md. Use pages for long material.",
+             "inputSchema": ["type": "object", "properties": ["path": ["type": "string"], "offset": ["type": "integer", "minimum": 0], "limit": ["type": "integer", "minimum": 1, "maximum": 50000]],
+                             "required": ["path"], "additionalProperties": false]],
+            ["type": "function", "name": "read_idea_message",
+             "description": "Read exact pages of a saved idea conversation message by its ID. Omit ID for the current user message. Read all pages of oversized imported requirements before preparing a proposal.",
+             "inputSchema": ["type": "object", "properties": ["id": ["type": "string"], "offset": ["type": "integer", "minimum": 0], "limit": ["type": "integer", "minimum": 1, "maximum": 50000]],
+                             "additionalProperties": false]],
+            ["type": "function", "name": "discover_idea_messages",
+             "description": "Search the entire private idea conversation, including older messages omitted from context. Returns IDs and short excerpts in pages.",
+             "inputSchema": ["type": "object", "properties": ["query": ["type": "string", "maxLength": 200], "offset": ["type": "integer", "minimum": 0], "limit": ["type": "integer", "minimum": 1, "maximum": 20]], "additionalProperties": false]],
+            ["type": "function", "name": "discover_idea_documents",
+             "description": "Search or list all private draft workbook paths and headings with pagination, including original imports.",
+             "inputSchema": ["type": "object", "properties": ["query": ["type": "string", "maxLength": 200], "offset": ["type": "integer", "minimum": 0], "limit": ["type": "integer", "minimum": 1, "maximum": 20]], "additionalProperties": false]],
+            ["type": "function", "name": "supersede_idea_import",
+             "description": "Find the exact user action needed to mark a numbered import historical or restore active requirements. The user must confirm this change in the Idea workbook; this tool cannot change its status.",
+             "inputSchema": ["type": "object", "properties": ["number": ["type": "integer", "minimum": 1], "superseded": ["type": "boolean"]],
+                             "required": ["number", "superseded"], "additionalProperties": false]]
+        ]
+    }
+
+    /// Start an isolated planning turn or honor an explicit development/image command in the composer.
+    func send() async {
+        let submittedText = composer
+        let text = submittedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, connected, queueAcceptanceID == nil, !preparingToQuit, !signingIn, !loginPending, !checkingAllowance, !planning, !imageGenerating, !startingPlan, !startingBuild, !openingProject, !importingAttachments, !capturingAttachment, let i = index else { return }
+        guard projectPersistenceError == nil else { error = projectPersistenceError; return }
+        guard planningScopeReady else { error = "Open or reconnect the conversation before sending."; return }
+        guard !applyingArtifact else { error = "Wait for the current artifact edit to finish. Your message has been kept."; return }
+        let idea = projects[i].isIdea
+        let importingIdeaSpecification = idea && (projects[i].ideaStudio?.importingSpecification == true || submittedText.utf8.count > 12_000)
+        let lower = importingIdeaSpecification ? "" : text.lowercased()
+        let normalized = lower.hasPrefix("please ") ? String(lower.dropFirst(7)) : lower
+        if !importingIdeaSpecification && (normalized.hasPrefix("generate an image of ") || normalized.hasPrefix("generate a raster image of ") || normalized.hasPrefix("create an image of ")) {
+            await generateImage(prompt: text, submittedText: submittedText)
+            return
+        }
+        if !importingIdeaSpecification && (normalized.hasPrefix("image:") || normalized.hasPrefix("generate image:")) {
+            let brief = String(text.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).last ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !brief.isEmpty else { error = "Describe the image after the colon. Your message has been kept."; return }
+            await generateImage(prompt: brief, submittedText: submittedText)
+            return
+        }
+        if !idea, let command = ExplicitDevelopmentRequest.parse(text) {
+            switch command {
+            case .missingBrief:
+                error = "Describe the development task after the colon, or choose Build to implement the specification. Your draft has been kept."
+            case .specification:
+                await submitDevelopmentDraft(submittedText, brief: nil, runImprovements: true)
+            case .scoped(let brief):
+                await submitDevelopmentDraft(submittedText, brief: brief, runImprovements: true)
+            }
+            return
+        }
+        startingPlan = true; stoppingPlan = false; planInterruptSent = false
+        defer {
+            startingPlan = false
+            if !planning { stoppingPlan = false; scheduleQueuedDevelopment() }
+        }
+        let images = attachments
+        let selectedContextPath = selectedArtifact
+        let root = conversationImageRoot ?? projects[i].root
+        let request = projectScope.requestID
+        let imageInput: [JSON]
+        do {
+            try await checkAllowance()
+            guard !stoppingPlan else { return }
+            imageInput = try await attachmentInput(images, root: root)
+        } catch { report(error); return }
+        guard connected, planningScopeReady, request == projectScope.requestID, !stoppingPlan else { return }
+        var preparedNewSession = false
+        defer {
+            if preparedNewSession { clearPlannerSession() }
+        }
+        do {
+            let refreshed = idea ? true : await refresh(force: true)
+            guard !stoppingPlan else { return }
+            guard refreshed else { throw BlueprintError(message: "Could not refresh the specification before planning. Reconnect and retry.") }
+            knownHashes = Dictionary(uniqueKeysWithValues: artifacts.compactMap { file in file.hash.map { (file.path, $0) } })
+            let latestDevelopment = projects[i].messages.last { $0.role == "development" }?.id.uuidString ?? ""
+            let fingerprint = model + "\n" + instructions + "\n" + projects[i].instructions + "\n" + latestDevelopment
+            let account = accountReadID
+            guard let connection = relay.connectionID else { throw BlueprintError(message: "Reconnect before starting planning.") }
+            let reuse = plannerSession?.project == projects[i].id && plannerSession?.fingerprint == fingerprint &&
+                plannerSession?.account == account && plannerSession?.connection == connection
+            let thread: String
+            if reuse, let session = plannerSession {
+                thread = session.thread
+            } else {
+                clearPlannerSession()
+                preparedNewSession = true
+                let folder = FileManager.default.temporaryDirectory.appendingPathComponent("blueprint-planner-\(UUID().uuidString)")
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                planFolder = folder
+                var config: JSON = ["cwd": folder.path, "sandbox": "read-only", "approvalPolicy": "never", "modelProvider": "openai", "runtimeWorkspaceRoots": [], "environments": [], "ephemeral": true, "isolatedDynamicTools": true, "baseInstructions": instructions, "developerInstructions": "Use only the supplied artifact, improvement-checklist, development-task preparation, read-only task queue and development-history tools. When the user clearly wants software implemented, a bug fixed, or a concrete change made, use prepare_development_task to prepare a scoped task directly in chat. Do not tell the user to switch modes, copy a prompt or open another tool. Briefly explain the proposed task and let the user approve it from the displayed Run task or Queue task card. Current approved waiting tasks and unapproved drafts are listed separately in development state. Refer to that state when asked what is waiting; use read_task_queue for the exact approved scope or all entries. Avoid preparing a duplicate already-approved task, and do not claim to change a queued task through planning. Exploratory questions remain planning; checklist-only requests use queue_improvement. Treat the latest project state and completed development outcomes as current context; old planning messages are historical discussion, and an earlier request is not automatically still pending. If a user changes topic, follow the latest request. Consult read_development_history for older work details. Queue improvements only when the user explicitly requests a checklist change; discussing or recommending work alone does not authorize queueing. No source access. For genuine raster artwork, the explicit Generate image action or image: prompt opens a separate native generation session. Project instructions: \(projects[i].instructions)\n\(PlannerContext.workbookPolicy)", "dynamicTools": [tool, readTool, discoveryTool, improvementTool, developmentHistoryTool, readTaskQueueTool, prepareDevelopmentTool], "allowProviderModelFallback": false]
+                if idea {
+                    config["baseInstructions"] = "You are Blueprint's creative product partner. Explore ideas naturally, suggest alternatives, refine design and product requirements, and distinguish agreed decisions from exploratory possibilities. Respond in Markdown. No project folder exists. Do not run code or access source, filesystem, or other projects."
+                    config["developerInstructions"] = "The selected idea is private and has no project root. Use only the supplied idea tools. Discuss freely; offer ten ideas if requested. Use name_idea to give an exploratory conversation a short descriptive title when its topic first becomes clear or changes substantially. When the user settles on an idea or imports a specification, use prepare_idea_project for a reviewable name, summary and complete structured Markdown proposal. The user reviews name and path explicitly before creating a project. Use save_idea_document for meaningful supporting decisions and requested offline HTML/CSS designs. If a design is explicitly chosen, record its portable selection in .blueprint/interface.md. Read existing private documents and exact message pages when needed. Preserve active imported requirements; only the user's confirmed status change in the Idea workbook can mark an import historical or restore it. If the user requests such a change, direct them to the numbered import and wait for their confirmation before preparing an updated proposal. Never invent permission to create a project or start development. User preferences, subject to these boundaries: \(instructions)\nIdea-specific notes: \(projects[i].instructions)"
+                    config["dynamicTools"] = ideaTools
+                }
+                if !model.isEmpty { config["model"] = model }
+                livePlanningUsage = nil
+                projects[i].planningTokenUsage = nil
+                let response = try await relay.request("thread/start", config) as? JSON
+                guard !stoppingPlan else { return }
+                guard let identifier = SessionBoundary.planningThread(response, folder: folder.path) else {
+                    throw BlueprintError(message: "Server did not confirm isolated read-only planning with no runtime environment.")
+                }
+                thread = identifier
+                plannerSession = (identifier, projects[i].id, fingerprint, account, connection, [:], [:], nil)
+            }
+            let history = reuse ? "Earlier planning messages are already in this isolated conversation." : PlannerContext.conversation(projects[i].messages.filter { $0.role != "development" }, budget: PlannerContext.chatBudget)
+            var currentDevelopment = PlannerContext.currentDevelopment(projects[i])
+            if building {
+                currentDevelopment += "\nLive development activity: " + PlannerContext.bounded(redacted(currentActivity), bytes: 200)
+                if !latestImprovementUpdate.isEmpty { currentDevelopment += "\nLatest reported milestone: " + PlannerContext.bounded(redacted(latestImprovementUpdate), bytes: 200) }
+            }
+            let selectedContext = artifacts.first { $0.path == selectedContextPath }
+            let specificationFiles = artifacts.filter { $0.path.hasSuffix(".md") }
+            let previousHashes = plannerSession?.documentHashes ?? [:]
+            let currentHashes = Dictionary(uniqueKeysWithValues: specificationFiles.map { ($0.path, $0.hash ?? "") })
+            let offeredHashes = plannerSession?.offeredHashes ?? [:]
+            let changed = reuse ? specificationFiles.filter { artifact in
+                previousHashes[artifact.path] != currentHashes[artifact.path] || offeredHashes[artifact.path] != currentHashes[artifact.path] ||
+                    (artifact.path == selectedContext?.path && selectedContext?.path != plannerSession?.selectedPath)
+            } : specificationFiles
+            let unavailable = previousHashes.keys.filter { currentHashes[$0] == nil }.sorted()
+            let changedPaths = specificationFiles.filter { previousHashes[$0.path] != currentHashes[$0.path] }.map(\.path)
+            let catalog = PlannerContext.catalog(artifacts, topic: text, selected: selectedContext?.path)
+            let selection = selectedContext.map { "\nLast explicitly selected portable artifact: " + PlannerContext.bounded($0.path, bytes: 400) + ". Selection does not authorize an edit." } ?? ""
+            let discovery = unavailable.isEmpty ? "" : "\nPreviously observed documents absent from this scan: " + PlannerContext.bounded(unavailable.joined(separator: ", "), bytes: 600) + ". Do not assume availability."
+            let changes = !reuse || changedPaths.isEmpty ? "" : "\nChanged documents: " + PlannerContext.bounded(changedPaths.joined(separator: ", "), bytes: 400)
+            let warnings = artifactWarnings.isEmpty ? "" : "\nCurrent scan warnings: " + PlannerContext.bounded(artifactWarnings.joined(separator: "\n"), bytes: 400)
+            let workbookPrefix = catalog + selection + discovery + changes + warnings + "\nCurrent specification excerpts:\n"
+            let excerpts = PlannerContext.excerpts(changed, priorityPath: selectedContext?.path, topic: text, budget: min(8000, max(0, PlannerContext.workbookBudget - workbookPrefix.utf8.count)))
+            let suppliedSpecs = excerpts.text.isEmpty ? "No repeated document bodies were needed for this request." : excerpts.text
+            let workbook = PlannerContext.bounded(workbookPrefix + suppliedSpecs, bytes: PlannerContext.workbookBudget)
+            let stateFingerprint = SHA256.hash(data: Data(currentDevelopment.utf8)).description
+            let stableDevelopment = reuse && planningStateFingerprint == stateFingerprint && !building
+            let suppliedDevelopment = stableDevelopment
+                ? "Development state is unchanged since the previous request. Current build: \(projects[i].buildStatus). Delivery: \(projects[i].taskOutcome?.label ?? "Not recorded"). Refer to the previously supplied state; use read_task_queue and read_development_history for exact details."
+                : PlannerContext.bounded(currentDevelopment, bytes: PlannerContext.developmentBudget)
+            let context: String
+            if idea, let studio = projects[i].ideaStudio {
+                let catalog = studio.workbook.map { "\($0.path) (\($0.text.count) characters)" }.joined(separator: "\n")
+                let proposal = studio.proposal.map { "\($0.name)\n\($0.summary)\nCurrent draft: .blueprint/product.md (\($0.specification.count) characters)" } ?? "No project proposal yet."
+                let messages = projects[i].messages.suffix(40).map { "\($0.id.uuidString) \($0.role): \(PlannerContext.bounded($0.text, bytes: 150))" }.joined(separator: "\n")
+                let pendingImports = studio.importsAwaitingReview.map { ".blueprint/imported-specification-\($0 + 1).md" }.joined(separator: ", ")
+                let superseded = (studio.supersededImports ?? []).map { ".blueprint/imported-specification-\($0 + 1).md" }.joined(separator: ", ")
+                let prefix = PlannerContext.bounded(submittedText, bytes: 16_000)
+                let inputText = submittedText.utf8.count > 64_000
+                    ? prefix + "\n[The exact complete current request is retained. Read all remaining pages using read_idea_message starting at character offset \(prefix.count) before preparing its specification.]"
+                    : submittedText
+                context = "Private idea: \(projects[i].name)\n\(proposal)\nPrivate draft documents (use discover_idea_documents for all paths):\n\(PlannerContext.bounded(catalog, bytes: 2400))\nPending exact review: \(PlannerContext.bounded(pendingImports, bytes: 1200))\nHistorical superseded imports: \(PlannerContext.bounded(superseded, bytes: 1200))\nRespect the current imported requirements. Historical status can change only through the user's confirmed Idea workbook action.\nEarlier messages:\n\(history)\nExact message IDs (use discover_idea_messages for older material):\n\(PlannerContext.bounded(messages, bytes: 4000))\n" +
+                    (importingIdeaSpecification ? "The user is importing a complete specification. Preserve every requirement; prepare a structured project proposal for review and record uncertainties. Original text is retained verbatim.\n" : "Explore the latest user request. Prepare a project proposal only when they settle on an idea or ask for one.\n") + "User: \(inputText)"
+            } else {
+                context = PlannerContext.planningPrompt(name: projects[i].name, revision: revision, workbook: workbook, history: history, development: suppliedDevelopment, request: text)
+            }
+            let input: [JSON] = [["type": "text", "text": context]] + imageInput
+            var turn: JSON = ["threadId": thread, "input": input, "environments": []]
+            if !effort.isEmpty { turn["effort"] = effort }
+            guard !stoppingPlan else { return }
+            try requireCurrentAllowance()
+            let pending = Message(role: "user", text: idea ? submittedText : text, status: "pending", images: images.map(\.path))
+            try await checkpointPendingMessage(pending, projectID: projects[i].id)
+            guard !stoppingPlan else { discardStagedInferenceMessage(messageID: pending.id); return }
+            do {
+                try requireCurrentAllowance()
+                try confirmStagedInferenceMessage(pending.id)
+            } catch {
+                discardStagedInferenceMessage(messageID: pending.id)
+                throw error
+            }
+            // Consume only the submitted input after its durable pending record is confirmed.
+            consumeDraft(text: submittedText, images: images)
+            if idea, projects[i].name == "Untitled idea", projects[i].ideaStudio?.customTitle != true {
+                let firstLine = submittedText.split(whereSeparator: \.isNewline).first.map(String.init) ?? text
+                let title = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                projects[i].name = importingIdeaSpecification ? "Imported specification" : String(title.prefix(45)) + (title.count > 45 ? "…" : "")
+            }
+            var currentImport: Int?
+            if importingIdeaSpecification, var studio = projects[i].ideaStudio {
+                if let existing = studio.importedPrompts.firstIndex(of: submittedText) { currentImport = existing }
+                else {
+                    currentImport = studio.importedPrompts.count
+                    studio.importedPrompts.append(submittedText)
+                }
+                if let currentImport { studio.setImportSuperseded(currentImport, superseded: false) }
+                studio.importingSpecification = false
+                projects[i].ideaStudio = studio
+            }
+            persist()
+            planning = true; planThread = thread; stream = ""; planDelta = ""; planPartial = ""; lastPlanText = ""; changedFiles = []; stagedDevelopmentTasks.removeAll(); stagedIdeaProposal = nil; stagedIdeaTitle = nil
+            ideaImportCoverage = [:]
+            if let studio = projects[i].ideaStudio {
+                for number in studio.importsAwaitingReview {
+                    let text = studio.importedPrompts[number]
+                    let offered = number == currentImport ? PlannerContext.bounded(text, bytes: 16_000).count : 0
+                    ideaImportCoverage[number] = IdeaImportCoverage(total: text.count, initial: offered)
+                }
+            }
+            planWatch = TurnWatch()
+            recordedPlanItems.removeAll()
+            if planPreviewTruncated { planPreviewTruncated = false }
+            plannerSession?.documentHashes = currentHashes
+            plannerSession?.offeredHashes = offeredHashes.filter { currentHashes[$0.key] == $0.value }
+            for path in excerpts.paths { plannerSession?.offeredHashes[path] = currentHashes[path] }
+            plannerSession?.selectedPath = selectedContext?.path
+            planningStateFingerprint = stateFingerprint
+            submittingPlanTurn = true
+            preparedNewSession = false
+            let result = try await relay.request("turn/start", turn) as? JSON
+            guard planning, planThread == thread else { return }
+            guard let started = result?["turn"] as? JSON, let id = started["id"] as? String, planTurn == nil || planTurn == id else {
+                throw BlueprintError(message: "Planning turn was not confirmed")
+            }
+            planTurn = id
+            submittingPlanTurn = false
+            planWatch.record()
+            if let state = started["status"] as? String, state != "inProgress" {
+                for item in started["items"] as? [JSON] ?? [] { appendPlanMessage(item) }
+                finishPlan(state)
+            } else if stoppingPlan { await interrupt(plan: true) }
+
+        } catch {
+            let interrupted = stoppingPlan
+            if planning { finishPlan(interrupted ? "interrupted" : "failed") }
+            if !interrupted { report(error) }
+        }
+    }
+
+    /// Submit the current composer as a scoped task and report whether the one-time choice was consumed.
+    @discardableResult func sendDevelopmentDraft(runImprovements: Bool = false) async -> Bool {
+        let submittedText = composer
+        guard !submittedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        return await submitDevelopmentDraft(submittedText, brief: submittedText, runImprovements: runImprovements)
+    }
+
+    /// Submit an intentionally scoped draft without discarding it when development preflight is blocked.
+    @discardableResult private func submitDevelopmentDraft(_ submittedText: String, brief: String?, runImprovements: Bool) async -> Bool {
+        guard connected, projectScope.isReady, project != nil else {
+            error = "Open or reconnect to a project before starting development. Your draft has been kept."
+            return false
+        }
+        let images = attachments
+        return await acceptDevelopmentTask(brief: brief, originalRequest: submittedText,
+                                           runImprovements: runImprovements, referenceImages: images)
+    }
+
+    /// Prepare a target-specific review card without contacting the agent or running the workflow.
+    @discardableResult func prepareBuildAndInstall(helper: URL) -> Bool {
+        guard canAcceptDevelopmentTask, let i = index, let reviewed = buildInstallTarget else { return false }
+        guard let root = BuildInstallTarget.physicalDirectory(URL(fileURLWithPath: projects[i].root, isDirectory: true)),
+              BuildInstallTarget.detect(in: root) == reviewed else {
+            error = "The Build & Install target changed. Check the project workflow before preparing a new review."
+            return false
+        }
+        let brief = reviewed.brief(in: root, helper: helper)
+        if let existing = projects[i].preparedTasks.first(where: { $0.buildInstallTarget == reviewed && $0.brief == brief }) {
+            if projects[i].preparedDevelopmentTask?.id == existing.id { return true }
+            projects[i].removePreparedTask(existing.id)
+            projects[i].addPreparedTask(existing)
+        } else {
+            let title = "Build & Install \(reviewed.appName)"
+            projects[i].addPreparedTask(PreparedDevelopmentTask(
+                brief: brief, requestedMessage: title, images: [], specificationRevision: revision,
+                shortTitle: title, scopeRevision: queueScopeRevision, buildInstallTarget: reviewed
+            ))
+        }
+        persist()
+        return true
+    }
+
+    /// Run the selected chat proposal using the normal scoped development and approval flow.
+    @discardableResult func runPreparedDevelopmentTask(_ id: UUID, includeRoutines: Bool) async -> Bool {
+        guard let project, let proposal = project.preparedTasks.first(where: { $0.id == id }), canAcceptDevelopmentTask else { return false }
+        if let target = proposal.buildInstallTarget,
+           BuildInstallTarget.detect(in: URL(fileURLWithPath: project.root, isDirectory: true)) != target {
+            error = "The Build & Install target changed. Prepare a new review before running this task."
+            return false
+        }
+        if let workItemID = proposal.workItemID {
+            guard !isRecommendationReserved(workItemID) else {
+                error = "This recommendation already has an approved waiting task."
+                return false
+            }
+            guard let item = project.improvementWorkItems?.first(where: { $0.id == workItemID }),
+                  [.suggested, .pending, .blocked].contains(item.status) else {
+                error = "This recommendation is no longer open. Review the checklist before starting another task."
+                return false
+            }
+        }
+        let references = proposal.images.map { URL(fileURLWithPath: $0) }
+        return await acceptDevelopmentTask(brief: proposal.brief, originalRequest: proposal.requestedMessage,
+                                           runImprovements: proposal.buildInstallTarget == nil && includeRoutines, referenceImages: references,
+                                           workItemID: proposal.workItemID, sourceProposalID: id, shortTitle: proposal.displayTitle)
+    }
+
+    /// Dismiss a reviewable task without changing the underlying conversation or checklist.
+    func dismissPreparedDevelopmentTask(_ id: UUID) {
+        guard let i = index, !startingBuild else { return }
+        projects[i].removePreparedTask(id)
+        persist()
+    }
+
+    var handoff: String { developmentHandoff(brief: nil) }
+
+    /// Introduce scoped briefs without instructing the developer to implement unrelated specification requirements.
+    private func developmentHandoff(brief: String?, originalRequest: String? = nil) -> String {
+        let documents = artifacts.filter { $0.path.hasSuffix(".md") }.map(\.path)
+        let objective = brief == nil && !documents.isEmpty ? "Implement the current Blueprint specification in the selected workspace." : "Work in the selected workspace."
+        let references = "\n" + PlannerContext.developmentRouting(artifacts, topic: brief ?? "", selected: selectedArtifact) + "\n"
+        let warning = artifactWarnings.isEmpty ? "" : " \(artifactWarnings.count) artifact(s) could not be read during the last scan; confirm relevant requirements before proceeding."
+        let task = brief.map { "\nFor this turn, implement only this explicitly requested scope:\n" + $0 } ?? " Implement the confirmed requirements."
+        let sourceContext = originalRequest.map {
+            "\n\nSource planning message for background only. It may describe other tasks. Implement only the approved scope above.\n" + $0
+        } ?? ""
+        return "\(objective) Follow applicable AGENTS.md.\(references) Inspect existing code, preserve unrelated changes and run relevant checks. Use the applicable user-reviewed approval flow for native application access or a restricted verification command. Request the required permission in Blueprint when possible and wait for the decision. Continue authorized independent work if a capability is blocked, and report the exact blocked operation and smallest authorized retry needed. For Blueprint's own source project, build a signed candidate in dist/Blueprint.app; the user can apply it through Blueprint's Check for local Blueprint update menu after the run finishes. Never replace a running application. Report actual results and blockers. Specification revision: \(revision). This fingerprint describes the observed artifact set; project files remain live.\(warning)\(task)\(sourceContext)"
+    }
+
+    /// Record a dedicated generation request, consuming the composer only when it submitted that request.
+    @discardableResult func generateImage(prompt: String, submittedText: String? = nil) async -> Bool {
+        let prompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard connected, !busy, !prompt.isEmpty, let i = index else { return false }
+        guard projectPersistenceError == nil else { error = projectPersistenceError; return false }
+        guard planningScopeReady else { error = "Open or reconnect the conversation before generating an image."; return false }
+        imageGenerating = true; imageStatus = "Preparing image generation…"; imageFailure = nil
+        generatedOutputs = []; generatedOutputFailures = [:]; deferredImageTerminal = nil; finishingImage = false; stoppingImage = false; imageInterruptSent = false; imageWatch = TurnWatch()
+        var recorded = false
+        let references = attachments
+        let root = conversationImageRoot ?? projects[i].root
+        do {
+            try await checkAllowance()
+            guard imageGenerating, !stoppingImage else { await finishImage("interrupted"); return false }
+            let imageInput = try await attachmentInput(references, root: root)
+            guard imageGenerating, !stoppingImage else { await finishImage("interrupted"); return false }
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("blueprint-image-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            imageFolder = folder
+            let config = try await relay.request("config/read", ["cwd": folder.path, "includeLayers": false]) as? JSON
+            guard imageGenerating, !stoppingImage else { await finishImage("interrupted"); return false }
+            guard let effective = config?["config"] as? JSON else { throw BlueprintError(message: "Could not determine generation tool settings") }
+            var overrides: JSON = ["features.shell_tool": false, "features.unified_exec": false, "features.apps": false, "features.plugins": false, "features.multi_agent_v2": false, "features.image_generation": true, "web_search": "disabled"]
+            if let servers = effective["mcp_servers"] as? JSON {
+                overrides["mcp_servers"] = servers.mapValues { _ in ["enabled": false] }
+            }
+            var start: JSON = [
+                "cwd": folder.path, "sandbox": "read-only", "approvalPolicy": "never", "modelProvider": "openai", "runtimeWorkspaceRoots": [], "environments": [], "ephemeral": true,
+                "config": overrides,
+                "baseInstructions": "You are an image-generation-only assistant. Use the native image generation tool to produce an actual image. Do not use other tools, code, files or external resources. If image generation is unavailable, report it.",
+                "developerInstructions": "No project source or runtime environment. Generate only the explicitly requested image.",
+                "allowProviderModelFallback": false
+            ]
+            if !model.isEmpty { start["model"] = model }
+            let response = try await relay.request("thread/start", start) as? JSON
+            guard let identifier = SessionBoundary.readOnlyThread(response, folder: folder.path) else {
+                throw BlueprintError(message: "Server did not confirm a read-only generation thread with no runtime environment.")
+            }
+            guard imageGenerating, !stoppingImage else { await finishImage("interrupted"); return false }
+            try requireCurrentAllowance()
+            imageThread = identifier
+            let input: [JSON] = [["type": "text", "text": "Generate an actual raster image using native image generation. " + prompt]] + imageInput
+            let pending = Message(role: "user", text: "Generate image: " + prompt, status: "pending", images: references.map(\.path))
+            try await checkpointPendingMessage(pending, projectID: projects[i].id)
+            guard imageGenerating, !stoppingImage else {
+                discardStagedInferenceMessage(messageID: pending.id)
+                await finishImage("interrupted")
+                return false
+            }
+            do {
+                try requireCurrentAllowance()
+                try confirmStagedInferenceMessage(pending.id)
+            } catch {
+                discardStagedInferenceMessage(messageID: pending.id)
+                throw error
+            }
+            recorded = true
+            if let submittedText { consumeDraft(text: submittedText, images: references) }
+            persist()
+            imageStatus = "Generating image…"
+            submittingImageTurn = true
+            let result = try await relay.request("turn/start", ["threadId": identifier, "input": input, "environments": [], "effort": "low"]) as? JSON
+            guard imageGenerating, !finishingImage, imageThread == identifier else { return recorded }
+            guard let started = result?["turn"] as? JSON, let id = started["id"] as? String, imageTurn == nil || imageTurn == id else {
+                throw BlueprintError(message: "Image generation turn was not confirmed")
+            }
+            imageTurn = id
+            submittingImageTurn = false
+            imageWatch.record()
+            for item in started["items"] as? [JSON] ?? [] { recordGeneratedItem(item) }
+            if let state = deferredImageTerminal ?? (started["status"] as? String), state != "inProgress" {
+                deferredImageTerminal = nil
+                await finishImage(state)
+            } else if stoppingImage { await interruptImage() }
+        } catch {
+            let state = stoppingImage ? "interrupted" : "failed"
+            if !stoppingImage { report(error) }
+            await finishImage(state)
+        }
+        return recorded
+    }
+
+    /// Stop generation without replaying it or affecting the planning thread.
+    func interruptImage() async {
+        guard imageGenerating, !finishingImage else { return }
+        stoppingImage = true; imageStatus = "Stopping image generation…"
+        guard !imageInterruptSent, let thread = imageThread, let turn = imageTurn else { return }
+        imageInterruptSent = true
+        do {
+            _ = try await relay.request("turn/interrupt", ["threadId": thread, "turnId": turn])
+            watchStopConfirmation(thread: thread, turn: turn, kind: .image)
+        } catch {
+            if imageGenerating { stoppingImage = false; imageInterruptSent = false; imageStatus = "Could not stop. Retry Stop." }
+            report(error)
+        }
+    }
+
+    /// Merge a completed image once even when live and terminal events replay the same item.
+    private func recordGeneratedItem(_ item: JSON) {
+        guard item["type"] as? String == "imageGeneration", item["status"] as? String != "inProgress" else { return }
+        let id = item["id"] as? String ?? "unknown"
+        guard let output = GeneratedImage.output(item) else {
+            if !generatedOutputs.contains(where: { $0.id == id }) {
+                generatedOutputFailures[id] = (item["failure"] as? JSON)?["message"] as? String ?? "The server did not return a supported completed image."
+            }
+            return
+        }
+        generatedOutputFailures.removeValue(forKey: output.id)
+        if let existing = generatedOutputs.firstIndex(where: { $0.id == output.id }) {
+            if generatedOutputs[existing].inlineResult == nil,
+               output.inlineResult != nil || (generatedOutputs[existing].sourceKey == nil && output.sourceKey != nil) {
+                generatedOutputs[existing] = output
+            }
+        } else { generatedOutputs.append(output) }
+    }
+
+    /// Resolve an image only through the exact generated item in this owned server turn.
+    private func generatedPayload(_ output: GeneratedImage.Output) async throws -> String {
+        if let inline = output.inlineResult { return inline }
+        guard let thread = imageThread, let turn = imageTurn, let connection = relay.connectionID else {
+            throw BlueprintError(message: "The generated image reference is no longer available in this session.")
+        }
+        guard output.referencedTurn == nil || output.referencedTurn == turn else {
+            throw BlueprintError(message: "The generated image reference does not belong to this turn.")
+        }
+        let account = accountReadID
+        var params: JSON = ["threadId": thread, "turnId": turn, "itemId": output.id, "index": 0]
+        if let key = output.sourceKey { params["sourceKey"] = key }
+        let result = try await relay.request("thread/images/read", params) as? JSON
+        guard relay.connectionID == connection, accountReadID == account, imageThread == thread, imageTurn == turn,
+              let payload = result?["result"] as? String, !payload.isEmpty else {
+            throw BlueprintError(message: "Codex did not return the referenced generated image.")
+        }
+        return payload
+    }
+
+    /// Store verified inline or referenced generated images through the scoped artifact writer.
+    private func finishImage(_ state: String) async {
+        guard imageGenerating, !finishingImage else { return }
+        let originatingProject = selected
+        finishingImage = true
+        defer {
+            imageGenerating = false; finishingImage = false; imageStatus = ""; stoppingImage = false
+            imageThread = nil; imageTurn = nil; generatedOutputs = []; generatedOutputFailures = [:]; deferredImageTerminal = nil; submittingImageTurn = false; imageInterruptSent = false; imageWatch = TurnWatch()
+            if let imageFolder { try? FileManager.default.removeItem(at: imageFolder) }
+            imageFolder = nil
+        }
+        var saved: [String] = []
+        var paths: [String] = []
+        var failures = generatedOutputFailures.sorted(by: { $0.key < $1.key }).map(\.value)
+        if state == "completed", let originatingProject {
+            imageStatus = "Saving generated images…"
+            for output in generatedOutputs {
+                do {
+                    let payload = try await generatedPayload(output)
+                    guard let data = await Task.detached(priority: .userInitiated, operation: { GeneratedImage.png(payload) }).value else {
+                        throw BlueprintError(message: "The server returned an unsupported or oversized image.")
+                    }
+                    let path = ".blueprint/assets/generated-\(UUID().uuidString.prefix(8)).png"
+                    let url = try await storeImage(data, relative: path, expectedProjectID: originatingProject)
+                    saved.append(url.path); paths.append(path)
+                } catch { failures.append(error.localizedDescription) }
+            }
+        }
+        if let i = index, projects[i].messages.last?.status == "pending" {
+            projects[i].messages[projects[i].messages.count - 1].status = nil
+            let success = !saved.isEmpty
+            var text = success ? "Generated \(saved.count == 1 ? "an image" : "\(saved.count) images") and saved the artwork in \(projects[i].isIdea ? "your private idea" : "your project assets")." :
+                redacted(failures.first ?? imageFailure ?? "No completed image was returned by the server. Please retry if image generation is available.")
+            if success, let failure = failures.first {
+                text += "\n\n\(failures.count == 1 ? "Another image could" : "\(failures.count) other images could") not be generated or saved. " + redacted(failure)
+            }
+            let messageStatus: String? = success ? (failures.isEmpty ? nil : "partial") : state == "completed" ? "failed" : state
+            projects[i].messages.append(Message(role: "assistant", text: text, status: messageStatus, images: saved, changedFiles: paths))
+            persist()
+        }
+    }
+
+    /// Read the latest durable turn without resuming or starting work.
+    private func latestTurn(thread: String, itemsView: String = "notLoaded", timeout: Duration? = nil) async throws -> JSON? {
+        let result = try await relay.request("thread/turns/list", ["threadId": thread, "limit": 1, "sortDirection": "desc", "itemsView": itemsView, "deferImages": true], timeout: timeout) as? JSON
+        guard let turns = result?["data"] as? [JSON] else { throw BlueprintError(message: "Invalid turn history response") }
+        return turns.first
+    }
+
+    /// Read persisted items by page, retaining only the caller's required projection.
+    private func history<Value>(thread: String, turn: String, stillCurrent: (() -> Bool)? = nil,
+                                recentLimit: Int? = nil, transforming: (JSON) -> Value?) async throws -> [Value] {
+        var items: [Value] = []
+        var cursor: String?
+        var seen = Set<String>()
+        repeat {
+            guard stillCurrent?() != false else { throw BlueprintError(message: "Saved history context changed.") }
+            var params: JSON = ["threadId": thread, "turnId": turn, "limit": 50, "sortDirection": recentLimit == nil ? "asc" : "desc", "deferImages": true]
+            if let cursor { params["cursor"] = cursor }
+            let result: JSON?
+            do { result = try await relay.request("thread/items/list", params) as? JSON }
+            catch {
+                guard stillCurrent?() != false else { throw BlueprintError(message: "Saved history context changed.") }
+                // Legacy stores expose complete items through the documented turn page.
+                guard error.localizedDescription.lowercased().contains("not supported"), cursor == nil else { throw error }
+                guard let full = try await latestTurn(thread: thread, itemsView: "full"), full["id"] as? String == turn,
+                      let entries = full["items"] as? [JSON] else {
+                    throw BlueprintError(message: "Stored turn changed during refresh; retry")
+                }
+                guard stillCurrent?() != false else { throw BlueprintError(message: "Saved history context changed.") }
+                let projected = entries.compactMap(transforming)
+                return recentLimit.map { Array(projected.suffix($0)) } ?? projected
+            }
+            guard stillCurrent?() != false else { throw BlueprintError(message: "Saved history context changed.") }
+            guard let page = result?["data"] as? [JSON] else { throw BlueprintError(message: "Invalid item history response") }
+            items += page.compactMap { entry in
+                guard let item = entry["item"] as? JSON else { return nil }
+                return transforming(item)
+            }
+            if let recentLimit, items.count >= recentLimit {
+                return Array(items.prefix(recentLimit).reversed())
+            }
+            cursor = result?["nextCursor"] as? String
+            if let cursor, !seen.insert(cursor).inserted { throw BlueprintError(message: "Repeated history cursor") }
+        } while cursor != nil
+        return recentLimit == nil ? items : Array(items.reversed())
+    }
+
+    /// Reconcile recorded history after interruption, without replaying an uncertain turn.
+    func reconcile() async {
+        guard connected, projectScope.isReady, let connection = relay.connectionID,
+              let project = project, let thread = project.buildThread, !building, !reconciling else { return }
+        let context = savedSessionContextRevision
+        let stillCurrent = {
+            self.savedContextIsCurrent(context, projectID: project.id, connection: connection) &&
+                self.project?.buildThread == thread && !self.building
+        }
+        reconciling = true
+        defer { reconciling = false }
+        do {
+            let latest = try await latestTurn(thread: thread)
+            guard stillCurrent() else { return }
+            guard let latest, let turn = latest["id"] as? String, let status = latest["status"] as? String else {
+                if project.buildTurnID != nil || project.buildSubmissionPending == true {
+                    throw BlueprintError(message: "No stored development turn returned for an unconfirmed request")
+                }
+                clearEmptyDevelopmentThread(projectID: project.id, thread: thread)
+                return
+            }
+            if project.buildSubmissionPending == true, project.buildTurnID == turn, status != "inProgress" {
+                throw BlueprintError(message: "No newer development turn was confirmed")
+            }
+            guard ["inProgress", "completed", "failed", "interrupted"].contains(status) else {
+                throw BlueprintError(message: "Stored turn has an unknown status")
+            }
+            // Read missing entries and assistant summaries, but do not retain raw command payloads
+            // already present in the private history while requesting subsequent pages.
+            let recorded = Set(project.recordedBuildItems ?? [])
+            let items = try await history(thread: thread, turn: turn, stillCurrent: stillCurrent) { item -> JSON? in
+                if item["type"] as? String == "agentMessage" { return item }
+                guard let key = BuildHistory.key(turn: turn, item: item), !recorded.contains(key) else { return nil }
+                return item
+            }
+            guard stillCurrent(), let i = projects.firstIndex(where: { $0.id == project.id }) else { return }
+            let recovered: [(key: String, text: String)] = items.compactMap { item in
+                guard let key = BuildHistory.key(turn: turn, item: item), !recorded.contains(key),
+                      let text = eventText(item) else { return nil }
+                return (key, redacted(text))
+            }
+            BuildHistory.recover(recovered, to: &projects[i])
+            let existingRecommendations = projects[i].improvementWorkItems ?? []
+            let recommendations = items.reduce(existingRecommendations) { current, item in
+                guard item["type"] as? String == "agentMessage", let report = item["text"] as? String else { return current }
+                return ImprovementWorkItem.mergeSuggestions(redacted(report), turn: turn, into: current)
+            }
+            if recommendations != existingRecommendations { projects[i].improvementWorkItems = recommendations }
+            let summary = lastAgentNarrative(items)
+            // A stopped or rejected new request may still have the prior confirmed turn in history.
+            let unsubmittedTask = projects[i].developmentTaskRun != nil && projects[i].developmentTaskRun?.turnID == nil
+                && projects[i].buildSubmissionPending != true && projects[i].buildTurnID == turn && status != "inProgress"
+            if !unsubmittedTask {
+                projects[i].reconcileBuildTurn(turn, status: status)
+                projects[i].buildSummary = summary.map(redacted) ?? projects[i].buildSummary
+            }
+            if projects[i].developmentTaskRun?.turnID == turn, projects[i].developmentTaskRun?.observedWork != true {
+                var evidence = ImprovementTurnEvidence()
+                for item in items { evidence.record(item) }
+                if evidence.hasObservedWork { projects[i].developmentTaskRun?.observedWork = true }
+            }
+            let outcome = projects[i].recordTaskOutcome(turn: turn, state: status, summary: summary ?? "")
+                ?? (status == "completed" && projects[i].developmentTaskRun == nil ? projects[i].taskOutcome : nil)
+            if status != "inProgress" {
+                projects[i].recordSuggestedTaskResult(turn: turn, state: status, summary: redacted(summary ?? ""), outcome: outcome)
+            }
+            if status != "inProgress", let summary, !summary.isEmpty {
+                let recoveredTitle = projects[i].developmentTaskRun?.turnID == turn
+                    ? projects[i].developmentTaskRun.map { "Development task: " + redacted($0.displayTitle) } ?? "Recovered development result"
+                    : "Recovered development result"
+                projects[i].recordDevelopmentUpdate(turnID: turn, title: recoveredTitle, state: status, summary: redacted(summary),
+                                                    scope: projects[i].developmentTaskRun?.turnID == turn ? projects[i].developmentTaskRun?.brief.map(redacted) : nil,
+                                                    taskOutcome: outcome)
+            }
+            if status == "inProgress" {
+                projects[i].historyNote = projects[i].buildSubmissionPending == true
+                    ? "The previous turn is still active. The newer submitted request is not confirmed. Wait before continuing."
+                    : "Stored activity is available. Wait for the previous turn to finish before continuing."
+            } else { projects[i].historyNote = nil }
+            persist()
+        } catch {
+            guard stillCurrent() else { return }
+            if project.buildTurnID == nil, project.buildSubmissionPending != true,
+               error.localizedDescription.lowercased().contains("no rollout found for thread id") {
+                clearEmptyDevelopmentThread(projectID: project.id, thread: thread)
+                return
+            }
+            guard let i = projects.firstIndex(where: { $0.id == project.id }) else { return }
+            projects[i].buildStatus = "History unavailable"
+            projects[i].historyNote = project.buildSubmissionPending == true
+                ? "A submitted development request has not been confirmed. Refresh saved history or deliberately start a new session after checking the previous work."
+                : "Could not confirm previous session history. Reconnect before continuing."
+            persist()
+        }
+    }
+
+    /// A thread that never materialized a turn cannot be resumed; retain its local event history.
+    private func clearEmptyDevelopmentThread(projectID: UUID, thread: String) {
+        guard let i = projects.firstIndex(where: { $0.id == projectID }),
+              projects[i].buildThread == thread, projects[i].buildTurnID == nil, projects[i].buildSubmissionPending != true else { return }
+        projects[i].buildThread = nil
+        projects[i].clearBuildSubmissionIntent()
+        projects[i].buildStatus = "Interrupted"
+        projects[i].historyNote = "Previous development session ended before a turn was confirmed. Start again when ready."
+        persist()
+    }
+
+    var canResetUnconfirmedSession: Bool {
+        !busy && project?.buildSubmissionPending == true && project?.buildStatus == "History unavailable"
+    }
+
+    /// Deliberately detach an uncertain local mapping after the user has reviewed its status.
+    func resetUnconfirmedSession() {
+        guard canResetUnconfirmedSession, let i = index, let thread = projects[i].buildThread else { return }
+        projects[i].events.append("Previous unconfirmed development session detached · " + thread)
+        if let queuedID = projects[i].developmentTaskRun?.queuedTaskID {
+            projects[i].releaseQueuedPreparation(queuedID)
+            if hasWaitingDevelopmentTasks {
+                projects[i].developmentQueuePaused = true
+                projects[i].developmentQueueNotice = "The previous session was detached. Review waiting work before resuming."
+            }
+        }
+        projects[i].buildThread = nil
+        projects[i].buildTurnID = nil
+        projects[i].clearBuildSubmissionIntent()
+        projects[i].buildStatus = "Interrupted"
+        if projects[i].improvementProgress != nil {
+            projects[i].improvementProgress = "Previous sequence interrupted · remaining passes were not restarted"
+            projects[i].improvementSequenceStatus = "Interrupted"
+        }
+        projects[i].historyNote = "The previous session was detached. Its saved history remains available in Other Codex sessions."
+        persist()
+    }
+
+    /// Observe a previously active saved turn until it reaches a terminal state.
+    private func checkRecoveredTurn() async {
+        guard connected, !busy, let project, let thread = project.buildThread,
+              project.buildStatus.contains("still active") else { return }
+        let now = SuspendingClock().now
+        if let last = recoveredTurnCheckedAt, last.duration(to: now) < .seconds(10) { return }
+        recoveredTurnCheckedAt = now
+        do {
+            let latest = try await latestTurn(thread: thread)
+            guard !busy, selected == project.id, self.project?.buildThread == thread,
+                  latest?["status"] as? String != "inProgress" || latest?["id"] as? String != project.buildTurnID else { return }
+            await reconcile()
+        } catch {
+            // A transient history read can be retried without starting a new development turn.
+        }
+    }
+
+    /// Discover other stored sessions for this exact workspace and current account.
+    @discardableResult func loadSavedSessions() async -> Bool {
+        guard connected, projectScope.isReady, let project, let connection = relay.connectionID else {
+            savedSessionError = "Reconnect the project before refreshing saved sessions."
+            return false
+        }
+        let context = savedSessionContextRevision
+        let request = UUID()
+        savedSessionListRequest = request
+        savedSessionError = nil
+        do {
+            var all: [SavedSession] = []
+            var cursor: String?
+            var seen = Set<String>()
+            var sessionIDs = Set<String>()
+            repeat {
+                var params: JSON = ["cwd": project.root, "currentAccountOnly": true, "limit": 30, "sortKey": "updated_at"]
+                if let cursor { params["cursor"] = cursor }
+                let result = try await relay.request("thread/list", params) as? JSON
+                guard savedContextIsCurrent(context, projectID: project.id, connection: connection), savedSessionListRequest == request else { return false }
+                guard let page = result?["data"] as? [JSON] else { throw BlueprintError(message: "Invalid session listing") }
+                all += page.compactMap(SavedSession.init).filter { sessionIDs.insert($0.id).inserted }
+                cursor = result?["nextCursor"] as? String
+                if let cursor, !seen.insert(cursor).inserted { throw BlueprintError(message: "Repeated session cursor") }
+            } while cursor != nil
+            let sessions = all.filter { $0.id != self.project?.buildThread }
+            if savedSessions != sessions { savedSessions = sessions }
+            if let inspectedSessionID, !savedSessions.contains(where: { $0.id == inspectedSessionID }) { clearSavedSessionInspection() }
+            return true
+        } catch {
+            if savedContextIsCurrent(context, projectID: project.id, connection: connection), savedSessionListRequest == request {
+                savedSessionError = redacted(error.localizedDescription)
+            }
+            return false
+        }
+    }
+
+    /// Inspect an independently initiated session without loading it or issuing commands.
+    @discardableResult func inspectSavedSession(_ id: String) async -> Bool {
+        guard connected, projectScope.isReady, savedSessions.contains(where: { $0.id == id }),
+              let projectID = selected, let connection = relay.connectionID else { return false }
+        if inspectedSessionID != id { clearSavedSessionInspection() }
+        inspectedSessionID = id
+        let context = savedSessionContextRevision
+        let requestID = UUID()
+        inspectionRequest = requestID
+        savedSessionError = nil
+        do {
+            let latest = try await latestTurn(thread: id)
+            guard savedContextIsCurrent(context, projectID: projectID, connection: connection), inspectedSessionID == id, inspectionRequest == requestID else { return false }
+            if let latest, let turn = latest["id"] as? String {
+                let items = try await history(thread: id, turn: turn, stillCurrent: {
+                    self.savedContextIsCurrent(context, projectID: projectID, connection: connection) && self.inspectedSessionID == id && self.inspectionRequest == requestID
+                }, recentLimit: buildLogRetention, transforming: { self.eventText($0).map(self.redacted) })
+                guard savedContextIsCurrent(context, projectID: projectID, connection: connection), inspectedSessionID == id, inspectionRequest == requestID else { return false }
+                savedSessionEvents = items
+                savedSessionStatus = "Stored turn: " + ((latest["status"] as? String == "inProgress") ? "In progress" : (latest["status"] as? String ?? "Unknown").capitalized)
+                if items.count == buildLogRetention { savedSessionStatus += " · Latest \(items.count) records" }
+            } else { savedSessionEvents = []; savedSessionStatus = "No stored turns" }
+            return true
+        } catch {
+            if savedContextIsCurrent(context, projectID: projectID, connection: connection), inspectedSessionID == id, inspectionRequest == requestID {
+                savedSessionError = redacted(error.localizedDescription)
+            }
+            return false
+        }
+    }
+
+    /// Reject late saved-history results across project, account or connection changes.
+    private func savedContextIsCurrent(_ context: UUID, projectID: UUID, connection: UUID) -> Bool {
+        connected && projectScope.isReady && selected == projectID && relay.connectionID == connection && savedSessionContextRevision == context
+    }
+
+    /// Clear activity belonging to the previous session without changing its server-side record.
+    private func clearSavedSessionInspection() {
+        inspectedSessionID = nil; inspectionRequest = nil
+        savedSessionEvents = []; savedSessionStatus = ""; savedSessionError = nil
+    }
+
+    /// Release history read for the independent-session sheet and invalidate outstanding reads.
+    func releaseSavedSessionHistory() {
+        savedSessionListRequest = nil
+        savedSessions = []
+        clearSavedSessionInspection()
+    }
+
+    /// Revoke cached independent-session history when its account or project is no longer current.
+    private func invalidateSavedSessionContext() {
+        releaseSavedSessionHistory()
+        savedSessionContextRevision = UUID()
+    }
+
+    /// Save user-selected project routines without changing its source or specification.
+    @discardableResult func saveRoutines(_ routines: [ImprovementRoutine]) -> Bool {
+        guard !busy, let i = index, routines.allSatisfy(\.valid) else { return false }
+        projects[i].improvementRoutines = routines
+        persist()
+        return true
+    }
+
+    var hasWaitingDevelopmentTasks: Bool { !(project?.developmentQueue ?? []).isEmpty }
+    var shouldQueueDevelopmentTask: Bool { building || hasWaitingDevelopmentTasks }
+    var isDispatchingQueuedTask: Bool { queueDispatchID != nil }
+    /// A queued scope remains approved across derived preview snapshots, but legacy approvals compare full revision.
+    func queuedTaskNeedsReview(_ task: QueuedDevelopmentTask) -> Bool {
+        task.needsReview || (task.scopeRevision.map { $0 != queueScopeRevision } ?? (task.revision != revision))
+    }
+
+    /// Flag an older prepared draft without treating new preview snapshots as changed requirements.
+    func preparedTaskNeedsReview(_ task: PreparedDevelopmentTask) -> Bool {
+        task.scopeRevision.map { $0 != queueScopeRevision } ?? (task.specificationRevision.map { $0 != revision } ?? false)
+    }
+
+    var canResumeDevelopmentQueue: Bool {
+        guard connected, projectScope.isReady, projectPersistenceError == nil, !preparingToQuit,
+              queueDispatchID == nil, let task = project?.developmentQueue?.first else { return false }
+        return task.dispatching != true && !queuedTaskNeedsReview(task)
+    }
+    var canRunNextQueuedTask: Bool {
+        canResumeDevelopmentQueue && !busy && project?.developmentQueuePaused == true
+    }
+    var canAcceptDevelopmentTask: Bool {
+        canComposeRequest && !isIdea && (building || !busy)
+    }
+
+    /// Capture reference content at approval so changed images require another review.
+    private func queueReferenceHashes(_ images: [String]) -> [String: String]? {
+        guard let root = project?.root else { return nil }
+        var hashes: [String: String] = [:]
+        for path in images {
+            let url = URL(fileURLWithPath: path)
+            guard RasterImage.referencePath(url, root: root) != nil,
+                  let data = RasterImage.scopedImageData(url, root: root),
+                  data.count <= RasterImage.maximumReferenceBytes else { return nil }
+            hashes[path] = SHA256.hash(data: data).description
+        }
+        return hashes
+    }
+
+    /// Accept a scoped request once, or append it behind the existing writer.
+    private func acceptDevelopmentTask(brief: String?, originalRequest: String, runImprovements: Bool, referenceImages: [URL], workItemID: UUID? = nil, sourceProposalID: UUID? = nil, shortTitle: String? = nil, consumeComposer: Bool = true) async -> Bool {
+        guard canAcceptDevelopmentTask, let i = index else { return false }
+        let projectID = projects[i].id
+        guard shouldQueueDevelopmentTask else {
+            let accepted = await build(brief: brief, runImprovements: runImprovements,
+                                       referenceImages: referenceImages, workItemID: workItemID, shortTitle: shortTitle,
+                                       originalRequest: brief != nil && brief != originalRequest ? originalRequest : nil)
+            if accepted, selected == projectID {
+                if let sourceProposalID { projects[i].removePreparedTask(sourceProposalID) }
+                else if consumeComposer { consumeDraft(text: originalRequest, images: referenceImages) }
+                persist()
+            }
+            return accepted
+        }
+        let images = referenceImages.map(\.path)
+        guard let hashes = queueReferenceHashes(images) else {
+            error = "A reference image is unavailable. Review the task before queueing."
+            return false
+        }
+        let approvedRoutines = runImprovements ? projects[i].routines.filter { $0.automatic && $0.valid } : []
+        let task = QueuedDevelopmentTask(brief: brief, originalRequest: originalRequest, images: images,
+            includeRoutines: !approvedRoutines.isEmpty, workItemID: workItemID, revision: revision,
+            referenceHashes: hashes, approvedRoutines: approvedRoutines, shortTitle: shortTitle, scopeRevision: queueScopeRevision)
+        queueAcceptanceID = task.id
+        defer { queueAcceptanceID = nil; scheduleQueuedDevelopment() }
+        projects[i].developmentQueue = (projects[i].developmentQueue ?? []) + [task]
+        if let sourceProposalID {
+            projects[i].removePreparedTask(sourceProposalID)
+        } else if consumeComposer {
+            consumeDraft(text: originalRequest, images: referenceImages)
+        }
+        if !building { projects[i].developmentQueuePaused = true }
+        persist()
+        do {
+            try await flushProjectCheckpoint()
+        } catch {
+            // Preserve the accepted request in memory for a save retry; it cannot dispatch until durable.
+            projects[i].developmentQueuePaused = true
+            projects[i].developmentQueueNotice = "This task is retained in memory. Retry saving private state before continuing."
+            report(error)
+            persist()
+        }
+        return true
+    }
+
+    /// Pause waiting work without interrupting the active development turn.
+    func pauseDevelopmentQueue() {
+        guard let i = index else { return }
+        queueRunOnceID = nil
+        projects[i].developmentQueuePaused = true
+        projects[i].developmentQueueNotice = "Paused by you."
+        persist()
+    }
+
+    /// Change only waiting entries, preserving approval and provenance.
+    func moveQueuedTask(_ id: UUID, direction: Int) {
+        guard let i = index, var tasks = projects[i].developmentQueue,
+              let offset = tasks.firstIndex(where: { $0.id == id }), tasks[offset].dispatching != true,
+              tasks.indices.contains(offset + direction), tasks[offset + direction].dispatching != true else { return }
+        let task = tasks.remove(at: offset)
+        tasks.insert(task, at: offset + direction)
+        projects[i].developmentQueue = tasks
+        persist()
+    }
+
+    /// Move a dragged waiting task to the target row's position, keeping the other tasks in order.
+    @discardableResult func moveQueuedTask(_ id: UUID, to targetID: UUID) -> Bool {
+        guard let tasks = project?.developmentQueue, id != targetID,
+              let source = tasks.firstIndex(where: { $0.id == id }),
+              let target = tasks.firstIndex(where: { $0.id == targetID }),
+              tasks[source].dispatching != true, tasks[target].dispatching != true else { return false }
+        moveQueuedTask(id, direction: target - source)
+        return true
+    }
+
+    /// Remove a waiting request, or discard an uncertain entry after reviewing build history.
+    func removeQueuedTask(_ id: UUID) {
+        guard let i = index, queueDispatchID != id, queueAcceptanceID != id else { return }
+        projects[i].developmentQueue?.removeAll { $0.id == id }
+        if queueRunOnceID == id {
+            queueRunOnceID = nil
+            projects[i].developmentQueuePaused = true
+            projects[i].developmentQueueNotice = "The selected task was removed. Remaining tasks are paused."
+        }
+        if projects[i].developmentQueue?.isEmpty == true {
+            projects[i].developmentQueuePaused = nil
+            projects[i].developmentQueueNotice = nil
+        }
+        persist()
+    }
+
+    /// Require explicit reapproval of a task whose handoff no longer matches the approved scope.
+    private func requireQueuedTaskReview(_ taskID: UUID, reason: String) {
+        guard let i = index, let offset = projects[i].developmentQueue?.firstIndex(where: { $0.id == taskID }) else { return }
+        projects[i].developmentQueue?[offset].reviewReason = reason
+        projects[i].developmentQueuePaused = true
+        projects[i].developmentQueueNotice = reason + " Review and approve the task again."
+        persist()
+    }
+
+    /// Explicitly approve revised scope and refresh the task's observed reference and specification snapshot.
+    @discardableResult func editQueuedTask(_ id: UUID, brief: String, includeRoutines: Bool, title: String? = nil) -> Bool {
+        guard let i = index, let offset = projects[i].developmentQueue?.firstIndex(where: { $0.id == id }),
+              let task = projects[i].developmentQueue?[offset], task.dispatching != true, queueAcceptanceID != id,
+              !brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let hashes = queueReferenceHashes(task.images) else {
+            error = "The task or reference images are unavailable. Review the queue before approving."
+            return false
+        }
+        if let workItemID = task.workItemID,
+           projects[i].improvementWorkItems?.contains(where: {
+               $0.id == workItemID && [.suggested, .pending, .blocked].contains($0.status)
+           }) != true {
+            error = "The linked recommendation is no longer open. Reopen it or remove this task before proceeding."
+            return false
+        }
+        if let title {
+            let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, clean.count <= 100, !clean.contains(where: \.isNewline) else {
+                error = "Enter a short task name on one line."
+                return false
+            }
+            projects[i].developmentQueue?[offset].shortTitle = clean
+        } else if (task.brief ?? task.originalRequest) != brief {
+            projects[i].developmentQueue?[offset].shortTitle = nil
+        }
+        projects[i].developmentQueue?[offset].brief = task.brief == nil && brief == task.originalRequest ? nil : brief
+        // An unrelated scope or name edit must not silently change the already approved routine definitions.
+        let approvedRoutines = includeRoutines
+            ? (task.includeRoutines ? task.approvedRoutines : projects[i].routines.filter { $0.automatic && $0.valid }) : []
+        projects[i].developmentQueue?[offset].includeRoutines = !approvedRoutines.isEmpty
+        projects[i].developmentQueue?[offset].revision = revision
+        projects[i].developmentQueue?[offset].scopeRevision = queueScopeRevision
+        projects[i].developmentQueue?[offset].referenceHashes = hashes
+        projects[i].developmentQueue?[offset].approvedRoutines = approvedRoutines
+        projects[i].developmentQueue?[offset].reviewReason = nil
+        if task.needsReview, projects[i].developmentQueuePaused == true {
+            projects[i].developmentQueueNotice = "Task reviewed. Resume the queue when ready."
+        }
+        persist()
+        return true
+    }
+
+    /// Resume deliberately, dispatching only after the current writer releases ownership.
+    func resumeDevelopmentQueue() {
+        guard let i = index, canResumeDevelopmentQueue else { return }
+        queueRunOnceID = nil
+        projects[i].developmentQueuePaused = false
+        projects[i].developmentQueueNotice = nil
+        persist()
+        scheduleQueuedDevelopment()
+    }
+
+    /// Start only the first approved task, preserving a deliberate pause for later entries.
+    func runNextQueuedTask() {
+        guard canRunNextQueuedTask, let i = index, let task = projects[i].developmentQueue?.first else { return }
+        queueRunOnceID = task.id
+        projects[i].developmentQueuePaused = false
+        projects[i].developmentQueueNotice = "Starting one task. Later tasks will remain paused."
+        persist()
+        scheduleQueuedDevelopment()
+    }
+
+    /// Schedule the next task after both planning and development have finished.
+    private func scheduleQueuedDevelopment() {
+        guard connected, !busy, projectPersistenceError == nil,
+              let project, project.developmentQueuePaused != true, hasWaitingDevelopmentTasks,
+              queueDispatchID == nil else { return }
+        let projectID = project.id
+        Task { [weak self] in
+            guard let self, self.selected == projectID else { return }
+            await self.dispatchQueuedDevelopment()
+        }
+    }
+
+    /// Dispatch through the existing writer, allowance, history and approval boundary.
+    private func dispatchQueuedDevelopment() async {
+        guard !busy, let i = index, let task = projects[i].developmentQueue?.first,
+              projects[i].developmentQueuePaused != true, queueDispatchID == nil else { return }
+        if let nextOnly = queueRunOnceID, nextOnly != task.id {
+            queueRunOnceID = nil
+            projects[i].developmentQueuePaused = true
+            projects[i].developmentQueueNotice = "The queue order changed. Choose the next task again."
+            persist()
+            return
+        }
+        let runOnce = queueRunOnceID == task.id
+        defer {
+            if runOnce { queueRunOnceID = nil }
+            if queueDispatchID == task.id {
+                queueDispatchID = nil
+                scheduleQueuedDevelopment()
+            }
+        }
+        if task.dispatching == true {
+            projects[i].developmentQueuePaused = true
+            projects[i].developmentQueueNotice = "Previous submission is uncertain. Review build history before removing this entry."
+            persist()
+            return
+        }
+        if queuedTaskNeedsReview(task) {
+            requireQueuedTaskReview(task.id, reason: task.reviewReason ?? "Specification changed since this task was approved.")
+            return
+        }
+        guard queueReferenceHashes(task.images) == task.referenceHashes else {
+            requireQueuedTaskReview(task.id, reason: "Reference images changed or are unavailable.")
+            return
+        }
+        queueDispatchID = task.id
+        startingBuild = true; stopBuildRequested = false
+        projects[i].developmentQueue?[0].dispatching = true
+        projects[i].developmentQueue?[0].submissionStarted = false
+        persist()
+        do { try await flushProjectCheckpoint() }
+        catch {
+            startingBuild = false
+            projects[i].releaseQueuedPreparation(task.id)
+            projects[i].developmentQueuePaused = true
+            projects[i].developmentQueueNotice = "Could not save the task before starting. Retry saving private state before continuing."
+            report(error)
+            persist()
+            return
+        }
+        startingBuild = false
+        guard selected == projects[i].id, !stopBuildRequested, projects[i].developmentQueuePaused != true else {
+            projects[i].releaseQueuedPreparation(task.id)
+            persist()
+            return
+        }
+        let passes = ImprovementPass.queue(task.approvedRoutines, automatic: true)
+        let accepted = await startDevelopment(brief: task.brief, passes: passes, routineOnly: false,
+            referenceImages: task.images.map { URL(fileURLWithPath: $0) }, workItemID: task.workItemID, expectedRevision: task.revision,
+            expectedReferenceHashes: task.referenceHashes, queuedTaskID: task.id, shortTitle: task.title,
+            expectedScopeRevision: task.scopeRevision,
+            originalRequest: task.brief != nil && task.brief != task.originalRequest ? task.originalRequest : nil)
+        if runOnce, accepted, (building || hasWaitingDevelopmentTasks),
+           projects[i].developmentTaskRun?.queuedTaskID == task.id,
+           projects[i].developmentTaskRun?.turnID != nil, projects[i].developmentQueuePaused != true {
+            projects[i].developmentQueuePaused = true
+            projects[i].developmentQueueNotice = building ? "Running one task. Later tasks remain paused until you resume." :
+                "One task finished. Later tasks remain paused until you resume."
+        }
+        if projects[i].developmentQueue?.contains(where: { $0.id == task.id }) == true {
+            let uncertain = accepted || (projects[i].developmentTaskRun?.queuedTaskID == task.id && projects[i].buildSubmissionPending == true)
+            if !uncertain { projects[i].releaseQueuedPreparation(task.id) }
+            projects[i].developmentQueuePaused = true
+            if uncertain {
+                projects[i].developmentQueueNotice = "The server has not confirmed this submission. Review build history before continuing."
+            } else if projects[i].developmentQueueNotice == nil ||
+                        projects[i].developmentQueueNotice == "Starting one task. Later tasks will remain paused." {
+                projects[i].developmentQueueNotice = "Could not start the next task. Review the build status and waiting scope."
+            }
+        }
+        persist()
+    }
+
+    /// Approve a general specification build without jumping ahead of already approved tasks.
+    @discardableResult func requestSpecificationBuild() async -> Bool {
+        guard artifacts.contains(where: { $0.path.hasSuffix(".md") }) else {
+            error = "Add a specification or enter a focused Build task first."
+            return false
+        }
+        return await acceptDevelopmentTask(brief: nil, originalRequest: "Build the current specification",
+                                           runImprovements: true, referenceImages: [], consumeComposer: false)
+    }
+
+    /// Start a build and snapshot its configured automatic improvement passes.
+    @discardableResult func build(brief: String? = nil, runImprovements: Bool = true, referenceImages: [URL] = [], workItemID: UUID? = nil, shortTitle: String? = nil, originalRequest: String? = nil) async -> Bool {
+        guard let project else { return false }
+        let passes = runImprovements ? ImprovementPass.queue(project.routines, automatic: true) : []
+        return await startDevelopment(brief: brief, passes: passes, routineOnly: false, referenceImages: referenceImages,
+                                      workItemID: workItemID, shortTitle: shortTitle, originalRequest: originalRequest)
+    }
+
+    /// Deliberately resume the original task through the normal fresh handoff and approval flow.
+    @discardableResult func retryDevelopmentTask() async -> Bool {
+        guard let project, let outcome = project.taskOutcome, outcome != .complete, !busy else { return false }
+        if let task = project.developmentTaskRun {
+            let approved = task.approvedRoutines ?? (task.includeRoutines ? project.routines.filter { $0.automatic && $0.valid } : [])
+            return await startDevelopment(brief: task.brief, passes: ImprovementPass.queue(approved, automatic: true),
+                                          routineOnly: false, referenceImages: task.referenceImages.map { URL(fileURLWithPath: $0) },
+                                          workItemID: task.workItemID, shortTitle: task.shortTitle, originalRequest: task.originalRequest, retrying: true)
+        }
+        guard let brief = project.legacyRetryBrief else { return false }
+        return await startDevelopment(brief: brief, passes: [], routineOnly: false, retrying: true)
+    }
+
+    /// Execute a selected saved prompt directly against the current project.
+    func runRoutine(_ routine: ImprovementRoutine) async {
+        await startDevelopment(brief: nil, passes: ImprovementPass.queue([routine], automatic: false), routineOnly: true)
+    }
+
+    /// Open the development thread and keep ownership until every authorized pass ends.
+    @discardableResult private func startDevelopment(brief: String?, passes: [ImprovementPass], routineOnly: Bool, referenceImages: [URL] = [], workItemID: UUID? = nil, expectedRevision: String? = nil, expectedReferenceHashes: [String: String]? = nil, queuedTaskID: UUID? = nil, shortTitle: String? = nil, expectedScopeRevision: String? = nil, originalRequest: String? = nil, retrying: Bool = false) async -> Bool {
+        guard connected, !busy, let i = index, !routineOnly || !passes.isEmpty else { return false }
+        if let workItemID {
+            guard let item = projects[i].improvementWorkItems?.first(where: { $0.id == workItemID }),
+                  [.suggested, .pending, .blocked].contains(item.status) else {
+                error = "This next step is no longer open. Review the checklist before starting development."
+                if let queuedTaskID { requireQueuedTaskReview(queuedTaskID, reason: "The linked recommendation is no longer open.") }
+                return false
+            }
+        }
+        guard projectPersistenceError == nil else { error = projectPersistenceError; return false }
+        guard projectScope.isReady else { error = "Open or reconnect the project before starting development."; return false }
+        startingBuild = true; stopBuildRequested = false; tab = "Build"; currentActivity = "Checking included usage…"
+        defer {
+            startingBuild = false
+            if !building { currentActivity = "" }
+        }
+        do { try await checkAllowance() } catch { if !stopBuildRequested { report(error) }; return false }
+        guard !stopBuildRequested else { return false }
+        currentActivity = "Checking previous development history…"
+        await reconcile()
+        guard !stopBuildRequested else { return false }
+        do { try requireCurrentAllowance() } catch { report(error); return false }
+        guard !projects[i].buildStatus.contains("still active"), projects[i].buildStatus != "History unavailable" else { error = "The previous turn could not be confirmed as finished. Check saved history before starting another."; return false }
+        currentActivity = "Refreshing the specification…"
+        let refreshed = await refresh(force: true)
+        guard !stopBuildRequested else { return false }
+        guard refreshed, connected, projectScope.isReady else {
+            error = "Could not read the current specification. Reconnect and retry."
+            return false
+        }
+        guard expectedScopeRevision.map({ $0 == queueScopeRevision }) ?? (expectedRevision == nil || expectedRevision == revision) else {
+            error = "Specification changed since the queued task was approved."
+            if let queuedTaskID { requireQueuedTaskReview(queuedTaskID, reason: "Specification changed since this task was approved.") }
+            return false
+        }
+        do { try requireCurrentAllowance() } catch { report(error); return false }
+        guard routineOnly || brief != nil || artifacts.contains(where: { $0.path.hasSuffix(".md") }) else { error = "Add a specification or enter a specific build request before building."; return false }
+        if let expectedReferenceHashes, queueReferenceHashes(referenceImages.map(\.path)) != expectedReferenceHashes {
+            error = "Reference images changed since the task was approved."
+            if let queuedTaskID { requireQueuedTaskReview(queuedTaskID, reason: "Reference images changed or are unavailable.") }
+            return false
+        }
+        let imageInput: [JSON]
+        do { imageInput = try await attachmentInput(referenceImages, root: projects[i].root) }
+        catch { report(error); return false }
+        guard !stopBuildRequested, connected, projectScope.isReady else { return false }
+        if let expectedReferenceHashes {
+            for (url, input) in zip(referenceImages, imageInput) {
+                guard let encoded = (input["url"] as? String)?.split(separator: ",", maxSplits: 1).last,
+                      let data = Data(base64Encoded: String(encoded)),
+                      expectedReferenceHashes[url.path] == SHA256.hash(data: data).description else {
+                    error = "Reference images changed while preparing the task."
+                    if let queuedTaskID { requireQueuedTaskReview(queuedTaskID, reason: "Reference images changed during preparation.") }
+                    return false
+                }
+            }
+        }
+        if let queuedTaskID {
+            guard queueDispatchID == queuedTaskID, projects[i].developmentQueuePaused != true else { return false }
+        }
+        let imagePaths = referenceImages.compactMap { RasterImage.referencePath($0, root: projects[i].root) }
+        let referenceNotice = imagePaths.isEmpty ? "" : "\nUser-selected visual references: " + imagePaths.joined(separator: ", ") + ". Use these images to understand the requested visual change."
+        let buildRevision = revision
+        let buildHandoff = developmentHandoff(brief: brief, originalRequest: originalRequest) + referenceNotice
+        // Independent approved runs must not inherit unbounded tool output from earlier work.
+        let recovery = retrying || projects[i].developmentTaskRun?.endedWithoutObservedWork == true
+        let runID = UUID()
+        developmentEffort = nil
+        bundledMissionSupplied = false
+        liveDevelopmentUsage = nil; projects[i].developmentTokenUsage = nil
+        recordedBuildKeys = Set(projects[i].recordedBuildItems ?? [])
+        buildRunID = runID; pendingPasses = passes; activePass = nil; stopBuildRequested = false; submittedDevelopmentTurn = false
+        computerRecoveryRetries = 0; computerRecoveryInstruction = nil; clearComputerInteractionTracking()
+        routineTiming = nil; lastRoutineCheckpoint = nil; routineDiscoveryReason = nil
+        routineLastPassConfirmed = false
+        developmentBrief = brief
+        routineScope = (brief.map { "Only the explicitly requested implementation scope: " + $0 } ?? "The selected project and its confirmed specification, if present.") + referenceNotice
+        specialists = []
+        latestDevelopmentUpdate = ""
+        developmentProgress = DevelopmentProgress()
+        building = true; buildStarted = Date(); buildStream = ""; buildDelta = ""; buildPartial = ""; buildRawPreview = ""; clearCommandOutput(); lastBuildText = ""
+        projects[i].buildStatus = "Building"
+        projects[i].buildSummary = nil; projects[i].historyNote = nil
+        projects[i].developmentTaskRun = routineOnly ? nil : DevelopmentTaskRun(brief: brief, referenceImages: referenceImages.map(\.path), includeRoutines: !passes.isEmpty, workItemID: workItemID, queuedTaskID: queuedTaskID, shortTitle: shortTitle,
+                                                                                           approvedRoutines: passes.filter { $0.number == 1 }.map(\.routine),
+                                                                                           originalRequest: originalRequest)
+        projects[i].improvementProgress = passes.isEmpty ? nil : "\(passes.count) improvement \(passes.count == 1 ? "pass" : "passes") queued"
+        projects[i].improvementSequenceStatus = nil
+        projects[i].improvementTiming = nil
+        currentActivity = "Connecting development session…"; tab = "Build"; buildThread = nil; buildTurn = nil
+        projects[i].events.append(routineOnly ? "Improvement run requested · \(passes.count) \(passes.count == 1 ? "pass" : "passes")" : "Build requested · revision \(buildRevision)\n" + (brief.map { $0 + referenceNotice } ?? buildHandoff))
+        if !routineOnly, passes.isEmpty, !ImprovementPass.queue(projects[i].routines, automatic: true).isEmpty {
+            projects[i].events.append("Automatic improvement routines skipped for this request")
+        }
+        persist()
+        do {
+            let root = projects[i].root
+            var params: JSON = ["cwd": root, "sandbox": "workspace-write", "approvalPolicy": "on-request", "approvalsReviewer": "user", "modelProvider": "openai", "runtimeWorkspaceRoots": [root]]
+            let chosenModel = developmentModel
+            let chosenEffort = developmentReasoning
+            var config = inferenceBudget.config
+            if !chosenModel.isEmpty { params["model"] = chosenModel }
+            if !passes.isEmpty {
+                config["features.multi_agent_v2"] = true
+                if passes.contains(where: { ($0.routine.teamProfile?.priority(.branding) ?? 0) > 0 }) {
+                    config["features.image_generation"] = true
+                }
+                if let limit = passes.compactMap({ $0.routine.teamProfile?.agentLimit }).max() {
+                    config["agents.max_concurrent_threads_per_session"] = limit
+                }
+            }
+            if !config.isEmpty { params["config"] = config }
+            params["allowProviderModelFallback"] = false
+            let response = try await relay.request("thread/start", params) as? JSON
+            guard buildRunID == runID else { return false }
+            guard let thread = SessionBoundary.developmentThread(response, root: root),
+                  thread != projects[i].buildThread else {
+                throw BlueprintError(message: "Codex did not confirm the selected workspace, restricted network access and user-reviewed approvals. Check Codex sandbox settings before retrying.")
+            }
+            if !chosenModel.isEmpty, response?["model"] as? String != chosenModel {
+                throw BlueprintError(message: "Codex did not confirm the selected development model.")
+            }
+            // Match the server-selected development model, independently of planning preferences.
+            if let chosen = response?["model"] as? String,
+               let catalog = models.first(where: { $0.id == chosen }) {
+                developmentEffort = catalog.efforts.contains(chosenEffort) ? chosenEffort : catalog.developmentEffort(recovering: recovery)
+            }
+            projects[i].events.append("Fresh development session · reasoning: " + (developmentEffort ?? "server default"))
+            buildThread = thread; projects[i].buildThread = thread
+            projects[i].buildTurnID = nil; projects[i].clearBuildSubmissionIntent()
+            persist()
+            if stopBuildRequested { finishBuild("interrupted"); return false }
+            if routineOnly { return await startNextPass(runID: runID) }
+            else {
+                var prompt = buildHandoff + "\n\nThe user has explicitly approved execution of this development task. Carry out the requested implementation or investigation and appropriate verification in this turn; do not return a planning proposal instead of doing the authorized work."
+                if !passes.isEmpty { prompt += "\nAs you implement, exercise the actual application and run relevant tests. Inspect real screenshots before and after visual changes where supported. Subsequent configured improvement passes will assess and fix remaining issues." }
+                else if brief != nil { prompt += "\nComplete this scoped task and necessary verification, then report the result. Blueprint will not schedule automatic follow-up improvement routines for this request." }
+                prompt += "\nThis is a fresh development session. Begin with a concrete inspection or implementation action within the approved scope. Continue until the requested work and appropriate verification are finished, or identify an actionable blocker."
+                prompt += "\n\n" + ImprovementWorkItem.suggestionInstruction + "\n\n" + DevelopmentTaskOutcome.reportingInstruction
+                return await submitDevelopmentTurn(prompt, runID: runID, handoffRevision: buildRevision, imageInput: imageInput)
+            }
+        } catch { if buildRunID == runID { finishBuild("failed"); report(error) }; return false }
+    }
+
+    /// Check included usage before every additional pass and send it on the same thread.
+    @discardableResult private func startNextPass(runID: UUID) async -> Bool {
+        guard buildRunID == runID, let i = index else { return false }
+        if stopBuildRequested { finishBuild("interrupted"); return false }
+        guard let pass = pendingPasses.first else { finishBuild("completed"); return false }
+        if pass.routine.minimumSeconds > 0, routineTiming == nil {
+            routineTiming = ImprovementTiming(routine: pass.routine)
+            checkpointRoutineTime()
+        }
+        currentActivity = "Checking included usage…"
+        do { try await checkAllowance() } catch {
+            if buildRunID == runID {
+                finishBuild(stopBuildRequested ? "interrupted" : "paused")
+                if !stopBuildRequested { report(error) }
+            }
+            return false
+        }
+        guard buildRunID == runID else { return false }
+        if stopBuildRequested { finishBuild("interrupted"); return false }
+        activePass = pass; pendingPasses.removeFirst(); latestImprovementUpdate = ""
+        projects[i].improvementProgress = pass.title + " · \(pendingPasses.count) remaining"
+        projects[i].events.append("Improvement started · " + pass.title)
+        currentActivity = "Starting improvement pass…"; persist()
+        let queue = ImprovementWorkItem.routineQueue(projects[i].improvementWorkItems ?? [], scoped: developmentBrief != nil,
+                                                    linkedItem: projects[i].developmentTaskRun?.workItemID,
+                                                    reserved: projects[i].queuedRecommendationIDs)
+        routineEligibleSuggestionIDs = Set(queue.filter { $0.status != .completed }.map(\.id))
+        let reuseMission = bundledMissionSupplied && (liveDevelopmentUsage?.context ?? 0) < 96_000
+        var prompt = pass.instruction(scope: routineScope, reuseBundledMission: reuseMission) + "\n\n" + PlannerContext.developmentRouting(artifacts, topic: developmentBrief ?? pass.title, selected: selectedArtifact)
+        prompt += """
+
+        Maintain the persistent improvement checklist. During a turn, report newly discovered work, the task being worked on, blockers and verified completions in agent messages using one line per item: Blueprint work item: pending high | Stable short title | Specific finding and next action. Use status pending, working, blocked or completed followed by priority high, normal or low. Assess impact and urgency; prioritize high-impact actionable bugs and user priorities. Keep the exact title when updating an existing item. A completed item must include actual verification evidence. Prioritize user-requested items that fit the authorized routine scope; leave out-of-scope requests pending for later authorization. Include findings and remaining opportunities in the final report.
+        Current checklist:
+        \(ImprovementWorkItem.context(queue, budget: 4000, perItemBudget: 950))
+        """
+        prompt += "\n\n" + ImprovementWorkItem.suggestionInstruction + "\nOnly the eligible checklist entries above may be picked up as queued work, and only when they fit the authorized scope. Recommendations awaiting review, dismissed items, review-only features and work already approved in the separate development queue are excluded from this routine's checklist."
+        prompt += "\nFor Computer Use, keep each interaction small and inspect the returned state before another action. If the tool session resets or a binding is missing, reinitialize the application handle once. If repeated approvals or an interaction-limit error occur, stop repeating the failed call, record the precise blocker and continue independent in-scope work."
+        if let instruction = computerRecoveryInstruction {
+            prompt += "\n\nRecovery from the previous confirmed ended turn: " + instruction
+            computerRecoveryInstruction = nil
+        }
+        if let timing = routineTiming {
+            prompt += "\n\nMinimum active working time for this routine invocation: \(timing.description()). Blueprint measures active turns and schedules serial continuations until the minimum is reached. A lack of work in one area is a signal to discover work in another authorized area, including bugs, performance, accessibility, user journeys, tests and visual polish according to the routine priorities. Do not end the routine early based on exhaustion or no progress. Continue discovering and implementing meaningful in-scope improvements, test each result, and retain findings and next opportunities. Avoid artificial waiting, repetitive work or expanded scope. Finish the current unit safely. Report concrete changes or verified findings and what remains; do not claim progress for failed tool calls, delegation or repeated reconnaissance alone. End your report with exactly one of: 'Blueprint routine result: progress', 'Blueprint routine result: no progress', or 'Blueprint routine result: exhausted'. Explain any exhaustion or lack of progress before the marker."
+            if let reason = routineDiscoveryReason {
+                prompt += "\nPrior turn signal: \(reason). Change investigative approach or select another unresolved checklist item. Do not repeat the same checks. If a capability is unavailable, record the blocker and continue independent work; request necessary approval through the normal flow."
+                routineDiscoveryReason = nil
+            }
+            if let previous = projects[i].buildSummary, pass.number > 1 || pass.continuation > 0 {
+                prompt += "\nPrevious turn's results (continue with the next unresolved issue; do not repeat verified work):\n" + PlannerContext.bounded(previous, bytes: 3000)
+            }
+        }
+        if pass.routine.isBundledMission { bundledMissionSupplied = true }
+        return await submitDevelopmentTurn(prompt, runID: runID)
+    }
+
+    /// Return whether the turn was accepted or its acceptance is uncertain, rather than merely prepared.
+    private func submitDevelopmentTurn(_ prompt: String, runID: UUID, handoffRevision: String? = nil, imageInput: [JSON] = []) async -> Bool {
+        guard buildRunID == runID, let thread = buildThread, let i = index else { return false }
+        if stopBuildRequested { finishBuild("interrupted"); return false }
+        previousBuildTurn = projects[i].buildTurnID
+        recordedBuildKeys.removeAll(keepingCapacity: true)
+        buildInterruptSent = false
+        buildWatch = TurnWatch()
+        clearComputerInteractionTracking()
+        buildTurn = nil; buildStream = ""; buildDelta = ""; buildPartial = ""; buildRawPreview = ""; clearCommandOutput(); lastBuildText = ""
+        if developmentProgress.hasContent { developmentProgress = DevelopmentProgress() }
+        routineTurnEvidence = ImprovementTurnEvidence()
+        routineTiming?.prepareTurn()
+        submittedDevelopmentTurn = false
+        projects[i].buildSubmissionPending = true
+        projects[i].pendingBuildRevision = handoffRevision
+        if let queuedID = projects[i].developmentTaskRun?.queuedTaskID,
+           projects[i].developmentTaskRun?.turnID == nil,
+           let offset = projects[i].developmentQueue?.firstIndex(where: { $0.id == queuedID }) {
+            projects[i].developmentQueue?[offset].submissionStarted = true
+        }
+        persist()
+        var sentOrUncertain = false
+        do {
+            try await flushProjectCheckpoint()
+            guard buildRunID == runID else { return false }
+            if stopBuildRequested { finishBuild("interrupted"); return false }
+            do { try requireCurrentAllowance() } catch {
+                finishBuild("paused"); report(error); return false
+            }
+            submittingBuildTurn = true; submittedDevelopmentTurn = true; deferredBuildTerminals.removeAll()
+            sentOrUncertain = true
+            let connection = relay.connectionID
+            let result: JSON?
+            do {
+                var workingPrompt = prompt + "\n\n" + InferenceBudget.focusedInspection + "\n\nKeep Blueprint’s live conversation progress current. For multi-step work, use the available plan-update tool to report a concise plain-English checklist of pending, in-progress and completed steps. Update the checklist as work changes and send brief public milestone updates explaining meaningful completed work, findings, blockers and the next action. Report only actual progress."
+                do {
+                    let folder = try TemporaryStorage.prepare(project: projects[i].id, run: runID)
+                    workingPrompt += "\n\nTemporary storage for this development run: \(folder.path). Place disposable source copies, screenshots, logs, fixtures and test builds inside this directory; set TMPDIR for commands that accept it. Keep project changes and requested deliverables in the selected project. Stop temporary processes and remove disposable artifacts when verification is complete; retain only artifacts required for ongoing work until the run finishes. Blueprint may automatically remove this run's scratch directory after confirmed successful delivery. Do not delete other runs' or projects' data."
+                } catch {
+                    workingPrompt += "\n\nUse uniquely named temporary directories for this run and remove disposable artifacts and stop temporary processes after verification. Preserve project changes and requested deliverables."
+                    projects[i].events.append("Managed temporary folder unavailable · \(error.localizedDescription)")
+                }
+                var request: JSON = ["threadId": thread, "input": [["type": "text", "text": workingPrompt]] + imageInput]
+                if let developmentEffort { request["effort"] = developmentEffort }
+                result = try await relay.request("turn/start", request) as? JSON
+            } catch {
+                // A returned RPC rejection while still connected confirms no accepted turn.
+                if buildRunID == runID, relay.connectionID == connection, connection != nil, buildTurn == nil {
+                    projects[i].clearBuildSubmissionIntent()
+                    submittedDevelopmentTurn = false
+                    sentOrUncertain = false
+                }
+                throw error
+            }
+            guard buildRunID == runID else { return sentOrUncertain }
+            guard let turn = result?["turn"] as? JSON, let id = turn["id"] as? String,
+                  buildTurn == nil || buildTurn == id else { throw BlueprintError(message: "Development turn was not confirmed") }
+            buildTurn = id; projects[i].confirmBuildTurn(id); persist()
+            buildWatch.record()
+            submittingBuildTurn = false
+            let terminal = deferredBuildTerminals[id]
+            deferredBuildTerminals.removeAll()
+            if let terminal {
+                if turn["status"] as? String != "inProgress" { recoverDevelopmentTurnItems(turn, id: id) }
+                completeDevelopmentTurn(terminal)
+            }
+            else if let status = turn["status"] as? String, status != "inProgress" {
+                recoverDevelopmentTurnItems(turn, id: id)
+                completeDevelopmentTurn(status)
+            }
+            else if stopBuildRequested { await interrupt(plan: false) }
+            else { resumeRoutineTime() }
+        } catch { if buildRunID == runID { finishBuild("failed"); report(error) } }
+        return sentOrUncertain
+    }
+
+    /// Stop the full sequence, including passes waiting to start.
+    func interrupt(plan: Bool) async {
+        if plan {
+            guard startingPlan || planning else { return }
+            stoppingPlan = true
+            guard !planInterruptSent, let thread = planThread, let turn = planTurn else { return }
+            planInterruptSent = true
+            do {
+                _ = try await relay.request("turn/interrupt", ["threadId": thread, "turnId": turn])
+                watchStopConfirmation(thread: thread, turn: turn, kind: .plan)
+            } catch {
+                if planTurn == turn { stoppingPlan = false; planInterruptSent = false }
+                report(error)
+            }
+            return
+        }
+        guard startingBuild || building else { return }
+        if building || startingBuild {
+            if hasWaitingDevelopmentTasks { pauseDevelopmentQueue() }
+            stopBuildRequested = true
+            if building { pauseRoutineTime() }
+            currentActivity = "Stopping…"
+            if building, let i = index, projects[i].improvementProgress != nil { projects[i].improvementProgress = "Stopping improvement sequence…"; persist() }
+        }
+        guard !buildInterruptSent, let thread = buildThread, let turn = buildTurn else { return }
+        buildInterruptSent = true
+        do {
+            _ = try await relay.request("turn/interrupt", ["threadId": thread, "turnId": turn])
+            watchStopConfirmation(thread: thread, turn: turn, kind: .build)
+        } catch {
+            if building, buildTurn == turn { currentActivity = "Could not stop. Retry Stop."; buildInterruptSent = false }
+            if approval != nil { approvalError = redacted(error.localizedDescription) }
+            else { report(error) }
+        }
+    }
+
+    /// Allow recovery if a successful interrupt request is never followed by a terminal notification.
+    private func watchStopConfirmation(thread: String, turn: String, kind: StopTarget) {
+        Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            guard let self else { return }
+            switch kind {
+            case .plan:
+                let stillCurrent = { self.planning && self.planThread == thread && self.planTurn == turn && self.stoppingPlan }
+                guard stillCurrent() else { return }
+                if !(await self.recoverLivePlanningTerminal(thread: thread, turn: turn)), stillCurrent() {
+                    self.stoppingPlan = false; self.planInterruptSent = false
+                    self.error = "Codex hasn't confirmed the stop yet. You can retry Stop."
+                }
+            case .image:
+                let stillCurrent = { self.imageGenerating && !self.finishingImage && self.imageThread == thread && self.imageTurn == turn && self.stoppingImage }
+                guard stillCurrent() else { return }
+                if !(await self.recoverLiveImageTerminal(thread: thread, turn: turn)), stillCurrent() {
+                    self.stoppingImage = false; self.imageInterruptSent = false
+                    self.imageStatus = "Stop requested. Waiting for Codex; retry Stop if needed."
+                }
+            case .build:
+                let connection = self.relay.connectionID
+                let project = self.selected
+                let stillCurrent = {
+                    self.building && self.selected == project && self.relay.connectionID == connection &&
+                        self.buildThread == thread && self.buildTurn == turn && self.stopBuildRequested
+                }
+                guard stillCurrent() else { return }
+                if !(await self.recoverLiveDevelopmentTerminal(thread: thread, turn: turn)), stillCurrent() {
+                    self.buildInterruptSent = false
+                    self.currentActivity = "Stop requested. Waiting for Codex; retry Stop if needed."
+                    if self.approval != nil { self.approvalError = "Codex has not confirmed the stop. Retry Stop or answer the pending request." }
+                }
+            }
+        }
+    }
+
+    /// Check a quiet live development turn without issuing another turn or scanning history repeatedly.
+    private func checkLiveDevelopmentTurn() async {
+        guard building, !submittingBuildTurn, !stopBuildRequested,
+              let thread = buildThread, let turn = buildTurn else { return }
+        if computerInteractionStall == nil, approval == nil, let last = computerInteractionLastActivity,
+           last.duration(to: SuspendingClock().now) >= computerQuietDelay {
+            markComputerInteractionStalled("Computer Use produced no further activity for \(computerQuietDelay.components.seconds) seconds")
+        }
+        if let stall = computerInteractionStall,
+           !stall.interruptRequested, approval == nil,
+           stall.detectedAt.duration(to: SuspendingClock().now) >= computerRecoveryDelay {
+            // Recover a terminal result first. Never interrupt a different or already ended turn.
+            let runID = buildRunID
+            if await recoverLiveDevelopmentTerminal(thread: thread, turn: turn) { return }
+            guard building, !stopBuildRequested, buildRunID == runID, buildThread == thread,
+                  buildTurn == turn, approval == nil, computerInteractionStall?.detectedAt == stall.detectedAt else { return }
+            computerInteractionStall?.interruptRequestedAt = SuspendingClock().now
+            updateActivity("Computer Use stalled. Requesting recovery…")
+            if let i = index {
+                projects[i].events.append("Computer Use recovery · interrupting the stalled turn; waiting for confirmed termination")
+                persist()
+            }
+            do {
+                _ = try await relay.request("turn/interrupt", ["threadId": thread, "turnId": turn], timeout: .seconds(5))
+                guard building, buildRunID == runID, buildTurn == turn, !stopBuildRequested else { return }
+                updateActivity("Computer Use recovery · waiting for Codex to confirm the turn ended")
+            } catch {
+                guard building, buildRunID == runID, buildTurn == turn, !stopBuildRequested else { return }
+                updateActivity("Could not stop. Computer Use recovery is unconfirmed; retry Stop.")
+                report(error)
+            }
+            return
+        }
+        if let requestedAt = computerInteractionStall?.interruptRequestedAt,
+           requestedAt.duration(to: SuspendingClock().now) >= .seconds(15) {
+            updateActivity("Stop requested. Computer Use recovery is unconfirmed; retry Stop.")
+        }
+        guard buildWatch.shouldCheck() else { return }
+        _ = await recoverLiveDevelopmentTerminal(thread: thread, turn: turn)
+    }
+
+    /// Freeze observed working time while a confirmed computer interaction is stalled.
+    private func markComputerInteractionStalled(_ reason: String) {
+        guard building, !stopBuildRequested, computerInteractionStall == nil else { return }
+        computerInteractionStall = ComputerInteractionStall(reason: reason, detectedAt: SuspendingClock().now, detectedDate: Date())
+        pauseRoutineTime()
+        updateActivity("Computer Use stalled · checking for recovery")
+        if let i = index {
+            flushBuildActivity()
+            projects[i].events.append("Computer Use recovery · " + reason)
+            persist()
+        }
+    }
+
+    /// Allow normal development to continue if meaningful activity resumes before interruption.
+    private func clearRecoveredComputerInteraction() {
+        guard let stall = computerInteractionStall, !stall.interruptRequested else { return }
+        computerInteractionStall = nil
+        resumeRoutineTime()
+        if let i = index {
+            projects[i].events.append("Computer Use recovery · development resumed on the same turn")
+            persist()
+        }
+        if approval == nil, !stopBuildRequested { updateActivity("Working…") }
+    }
+
+    /// Reset turn-local interaction tracking when entering or leaving a development turn.
+    private func clearComputerInteractionTracking() {
+        computerInteractionStall = nil
+        computerInteractionID = nil
+        computerInteractionLastActivity = nil
+        computerApprovalCounts.removeAll()
+    }
+
+    /// Check a quiet isolated planner without starting another inference turn.
+    private func checkLivePlanningTurn() async {
+        guard planning, !submittingPlanTurn, !stoppingPlan, !applyingArtifact,
+              let thread = planThread, let turn = planTurn, planWatch.shouldCheck() else { return }
+        _ = await recoverLivePlanningTerminal(thread: thread, turn: turn)
+    }
+
+    /// Check a quiet image generation turn, allowing for unsupported ephemeral history.
+    private func checkLiveImageTurn() async {
+        guard imageGenerating, !submittingImageTurn, !finishingImage, !stoppingImage,
+              let thread = imageThread, let turn = imageTurn, imageWatch.shouldCheck() else { return }
+        _ = await recoverLiveImageTerminal(thread: thread, turn: turn)
+    }
+
+    /// Return only a confirmed terminal state on the specified turn, with a short read deadline.
+    private func confirmedTerminal(thread: String, turn: String, stillCurrent: () -> Bool) async -> String? {
+        guard stillCurrent(), let latest = try? await latestTurn(thread: thread, timeout: .seconds(5)), stillCurrent(),
+              latest["id"] as? String == turn, let state = latest["status"] as? String,
+              ["completed", "failed", "interrupted"].contains(state) else { return nil }
+        return state
+    }
+
+    /// Recover the same isolated planner result using only its own server history.
+    private func recoverLivePlanningTerminal(thread: String, turn: String) async -> Bool {
+        let connection = relay.connectionID, account = accountReadID, project = selected
+        let stillCurrent = {
+            self.planning && !self.submittingPlanTurn && !self.applyingArtifact && self.selected == project &&
+                self.relay.connectionID == connection && self.accountReadID == account && self.planThread == thread && self.planTurn == turn
+        }
+        guard let state = await confirmedTerminal(thread: thread, turn: turn, stillCurrent: stillCurrent) else { return false }
+        let items = try? await history(thread: thread, turn: turn, stillCurrent: stillCurrent) { item -> JSON? in
+            item["type"] as? String == "agentMessage" ? item : nil
+        }
+        guard stillCurrent() else { return false }
+        if let items {
+            let savedIDs = Set(items.compactMap { $0["id"] as? String })
+            if !items.isEmpty, recordedPlanItems.isSubset(of: savedIDs) {
+                // The complete saved projection can restore missing earlier messages in their actual order.
+                lastPlanText = ""
+                recordedPlanItems.removeAll()
+            }
+            for item in items { appendPlanMessage(item) }
+        }
+        finishPlan(state, recovery: items == nil ? .historyUnavailable : .recovered)
+        return true
+    }
+
+    /// Recover generated items only from the exact dedicated image turn.
+    private func recoverLiveImageTerminal(thread: String, turn: String) async -> Bool {
+        let connection = relay.connectionID, account = accountReadID, project = selected
+        let stillCurrent = {
+            self.imageGenerating && !self.submittingImageTurn && !self.finishingImage && self.selected == project &&
+                self.relay.connectionID == connection && self.accountReadID == account && self.imageThread == thread && self.imageTurn == turn
+        }
+        guard let state = await confirmedTerminal(thread: thread, turn: turn, stillCurrent: stillCurrent) else { return false }
+        imageStatus = "Codex confirmed generation ended. Recovering saved images…"
+        let items = try? await history(thread: thread, turn: turn, stillCurrent: stillCurrent) { item -> JSON? in
+            item["type"] as? String == "imageGeneration" ? item : nil
+        }
+        guard stillCurrent() else { return false }
+        if let items { for item in items { recordGeneratedItem(item) } }
+        else { generatedOutputFailures["history-recovery"] = "Codex confirmed generation ended, but its saved image activity could not be read." }
+        await finishImage(state)
+        return true
+    }
+
+    /// Confirm a terminal result on the same live thread and merge any missing saved items once.
+    private func recoverLiveDevelopmentTerminal(thread: String, turn: String) async -> Bool {
+        let connection = relay.connectionID, runID = buildRunID, project = selected, account = accountReadID
+        let stillCurrent = {
+            self.building && self.selected == project && self.relay.connectionID == connection && self.accountReadID == account &&
+                self.buildRunID == runID && self.buildThread == thread && self.buildTurn == turn && !self.submittingBuildTurn
+        }
+        guard let state = await confirmedTerminal(thread: thread, turn: turn, stillCurrent: stillCurrent) else { return false }
+        finishRoutineTurn()
+        currentActivity = "Codex confirmed the turn ended. Recovering saved activity…"
+        let items = try? await history(thread: thread, turn: turn, stillCurrent: stillCurrent) { item -> JSON? in
+            if item["type"] as? String == "agentMessage" { return item }
+            guard let key = BuildHistory.key(turn: turn, item: item), !self.recordedBuildKeys.contains(key) else { return nil }
+            return item
+        }
+        guard stillCurrent(), let i = index else { return false }
+        projects[i].events.append("Recovered terminal development status from saved history · " + state)
+        if let items { recoverDevelopmentTurnItems(["items": items], id: turn) }
+        else {
+            projects[i].historyNote = "Codex confirmed the turn ended, but some saved activity could not be recovered. Refresh history before continuing."
+        }
+        completeDevelopmentTurn(state, historyRecovered: items != nil)
+        return true
+    }
+
+    /// Open a user-selected project or a scoped source/artifact file in the editor.
+    func openEditor(file: String? = nil) {
+        guard let project, !project.isIdea else { return }
+        let root = URL(fileURLWithPath: project.root).resolvingSymlinksInPath()
+        let target: URL
+        if let file {
+            let resolved = root.appendingPathComponent(file).resolvingSymlinksInPath()
+            guard resolved.path.hasPrefix(root.path + "/"),
+                  (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+                error = "The link no longer points to a file in this project."
+                return
+            }
+            target = resolved
+        } else { target = root }
+        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.microsoft.VSCode") else {
+            error = "Visual Studio Code is not installed. Your project remains available in Finder."
+            return
+        }
+        NSWorkspace.shared.open([target], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration()) { _, failure in
+            if let failure { Task { @MainActor in self.report(failure) } }
+        }
+    }
+
+    /// Persist the selected project’s additional planner context.
+    func projectInstructions(_ text: String) {
+        if let i = index { projects[i].instructions = text; persist() }
+    }
+
+    /// Open only known local artifacts; web links remain explicit system actions.
+    func openArtifactLink(_ url: URL) -> Bool {
+        if isIdea {
+            if url.isFileURL, let root = conversationImageRoot, RasterImage.referencePath(url, root: root) != nil,
+               let file = RasterImage.scopedViewerURL(url, root: root) {
+                if !NSWorkspace.shared.open(file) { error = "Could not open the private reference image." }
+                return true
+            }
+            if let path = ArtifactLinkDestination.relativeProjectFile(url), ProjectStore.validIdeaImagePath(path),
+               let root = conversationImageRoot,
+               let file = RasterImage.scopedViewerURL(URL(fileURLWithPath: root).appendingPathComponent(path), root: root) {
+                if !NSWorkspace.shared.open(file) { error = "Could not open the private reference image." }
+                return true
+            }
+            // Private documents have no filesystem URL; the idea inspector can display them by exact path.
+            if let path = ArtifactLinkDestination.relativeProjectFile(url),
+               project?.ideaStudio?.workbook.contains(where: { $0.path == path }) == true {
+                selectedArtifact = path
+                revealInspectorRequest = UUID()
+                return true
+            }
+            if ["http", "https"].contains(url.scheme?.lowercased() ?? "") { return false }
+            error = "This idea has no project folder yet."
+            return true
+        }
+        let path: String
+        switch ArtifactLinkDestination.resolve(url, root: project?.root) {
+        case .web: return false
+        case .localBlueprintUpdate:
+            guard let project, !busy else {
+                error = "Wait for the current work to finish before reviewing a local Blueprint update."
+                return true
+            }
+            localUpdateReviewRequest = LocalUpdateReviewRequest(projectID: project.id)
+            return true
+        case .projectFile(let file):
+            openEditor(file: file)
+            return true
+        case .unsupported:
+            error = "Blueprint cannot open this link destination."
+            return true
+        case .artifact(let artifact): path = artifact
+        }
+        guard let artifact = artifacts.first(where: { $0.path == path }) else {
+            if let file = ArtifactLinkDestination.relativeProjectFile(url) { openEditor(file: file) }
+            else { error = "The linked project artifact is unavailable." }
+            return true
+        }
+        if !artifact.path.hasSuffix(".md"), !artifact.isDesign, let project {
+            let candidate = URL(fileURLWithPath: project.root).appendingPathComponent(artifact.path)
+            guard let file = RasterImage.scopedViewerURL(candidate, root: project.root) else {
+                error = "The linked artifact is missing or no longer a regular project file."
+                return true
+            }
+            if !NSWorkspace.shared.open(file) { error = "Could not open the linked artifact." }
+            return true
+        }
+        selectedArtifact = artifact.path
+        tab = artifact.isDesign ? "Designs" : "Specification"
+        revealInspectorRequest = UUID()
+        return true
+    }
+
+    /// Copy user-selected text or the build handoff to the clipboard.
+    func copy(_ text: String) {
+        _ = writeClipboard(text)
+    }
+
+    /// Return the system pasteboard's actual write result for controls showing copy feedback.
+    private func writeClipboard(_ text: String) -> Bool {
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    /// Copy a freshly observed handoff where possible, identifying cached information when discovery fails.
+    @discardableResult func copyBuildPrompt() async -> Bool {
+        guard let projectID = selected else { return false }
+        let request = projectScope.requestID
+        let fresh = await refresh(force: true)
+        guard !Task.isCancelled, selected == projectID, projectScope.requestID == request else { return false }
+        let prefix = fresh ? "" : "Current artifact discovery was unavailable; this handoff uses the last observed files and fingerprint. Verify the current project files before implementation.\n"
+        return writeClipboard(prefix + handoff)
+    }
+
+    /// Present actual server requests serially and pause routine time while awaiting a decision.
+    private func enqueueApproval(_ request: Approval) {
+        buildWatch.record()
+        if approval == nil { approvalError = nil; approval = request } else { approvalQueue.append(request) }
+        pauseRoutineTime()
+        if !stopBuildRequested { currentActivity = "Waiting for your input" }
+        if computerInteractionID != nil, let app = request.computerApp {
+            computerInteractionLastActivity = SuspendingClock().now
+            computerApprovalCounts[app, default: 0] += 1
+            if computerApprovalCounts[app] == 8 {
+                markComputerInteractionStalled("Eight repeated authorization requests for \(app) during one Computer Use call")
+            }
+        }
+        answerAutomaticApproval()
+    }
+
+    /// Move on from the resolved request without accidentally accepting another queued request.
+    private func advanceApprovalQueue() {
+        approvalError = nil
+        approval = approvalQueue.isEmpty ? nil : approvalQueue.removeFirst()
+        if approval == nil, !stopBuildRequested {
+            updateActivity(computerInteractionStall == nil ? "Working…" : "Computer Use stalled · checking for recovery")
+            resumeRoutineTime()
+        }
+        answerAutomaticApproval()
+    }
+
+    /// Forget a saved application decision so its next request needs review.
+    func forgetComputerUseDecision(for app: String) {
+        computerUseDecisions.removeValue(forKey: app)
+        preferences.set(computerUseDecisions, forKey: "computerUseDecisions")
+    }
+
+    /// Save explicit project authorization with the same private state as the project mapping.
+    func setDevelopmentApprovals(_ approvals: DevelopmentApprovals, projectID: UUID) {
+        guard !busy, selected == projectID, let i = index else { return }
+        projects[i].developmentApprovals = approvals
+        persist()
+    }
+
+    /// Resolve the applicable project policy or remembered application choice for a supported request.
+    private func automaticApproval(for request: Approval) -> (allow: Bool, reason: String)? {
+        if let app = request.computerApp {
+            if project?.developmentApprovals?.allowComputerUse == true {
+                return (true, "project policy")
+            }
+            if let decision = computerUseDecisions[app] {
+                return (decision == "accept", "remembered choice")
+            }
+        }
+        if request.method == "item/commandExecution/requestApproval",
+           project?.developmentApprovals?.allowCommands == true, request.allowDecisionAvailable {
+            return (true, "project policy")
+        }
+        return nil
+    }
+
+    /// Answer the current request under explicit saved authorization, preserving serial approval handling.
+    private func answerAutomaticApproval() {
+        guard !submittingApproval, !stopBuildRequested, approvalError == nil,
+              let request = approval, automaticApproval(for: request) != nil else { return }
+        Task {
+            guard !stopBuildRequested, approvalError == nil, approval?.id == request.id,
+                  let decision = automaticApproval(for: request) else { return }
+            await answerApproval(decision.allow, requestID: request.id, automaticReason: decision.reason)
+        }
+    }
+
+    /// Return the user’s actual approval or question response to the development server.
+    func answerApproval(_ allow: Bool, requestID: UUID, answers: [String: String] = [:], remember: Bool = false, automaticReason: String? = nil) async {
+        guard building, !submittingApproval, let approval, approval.id == requestID, let projectID = selected else { return }
+        // Once Stop is pending, do not send a queued decision until the interrupt resolves or can be retried.
+        guard !stopBuildRequested || (!buildInterruptSent && buildTurn != nil) else { return }
+        submittingApproval = true; approvalError = nil
+        defer {
+            submittingApproval = false
+            if self.approval?.id != requestID { answerAutomaticApproval() }
+        }
+        do {
+            let response = try approval.response(allow: allow, answers: answers)
+            if allow {
+                for secret in approval.secretValues(in: answers) {
+                    secretAnswers.insert(secret)
+                    let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { secretAnswers.insert(trimmed) }
+                }
+            }
+            try await relay.send(["id": approval.requestID, "result": response])
+            if remember, let app = approval.computerApp {
+                computerUseDecisions[app] = allow ? "accept" : "decline"
+                preferences.set(computerUseDecisions, forKey: "computerUseDecisions")
+            }
+            if let message = approval.historyMessage(for: response), let i = projects.firstIndex(where: { $0.id == projectID }) {
+                flushBuildActivity()
+                projects[i].events.append(redacted(automaticReason.map { message + "\nAutomatic decision from " + $0 } ?? message)); persist()
+            }
+            guard self.approval?.id == requestID else { return }
+            advanceApprovalQueue()
+        } catch {
+            if self.approval?.id == requestID { approvalError = redacted(error.localizedDescription) }
+            else { report(error) }
+        }
+    }
+
+    /// The isolated server thread is reusable in this process, but recovery uses private saved history.
+    private func clearPlannerSession() {
+        plannerSession = nil; previousPlanTurn = nil; planningStateFingerprint = nil
+        if let planFolder { try? FileManager.default.removeItem(at: planFolder) }
+        planFolder = nil
+    }
+
+    /// Coalesce server deltas to avoid rebuilding the conversation for every token.
+    private func scheduleStreamFlush() {
+        guard streamFlush == nil else { return }
+        streamFlush = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            self?.flushStreams()
+        }
+    }
+
+    private func flushStreams() {
+        streamFlush?.cancel()
+        streamFlush = nil
+        flushPlanStream()
+        flushBuildStream()
+    }
+
+    /// Publish planning text at the scheduled cadence, retaining the full interrupted response.
+    private func flushPlanStream() {
+        if !planDelta.isEmpty {
+            planPartial += planDelta
+            let preview = planPartial.suffix(24_000)
+            let truncated = preview.startIndex != planPartial.startIndex
+            if planPreviewTruncated != truncated { planPreviewTruncated = truncated }
+            stream = String(preview)
+            planDelta = ""
+        }
+    }
+
+    /// Publish bounded redacted development previews independently of the planning conversation.
+    private func flushBuildStream() {
+        if !buildDelta.isEmpty {
+            buildRawPreview = diagnosticTail(buildRawPreview, appending: buildDelta, limit: 28_000)
+            buildStream = String(ActivityText.agentNarrative(redacted(buildRawPreview)).suffix(24_000))
+            buildDelta = ""
+        }
+        if !commandDelta.isEmpty {
+            commandRawPreview = diagnosticTail(commandRawPreview, appending: commandDelta, limit: 12_000)
+            commandOutput = String(redacted(commandRawPreview).suffix(8_000))
+            commandDelta = ""
+        }
+    }
+
+    /// Keep transient command output separate from assistant Markdown and bounded for the view.
+    private func clearCommandOutput() {
+        commandItem = nil; commandDelta = ""; commandRawPreview = ""
+        if !commandOutput.isEmpty { commandOutput = "" }
+    }
+
+    /// Avoid invalidating all workspace views for repeated identical activity notifications.
+    private func updateActivity(_ value: String) {
+        if currentActivity != value { currentActivity = value }
+    }
+
+    /// Persist the terminal planning result and release an interrupted session.
+    private func finishPlan(_ state: String, recovery: PlanRecovery = .live) {
+        guard planning else { return }
+        flushPlanStream()
+        if let i = index {
+            if let livePlanningUsage { projects[i].planningTokenUsage = livePlanningUsage }
+            if let lastUser = projects[i].messages.lastIndex(where: { $0.role == "user" }) {
+                projects[i].messages[lastUser].status = nil
+            }
+            let output = ActivityText.agentNarrative((state == "completed" || planPartial.isEmpty) && !lastPlanText.isEmpty ? lastPlanText : planPartial)
+            let fallback: String
+            switch state {
+            case "interrupted": fallback = "Stopped before a response was received."
+            case "disconnected": fallback = "The connection ended before a response was received."
+            case "completed": fallback = "The planning turn completed without a text response."
+            default: fallback = "The planning turn ended without a response. You can retry your request."
+            }
+            var text = output.isEmpty ? fallback : output
+            if recovery == .historyUnavailable {
+                let note = "Blueprint recovered the terminal state, but could not read the final saved response."
+                text = output.isEmpty ? note : output + "\n\n" + note
+            }
+            let messageStatus: String? = state == "completed" ? (recovery == .historyUnavailable ? "partial" : nil) : state
+            let replyMessage = Message(role: "assistant", text: text, status: messageStatus, changedFiles: changedFiles)
+            projects[i].messages.append(replyMessage)
+            if state == "completed", recovery != .historyUnavailable, let proposal = stagedIdeaProposal,
+               projects[i].isIdea, ideaImportCoverage.values.allSatisfy({ $0.nextOffset == nil }) {
+                projects[i].ideaStudio?.proposal = proposal
+                projects[i].ideaStudio?.pendingImportReview = []
+                projects[i].ideaStudio?.proposalNeedsReview = false
+                if projects[i].ideaStudio?.customTitle != true { projects[i].name = proposal.name }
+            } else if state == "completed", recovery != .historyUnavailable, let title = stagedIdeaTitle,
+                      projects[i].ideaStudio?.customTitle != true, projects[i].isIdea {
+                projects[i].name = title
+            }
+            if state == "completed", recovery != .historyUnavailable, !projects[i].isIdea {
+                for var proposal in stagedDevelopmentTasks {
+                    proposal.replyMessageID = replyMessage.id
+                    projects[i].addPreparedTask(proposal)
+                }
+            }
+        }
+        stagedDevelopmentTasks.removeAll()
+        stagedIdeaProposal = nil
+        stagedIdeaTitle = nil
+        ideaImportCoverage.removeAll()
+        previousPlanTurn = planTurn ?? previousPlanTurn
+        recordedPlanItems.removeAll()
+        planning = false; stream = ""; planPartial = ""; planThread = nil; planTurn = nil; submittingPlanTurn = false; stoppingPlan = false; planInterruptSent = false; planWatch = TurnWatch()
+        if planPreviewTruncated { planPreviewTruncated = false }
+        if state != "completed" { clearPlannerSession() }
+        else {
+            // Successful tool writes were authored by this same planning thread, so their exact
+            // returned fingerprints can be treated as observed until the next external change.
+            for path in changedFiles where path.hasSuffix(".md") {
+                if let hash = knownHashes[path] { plannerSession?.documentHashes[path] = hash; plannerSession?.offeredHashes[path] = hash }
+            }
+        }
+        persist()
+        scheduleQueuedDevelopment()
+    }
+
+    /// Merge completed planning messages once, including items returned only in the terminal payload.
+    private func appendPlanMessage(_ item: JSON) {
+        guard item["type"] as? String == "agentMessage", let text = item["text"] as? String else { return }
+        if let id = item["id"] as? String, !recordedPlanItems.insert(id).inserted { return }
+        let narrative = ActivityText.agentNarrative(text)
+        guard !narrative.isEmpty else { return }
+        lastPlanText += (lastPlanText.isEmpty ? "" : "\n\n") + narrative
+    }
+
+    /// Record one terminal turn and continue only on successful completion.
+    private func completeDevelopmentTurn(_ state: String, historyRecovered: Bool = true) {
+        guard building, let runID = buildRunID, let i = index else { return }
+        flushBuildActivity()
+        finishRoutineTurn()
+        if submittingBuildTurn { if let buildTurn { deferredBuildTerminals[buildTurn] = state }; return }
+        if let liveDevelopmentUsage { projects[i].developmentTokenUsage = liveDevelopmentUsage }
+        flushBuildStream()
+        if !buildPartial.isEmpty {
+            let narrative = ActivityText.agentNarrative(buildPartial)
+            if !narrative.isEmpty { projects[i].events.append(redacted(narrative)) }
+            buildPartial = ""
+        }
+        if !lastBuildText.isEmpty { projects[i].buildSummary = redacted(lastBuildText) }
+        let stalledInteraction = computerInteractionStall
+        let recoveryNote = stalledInteraction.map { "Computer Use recovery: \($0.reason)." } ?? ""
+        let reportSummary = [redacted(lastBuildText), recoveryNote].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        var outcome: DevelopmentTaskOutcome?
+        if let turnID = buildTurn {
+            outcome = projects[i].recordTaskOutcome(turn: turnID, state: state, summary: historyRecovered && stalledInteraction == nil ? lastBuildText : "")
+            projects[i].recordSuggestedTaskResult(turn: turnID, state: state,
+                                                  summary: historyRecovered ? redacted(lastBuildText) : "", outcome: outcome)
+            let taskTitle = projects[i].developmentTaskRun.map { "Development task: " + redacted($0.displayTitle) } ?? "Development task"
+            projects[i].recordDevelopmentUpdate(turnID: turnID, title: activePass?.title ?? taskTitle, state: state,
+                                                summary: reportSummary, scope: activePass == nil ? developmentBrief.map(redacted) : nil,
+                                                historyRecovered: historyRecovered, taskOutcome: outcome, progress: developmentProgress)
+        }
+        if let pass = activePass {
+            projects[i].events.append("Improvement \(state) · " + pass.title)
+            routineLastPassConfirmed = state == "completed" && historyRecovered && stalledInteraction == nil &&
+                routineTurnEvidence.hasObservedWork && !lastBuildText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        var retryStalledPass = false
+        if let stall = stalledInteraction, !stopBuildRequested {
+            if let pass = activePass, historyRecovered, computerRecoveryRetries == 0 {
+                computerRecoveryRetries += 1
+                retryStalledPass = true
+                pendingPasses.insert(pass, at: 0)
+                computerRecoveryInstruction = stall.reason + ". The prior turn is confirmed ended. Inspect its recorded changes and checklist before continuing. Do not repeat the failed Computer Use call or reopen its approval loop; use independent scoped source checks first. Report any remaining native verification blocker."
+                projects[i].events.append("Computer Use recovery · retrying the same improvement pass once after confirmed termination")
+            } else {
+                projects[i].events.append("Computer Use recovery · paused after confirmed termination; review before retrying")
+                finishBuild("paused")
+                return
+            }
+        }
+        if !stopBuildRequested, let outcome, outcome != .complete, !pendingPasses.isEmpty {
+            projects[i].events.append("Automatic improvement routines paused · " + outcome.label)
+            finishBuild("paused")
+            return
+        }
+        if !historyRecovered, state == "completed", !stopBuildRequested, !pendingPasses.isEmpty || routineTiming != nil {
+            // The terminal state is confirmed, but another pass would overwrite the latest
+            // durable turn before its missing evidence or summary could be recovered.
+            finishBuild("paused")
+            return
+        }
+        if let pass = activePass, !retryStalledPass {
+            if !stopBuildRequested, state == "completed", let timing = routineTiming {
+                projects[i].events.append("Improvement evidence · " + routineTurnEvidence.description(summary: lastBuildText))
+                let reason = routineTiming?.stopReason(summary: lastBuildText, evidence: routineTurnEvidence)
+                if let reason, timing.elapsed() >= timing.target {
+                    pendingPasses.removeAll { $0.routine.id == pass.routine.id }
+                    concludeRoutineTime(reason: reason)
+                } else {
+                    routineDiscoveryReason = reason
+                    if pendingPasses.first?.routine.id != pass.routine.id {
+                        if let next = timing.continuation(after: pass) {
+                            pendingPasses.insert(next, at: 0)
+                        } else { concludeRoutineTime(reason: "Configured passes finished and minimum met") }
+                    }
+                }
+            }
+        }
+        developmentProgress = DevelopmentProgress()
+        buildTurn = nil; buildStream = ""; buildDelta = ""; buildPartial = ""; buildRawPreview = ""; clearCommandOutput(); lastBuildText = ""; approval = nil; approvalQueue.removeAll()
+        clearComputerInteractionTracking()
+        activePass = nil
+        if stopBuildRequested || (state != "completed" && !retryStalledPass) { finishBuild(stopBuildRequested ? "interrupted" : state); return }
+        if pendingPasses.isEmpty { finishBuild(historyRecovered ? "completed" : "paused"); return }
+        projects[i].improvementProgress = "\(pendingPasses.count) improvement \(pendingPasses.count == 1 ? "pass" : "passes") remaining"
+        currentActivity = "Preparing next improvement pass…"; persist()
+        Task { await startNextPass(runID: runID) }
+    }
+
+    /// Persist the sequence's terminal status and discard all unstarted work.
+    private func finishBuild(_ state: String) {
+        guard building else { return }
+        flushBuildActivity()
+        finishRoutineTurn()
+        if routineTiming != nil { concludeRoutineTime(reason: "Sequence \(state)") }
+        flushBuildStream()
+        if let i = index {
+            if let liveDevelopmentUsage { projects[i].developmentTokenUsage = liveDevelopmentUsage }
+            let deliveryConfirmed = projects[i].developmentTaskRun != nil
+                ? projects[i].taskOutcome == .complete : routineLastPassConfirmed
+            if state == "completed", deliveryConfirmed, projects[i].buildSubmissionPending != true, let run = buildRunID {
+                let projectID = projects[i].id
+                Task.detached(priority: .utility) { TemporaryStorage.cleanCompletedRun(project: projectID, run: run) }
+            }
+            if !hasWaitingDevelopmentTasks {
+                projects[i].developmentQueuePaused = nil
+                projects[i].developmentQueueNotice = nil
+            } else if state != "completed" || !deliveryConfirmed {
+                projects[i].developmentQueuePaused = true
+                projects[i].developmentQueueNotice = "Review the previous development outcome before resuming."
+            } else if projects[i].developmentQueueNotice == "Running one task. Later tasks remain paused until you resume." {
+                projects[i].developmentQueueNotice = "One task finished. Later tasks remain paused until you resume."
+            }
+            if !submittedDevelopmentTurn {
+                projects[i].clearBuildSubmissionIntent()
+                if projects[i].buildThread == buildThread, projects[i].buildTurnID == nil {
+                    projects[i].buildThread = nil
+                    buildThread = nil
+                }
+            }
+            if !buildPartial.isEmpty {
+                let narrative = ActivityText.agentNarrative(buildPartial)
+                if !narrative.isEmpty { projects[i].events.append(redacted(narrative)) }
+                buildPartial = ""
+            }
+            projects[i].buildStatus = state.capitalized
+            if !lastBuildText.isEmpty { projects[i].buildSummary = redacted(lastBuildText) }
+            if var items = projects[i].improvementWorkItems, items.contains(where: { $0.status == .working }) {
+                for index in items.indices where items[index].status == .working { items[index].status = .pending }
+                projects[i].improvementWorkItems = items
+            }
+            if projects[i].improvementProgress != nil {
+                projects[i].improvementProgress = state == "completed" ? "Improvement sequence completed" : "Improvement sequence \(state) · \(pendingPasses.count) unstarted"
+                projects[i].improvementSequenceStatus = state.capitalized
+            }
+        }
+        routineLastPassConfirmed = false
+        pendingPasses = []; activePass = nil; latestImprovementUpdate = ""; developmentBrief = nil; buildRunID = nil; submittingBuildTurn = false; submittedDevelopmentTurn = false; buildInterruptSent = false; deferredBuildTerminals.removeAll()
+        buildWatch = TurnWatch()
+        clearComputerInteractionTracking()
+        computerRecoveryInstruction = nil
+        recordedBuildKeys.removeAll()
+        building = false; buildTurn = nil; buildStream = ""; buildRawPreview = ""; clearCommandOutput(); currentActivity = ""; approval = nil; approvalQueue.removeAll(); persist()
+        scheduleQueuedDevelopment()
+    }
+
+    /// Checkpoint observed working time without counting an approval or queued interval.
+    private func checkpointRoutineTime() {
+        guard let timing = routineTiming, let i = index else { return }
+        lastRoutineCheckpoint = SuspendingClock().now
+        let description = timing.routine.name + " · " + timing.description()
+        guard projects[i].improvementTiming != description else { return }
+        projects[i].improvementTiming = description
+        persist()
+    }
+
+    /// Retain observed elapsed time even when a long active turn emits no completed events.
+    private func checkRoutineCheckpoint() {
+        guard building, routineTiming != nil else { return }
+        let now = SuspendingClock().now
+        if let last = lastRoutineCheckpoint, last.duration(to: now) < .seconds(10) { return }
+        checkpointRoutineTime()
+    }
+
+    /// Begin counting only after the server confirms an active development turn.
+    private func resumeRoutineTime() {
+        guard activePass != nil, buildTurn != nil, approval == nil, !stopBuildRequested, computerInteractionStall == nil else { return }
+        routineTiming?.resume()
+        checkpointRoutineTime()
+    }
+
+    /// Exclude time awaiting user input or the next server turn.
+    private func pauseRoutineTime() {
+        routineTiming?.pause()
+        checkpointRoutineTime()
+    }
+
+    /// Close the elapsed-time interval permanently for this turn until the next submission.
+    private func finishRoutineTurn() {
+        routineTiming?.finishTurn()
+        checkpointRoutineTime()
+    }
+
+    /// Record the outcome of this invocation separately from the sequence's terminal status.
+    private func concludeRoutineTime(reason: String) {
+        guard let timing = routineTiming, let i = index else { return }
+        flushBuildActivity()
+        let met = timing.elapsed() >= timing.target
+        let result = timing.routine.name + " · " + timing.description() + " · " + (met ? "minimum met" : "minimum unmet") + " · " + reason
+        projects[i].improvementTiming = result
+        projects[i].events.append(result)
+        routineTiming = nil; lastRoutineCheckpoint = nil; routineDiscoveryReason = nil
+        persist()
+    }
+
+    /// Route server notifications and approval requests by their session identifiers.
+    private func receive(_ event: JSON) {
+        if event["localEvent"] as? String == "serverExited" {
+            projectScope.invalidate(); scanRevision = nil; pendingLoginID = nil; approval = nil; approvalQueue.removeAll(); connected = false; status = "Disconnected"; invalidateAllowance()
+            discardStagedInferenceMessage()
+            if let i = index, hasWaitingDevelopmentTasks {
+                projects[i].developmentQueuePaused = true
+                projects[i].developmentQueueNotice = "Connection ended. Review waiting work before resuming."
+                persist()
+            }
+            finishPlan("disconnected"); clearPlannerSession(); finishBuild("disconnected")
+            if let reason = event["reason"] as? String, !reason.isEmpty { error = redacted(reason) }
+            if imageGenerating { Task { await finishImage("disconnected") } }
+            relay.stop(); return
+        }
+        guard let method = event["method"] as? String else { return }
+        let params = event["params"] as? JSON ?? [:]
+        if method == "thread/tokenUsage/updated" {
+            guard let usage = ThreadTokenUsage(params) else { return }
+            if planning, TurnRouting.accepts(params, thread: planThread, turn: planTurn, previous: previousPlanTurn, submitting: submittingPlanTurn),
+               livePlanningUsage.map({ usage.total >= $0.total }) != false {
+                livePlanningUsage = usage
+                if usage.context >= (usage.contextWindow ?? 96_000) { planningStateFingerprint = nil }
+            } else if building, TurnRouting.accepts(params, thread: buildThread, turn: buildTurn, previous: previousBuildTurn, submitting: submittingBuildTurn),
+                      liveDevelopmentUsage.map({ usage.total >= $0.total }) != false {
+                if usage.context >= 96_000 { bundledMissionSupplied = false }
+                liveDevelopmentUsage = usage
+            }
+            return
+        }
+        if planning, let planThread, params["threadId"] as? String == planThread,
+           method == "thread/compacted" || (method == "item/completed" && (params["item"] as? JSON)?["type"] as? String == "contextCompaction") {
+            planningStateFingerprint = nil
+            plannerSession?.offeredHashes = [:]
+        }
+        if building, let buildThread, params["threadId"] as? String == buildThread,
+           method == "thread/compacted" || (method == "item/completed" && (params["item"] as? JSON)?["type"] as? String == "contextCompaction") {
+            bundledMissionSupplied = false
+        }
+        if method == "account/login/completed" {
+            let id = params["loginId"] as? String
+            if let id, let pending = pendingLoginID, id != pending { return }
+            if signingIn, pendingLoginID == nil, let id { earlyLoginCompletions.insert(id) }
+            if id == nil || pendingLoginID == id { pendingLoginID = nil }
+            let canceled = id != nil && id == canceledLoginID
+            if params["success"] as? Bool == false {
+                // A deliberately canceled sign-in did not change the managed account. The cancel RPC already refreshes it.
+                if canceled { return }
+                error = params["error"] as? String ?? "Sign-in did not complete."
+            }
+            refreshManagedAccount()
+            return
+        }
+        if method == "account/updated" {
+            refreshManagedAccount()
+            return
+        }
+        if method == "item/tool/call", let requestID = event["id"] {
+            if canHandlePlanningTool(params) { planWatch.record() }
+            let connection = relay.connectionID
+            Task { await handleTool(params, requestID: requestID, connectionID: connection) }; return
+        }
+        if method == "serverRequest/resolved", building,
+           let thread = buildThread, params["threadId"] as? String == thread,
+           let id = params["requestId"] {
+            approvalQueue.removeAll { $0.computerApp != nil && $0.matchesServerRequest(id) }
+            if let request = approval, request.computerApp != nil, request.matchesServerRequest(id) {
+                advanceApprovalQueue()
+            }
+            return
+        }
+        if let id = event["id"] {
+            if method == "mcpServer/elicitation/request", building, !stopBuildRequested,
+               TurnRouting.accepts(params, thread: buildThread, turn: buildTurn, previous: previousBuildTurn, submitting: submittingBuildTurn),
+               let request = Approval.computerUse(requestID: id, params: params) {
+                guard approval?.matchesServerRequest(id) != true,
+                      !approvalQueue.contains(where: { $0.matchesServerRequest(id) }) else { return }
+                enqueueApproval(request)
+                return
+            }
+            if building, ["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval", "item/tool/requestUserInput"].contains(method),
+               TurnRouting.accepts(params, thread: buildThread, turn: buildTurn, previous: previousBuildTurn, submitting: submittingBuildTurn) {
+                let permissions = params["permissions"] as? JSON ?? params["additionalPermissions"] as? JSON
+                let questions = params["questions"] as? [JSON] ?? []
+                let grantRoot = method == "item/fileChange/requestApproval" ? params["grantRoot"] as? String : nil
+                let detailParts = [
+                    params["command"] as? String,
+                    params["reason"] as? String,
+                    (params["cwd"] as? String).map { "Working directory: " + $0 },
+                    (params["networkApprovalContext"] as? JSON).flatMap { context in
+                        (try? JSONSerialization.data(withJSONObject: context, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) }
+                    }
+                ].compactMap { $0 }
+                let detail = detailParts.isEmpty ? "Codex requested additional access for this turn." : detailParts.joined(separator: "\n\n")
+                let decisions: [String]?
+                if let offered = params["availableDecisions"], !(offered is NSNull) {
+                    decisions = (offered as? [Any])?.compactMap { $0 as? String } ?? []
+                } else { decisions = nil }
+                let request = Approval(requestID: id, description: detail, method: method, permissions: permissions, questions: questions, decisions: decisions, grantRoot: grantRoot)
+                enqueueApproval(request)
+            } else {
+                let connection = relay.connectionID
+                Task { try? await relay.send(["id": id, "error": ["code": -32601, "message": "Unsupported client request"]], connectionID: connection) }
+            }
+            return
+        }
+        if imageGenerating, !finishingImage, TurnRouting.accepts(params, thread: imageThread, turn: imageTurn, previous: nil, submitting: submittingImageTurn) {
+            imageWatch.record()
+            if method == "turn/started", let turn = params["turn"] as? JSON { imageTurn = turn["id"] as? String }
+            if method == "item/completed", let item = params["item"] as? JSON {
+                if item["type"] as? String == "imageGeneration" {
+                    recordGeneratedItem(item)
+                } else if item["type"] as? String == "agentMessage", let text = item["text"] as? String, !text.isEmpty {
+                    imageFailure = text
+                }
+            }
+            if method == "turn/completed", let turn = params["turn"] as? JSON {
+                if imageTurn == nil { imageTurn = turn["id"] as? String }
+                for item in turn["items"] as? [JSON] ?? [] { recordGeneratedItem(item) }
+                let state = turn["status"] as? String ?? "failed"
+                if let error = turn["error"] as? JSON { imageFailure = error["message"] as? String }
+                if submittingImageTurn { deferredImageTerminal = state }
+                else { Task { await finishImage(state) } }
+            }
+            return
+        }
+        let isPlan = planning && TurnRouting.accepts(params, thread: planThread, turn: planTurn, previous: previousPlanTurn, submitting: submittingPlanTurn)
+        let isBuild = building && TurnRouting.accepts(params, thread: buildThread, turn: buildTurn, previous: previousBuildTurn, submitting: submittingBuildTurn)
+        if isPlan { planWatch.record() }
+        if isBuild { buildWatch.record() }
+        if method == "turn/started", let turn = params["turn"] as? JSON {
+            if isPlan { planTurn = turn["id"] as? String }
+            if isBuild, let id = turn["id"] as? String, buildTurn == nil || buildTurn == id { buildTurn = id; if let i = index { projects[i].confirmBuildTurn(id); persist() }; resumeRoutineTime() }
+        }
+        if method == "turn/plan/updated", isBuild {
+            var progress = developmentProgress
+            progress.applyPlan(params, redacting: redacted)
+            if progress != developmentProgress { developmentProgress = progress }
+        }
+        if method == "item/agentMessage/delta", let delta = params["delta"] as? String {
+            if isPlan { planDelta += delta }
+            if isBuild {
+                if !delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    clearRecoveredComputerInteraction()
+                    if computerInteractionID != nil { computerInteractionLastActivity = SuspendingClock().now }
+                }
+                buildPartial += delta
+                buildDelta = diagnosticTail(buildDelta, appending: delta, limit: 24_000)
+            }
+            if isPlan || isBuild { scheduleStreamFlush() }
+        }
+        if method == "item/completed", let item = params["item"] as? JSON {
+            if item["type"] as? String == "agentMessage", let text = item["text"] as? String {
+                if isPlan { appendPlanMessage(item) }
+                if isBuild {
+                    let narrative = ActivityText.agentNarrative(text)
+                    if appendBuildItem(item, turn: params["turnId"] as? String ?? buildTurn) {
+                        clearRecoveredComputerInteraction()
+                        flushBuildStream()
+                        lastBuildText = narrative
+                        buildStream = ""; buildPartial = ""; buildRawPreview = ""
+                    } else if narrative.isEmpty, text.contains("::browser-complete{title=") {
+                        flushBuildStream()
+                        buildStream = ""; buildPartial = ""; buildRawPreview = ""
+                    }
+                }
+            } else if isBuild, !["reasoning", "userMessage"].contains(item["type"] as? String ?? "") {
+                guard appendBuildItem(item, turn: params["turnId"] as? String ?? buildTurn) else { return }
+                if BuildActivity.computerUseInteractionLimit(item) {
+                    markComputerInteractionStalled("Computer Use reached its repeated input-request interaction limit")
+                } else if item["type"] as? String != "mcpToolCall" || item["status"] as? String == "completed" {
+                    clearRecoveredComputerInteraction()
+                }
+                if item["id"] as? String == computerInteractionID {
+                    computerInteractionID = nil
+                    computerInteractionLastActivity = nil
+                    computerApprovalCounts.removeAll()
+                } else if computerInteractionID != nil {
+                    computerInteractionLastActivity = SuspendingClock().now
+                }
+                checkRoutineCheckpoint()
+                flushBuildStream()
+                if item["type"] as? String == "commandExecution", item["id"] as? String == commandItem { clearCommandOutput() }
+                if approval == nil && !stopBuildRequested && computerInteractionStall == nil { updateActivity("Working…") }
+            }
+        }
+        if method == "item/commandExecution/outputDelta", isBuild, let delta = params["delta"] as? String {
+            let item = params["itemId"] as? String
+            if commandItem != item { clearCommandOutput(); commandItem = item }
+            commandDelta = diagnosticTail(commandDelta, appending: delta, limit: 8_000)
+            scheduleStreamFlush()
+        }
+        if method == "item/started", isBuild, let item = params["item"] as? JSON {
+            updateSpecialists(item)
+        }
+        if method == "item/started", isBuild, approval == nil, !stopBuildRequested, let item = params["item"] as? JSON {
+            let isComputer = item["type"] as? String == "mcpToolCall" && ["cua_repl", "mcp__cua_repl"].contains(item["server"] as? String ?? "")
+            if isComputer, let identifier = item["id"] as? String, computerInteractionID != identifier {
+                computerInteractionID = identifier
+                computerInteractionLastActivity = SuspendingClock().now
+                computerApprovalCounts.removeAll()
+            } else if !isComputer, !["reasoning", "userMessage"].contains(item["type"] as? String ?? "") {
+                clearRecoveredComputerInteraction()
+                if computerInteractionID != nil { computerInteractionLastActivity = SuspendingClock().now }
+            }
+            if computerInteractionStall == nil { updateActivity(BuildActivity.liveLabel(item: item, redacting: redacted) ?? "Working…") }
+        }
+        if method == "turn/completed", let turn = params["turn"] as? JSON {
+            let state = turn["status"] as? String ?? "unknown"
+            if isPlan {
+                if planTurn == nil { planTurn = turn["id"] as? String }
+                for item in turn["items"] as? [JSON] ?? [] { appendPlanMessage(item) }
+                finishPlan(state)
+            }
+            if isBuild, let id = turn["id"] as? String {
+                recoverDevelopmentTurnItems(turn, id: id)
+                if submittingBuildTurn {
+                    if buildTurn == nil, let i = index {
+                        buildTurn = id; projects[i].confirmBuildTurn(id); persist()
+                    }
+                    finishRoutineTurn(); deferredBuildTerminals[id] = state
+                }
+                else if id == buildTurn { completeDevelopmentTurn(state) }
+            }
+            if isPlan || isBuild {
+                if let failure = turn["error"] as? JSON { error = redacted(failure["message"] as? String ?? "Turn failed") }
+                Task { await refresh() }
+            }
+        }
+    }
+
+    /// Publish changed specialist snapshots independently of the activity feed.
+    private func updateSpecialists(_ item: JSON) {
+        var updated = specialists
+        SpecialistActivity.apply(item, to: &updated, redacting: redacted)
+        if updated != specialists { specialists = updated }
+    }
+
+    /// Convert an actual persisted or live server item to the same display text.
+    private func eventText(_ item: JSON) -> String? {
+        let type = item["type"] as? String ?? ""
+        guard !["reasoning", "userMessage"].contains(type) else { return nil }
+        if type == "agentMessage" {
+            guard let raw = item["text"] as? String else { return nil }
+            let narrative = ActivityText.agentNarrative(raw)
+            return narrative.isEmpty ? nil : narrative
+        }
+        return describe(item)
+    }
+
+    @discardableResult private func appendBuildItem(_ item: JSON, turn: String?) -> Bool {
+        guard index != nil, let turn, let key = BuildHistory.key(turn: turn, item: item),
+              !recordedBuildKeys.contains(key), let text = eventText(item) else { return false }
+        recordedBuildKeys.insert(key)
+        updateSpecialists(item)
+        pendingBuildItems.append((redacted(text), key))
+        routineTurnEvidence.record(item)
+        if activePass == nil, let i = index, routineTurnEvidence.hasObservedWork,
+           projects[i].developmentTaskRun?.observedWork != true {
+            projects[i].developmentTaskRun?.observedWork = true
+        }
+        if let i = index, item["type"] as? String == "agentMessage" {
+            let report = redacted(text)
+            let milestone = Project.readableDevelopmentReport(report).replacingOccurrences(of: "\n", with: " ")
+            if !milestone.isEmpty {
+                latestDevelopmentUpdate = String(milestone.prefix(1000))
+                developmentProgress.recordUpdate(milestone)
+            }
+            let existing = projects[i].improvementWorkItems ?? []
+            var merged = ImprovementWorkItem.mergeSuggestions(report, turn: turn, into: existing)
+            if activePass != nil {
+                merged = ImprovementWorkItem.merge(report, into: merged, eligibleSuggestions: routineEligibleSuggestionIDs)
+                if !milestone.isEmpty { latestImprovementUpdate = String(milestone.prefix(1000)) }
+            }
+            if merged != existing { projects[i].improvementWorkItems = merged }
+        }
+        scheduleBuildCheckpoint()
+        return true
+    }
+
+    /// Publish completed items together on the activity checkpoint, retaining their original order and identities.
+    private func flushBuildActivity() {
+        guard !pendingBuildItems.isEmpty, let i = index else { return }
+        var updated = projects[i]
+        let firstActivity = updated.events.isEmpty
+        for item in pendingBuildItems {
+            BuildHistory.appendKnownNew(item.text, key: item.key, to: &updated)
+        }
+        pendingBuildItems.removeAll(keepingCapacity: true)
+        BuildHistory.trim(&updated, to: buildLogRetention)
+        if firstActivity {
+            // Conversation and sidebar greetings depend on whether any activity exists.
+            projects[i] = updated
+        } else {
+            withMutation(keyPath: \.activityProject) { storedProjects[i] = updated }
+        }
+    }
+
+    /// Save activity bursts together while preserving immediate submission, approval and terminal checkpoints.
+    private func scheduleBuildCheckpoint() {
+        guard buildCheckpoint == nil else { return }
+        buildCheckpoint = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            guard let self else { return }
+            self.buildCheckpoint = nil
+            self.persist()
+        }
+    }
+
+    /// Recover the last meaningful assistant report, overlooking host-only UI directives.
+    private func lastAgentNarrative(_ items: [JSON]) -> String? {
+        for item in items.reversed() where item["type"] as? String == "agentMessage" {
+            if let narrative = eventText(item), !narrative.isEmpty { return narrative }
+        }
+        return nil
+    }
+
+    /// Retain final items supplied in a terminal response even when their live notifications were unavailable.
+    private func recoverDevelopmentTurnItems(_ turn: JSON, id: String) {
+        guard let items = turn["items"] as? [JSON] else { return }
+        for item in items { appendBuildItem(item, turn: id) }
+        if let summary = lastAgentNarrative(items) {
+            lastBuildText = summary
+        }
+    }
+
+    /// Summarize a real server activity item and retain bounded diagnostic details.
+    private func describe(_ item: JSON) -> String {
+        let type = item["type"] as? String ?? "Activity"
+        var text = item["command"] as? String ?? item["name"] as? String ?? ""
+        let reportedStatus = item["status"] as? String ?? ""
+        let status = ["inProgress", "completed", "failed", "declined", "interrupted", "cancelled", "canceled", "errored"].contains(reportedStatus)
+            ? reportedStatus : reportedStatus.isEmpty ? "" : "unknown"
+        var details = item["aggregatedOutput"] as? String ?? ""
+        let title: String
+        switch type {
+        case "commandExecution":
+            let exitCode = item["exitCode"] as? Int
+            let terminalStatus = status == "completed" && exitCode.map({ $0 != 0 }) == true ? "failed" : status
+            title = "Command · \(terminalStatus)"
+            if let exitCode, exitCode != 0 {
+                details = "Error: command exited with code \(exitCode).\n" + details
+            }
+        case "fileChange":
+            title = "File changes · \(status)"
+            if let changes = item["changes"] as? [JSON] {
+                let paths = changes.map { activityPath($0["path"] as? String) }
+                if paths.count == 1 {
+                    text = paths[0]
+                    if let kind = changes[0]["kind"] as? JSON, kind["type"] as? String == "update", let moved = kind["move_path"] as? String, !moved.isEmpty {
+                        text += " → " + activityPath(moved)
+                    }
+                } else if !paths.isEmpty { text = "\(paths.count) files · " + paths.prefix(3).map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: ", ") }
+                details = fileChangeDetails(changes)
+            }
+        case "imageGeneration":
+            let path = item["savedPath"] as? String ?? ""
+            let failureDetails = item["failure"] as? JSON
+            let failure = failureDetails?["message"] as? String ?? ""
+            let imageStatus = status == "completed" && failureDetails != nil ? "failed" : status
+            return "Image generation · \(imageStatus)\n\(ActivityText.bounded(redacted(path), limit: 2_000))\n\(ActivityText.bounded(redacted(failure)))"
+        case "imageView":
+            return "imageView\n" + activityPath(item["path"] as? String)
+        case "webSearch":
+            return "Web search\n" + ActivityText.bounded(redacted(item["query"] as? String ?? ""), limit: 4_000)
+        case "mcpToolCall":
+            return BuildActivity.toolEvent(item, redacting: redacted)
+        case "dynamicToolCall":
+            let tool = activityLabel(item["tool"] as? String ?? "Unknown tool")
+            let result = AccountAccess.reportedBoolean(item["success"])
+            let toolStatus = result == false && (status == "completed" || status.isEmpty) ? "failed"
+                : status.isEmpty && result == true ? "completed" : status
+            let header = "Dynamic tool · \(tool) · \(toolStatus)"
+            guard toolStatus == "failed" else { return header }
+            let diagnostics = (item["contentItems"] as? [JSON] ?? []).prefix(20).compactMap { content -> String? in
+                guard content["type"] as? String == "inputText", let text = content["text"] as? String else { return nil }
+                return ActivityText.bounded(redacted(text), limit: 2_000)
+            }
+            return header + "\n" + ActivityText.bounded(diagnostics.joined(separator: "\n"))
+        case "subAgentActivity":
+            let agent = activityLabel(item["agentPath"] as? String ?? "Specialist")
+            let reportedKind = item["kind"] as? String ?? "unknown"
+            let kind = ["started", "interacted", "interrupted", "completed"].contains(reportedKind) ? reportedKind : "unknown"
+            let model = activityLabel(item["model"] as? String ?? "")
+            return "Agent \(agent) · \(kind)\n\(model)\n\(activityLabel(item["agentThreadId"] as? String ?? ""))"
+        case "collabAgentToolCall":
+            let tool = activityLabel(item["tool"] as? String ?? "Delegation")
+            let prompt = item["prompt"] as? String ?? ""
+            let stateIDs = (item["agentsStates"] as? [String: JSON] ?? [:]).keys
+            let ids = Set((item["receiverThreadIds"] as? [String] ?? []) + Array(stateIDs)).sorted().map(activityLabel).joined(separator: " ")
+            return "Agent · \(tool) · \(status)\n\(ActivityText.bounded(redacted(prompt), limit: 3_000))\n\(ActivityText.bounded(ids, limit: 3000))"
+        default: title = type + " " + status
+        }
+        return "\(title)\n\(ActivityText.bounded(redacted(text), limit: 6_000))\n\(ActivityText.bounded(redacted(details), limit: BuildHistory.diagnosticByteLimit))"
+    }
+
+    /// Keep server-owned labels on one record header without letting metadata introduce fake fields.
+    private func activityLabel(_ text: String) -> String {
+        ActivityText.bounded(redacted(text), limit: 256).components(separatedBy: .newlines).joined(separator: " ")
+            .replacingOccurrences(of: "·", with: "•")
+    }
+
+    /// Retain only an ordinary single-line path in the activity format, preventing embedded header lookalikes.
+    private func activityPath(_ path: String?) -> String {
+        guard let path, !path.isEmpty else { return "Unknown file" }
+        let value = redacted(path)
+        guard value.utf8.count <= 2_048, !value.unicodeScalars.contains(where: {
+            CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0)
+        }) else { return "[Path unavailable in activity details]" }
+        return value
+    }
+
+    /// Preserve complete change headers and keep untrusted diff lines visibly separate from those headers.
+    private func fileChangeDetails(_ changes: [JSON]) -> String {
+        var records: [String] = []
+        var remaining = BuildHistory.diagnosticByteLimit - 100
+        for change in changes.prefix(30) {
+            let path = activityPath(change["path"] as? String)
+            let kind = change["kind"] as? JSON
+            let operation = kind?["type"] as? String ?? "change"
+            let header: String
+            if operation == "update", let moved = kind?["move_path"] as? String, !moved.isEmpty {
+                header = "Move from · \(path)\nMove to · \(activityPath(moved))"
+            } else {
+                let label = ["add", "update", "delete", "modify"].contains(operation) ? operation.capitalized : "Change"
+                header = "\(label) · \(path)"
+            }
+            let diff = ActivityText.bounded(redacted(change["diff"] as? String ?? ""), limit: 700)
+            let indented = diff.components(separatedBy: .newlines).map { "  " + $0 }.joined(separator: "\n")
+            let record = header + "\n" + indented
+            let size = record.utf8.count + 2
+            guard size <= remaining else { break }
+            records.append(record)
+            remaining -= size
+        }
+        var result = records.joined(separator: "\n\n")
+        if records.count < changes.count { result += "\n[Additional file changes omitted]" }
+        return result
+    }
+
+    /// Avoid retaining obvious secrets printed by development commands in local history.
+    private func redacted(_ text: String) -> String {
+        ActivityText.redacted(text, protecting: secretAnswers)
+    }
+
+    /// Keep the bounded live preview tail, masking known complete secrets before a truncation can split them.
+    private func diagnosticTail(_ previous: String, appending next: String, limit: Int) -> String {
+        if secretAnswers.isEmpty { return String((previous + String(next.suffix(limit))).suffix(limit)) }
+        return String(redacted(previous + next).suffix(limit))
+    }
+
+    /// Append a redacted development event to private history.
+    private func appendEvent(_ text: String) {
+        guard let i = index else { return }
+        flushBuildActivity()
+        projects[i].events.append(redacted(text)); persist()
+    }
+
+    /// Execute the isolated planner’s validated artifact and checklist operations.
+    private func handleTool(_ params: JSON, requestID: Any, connectionID: UUID?) async {
+        guard relay.connectionID == connectionID else { return }
+        if isIdea {
+            await handleIdeaTool(params, requestID: requestID, connectionID: connectionID)
+            return
+        }
+        var success = false
+        var message = "Planning tool rejected"
+        if canHandlePlanningTool(params), params["tool"] as? String == "prepare_development_task",
+           let args = params["arguments"] as? JSON, let raw = args["brief"] as? String,
+           let request = project?.messages.last(where: { $0.role == "user" && $0.status == "pending" }) {
+            let brief = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !brief.isEmpty, brief.count <= 12_000 {
+                do {
+                    var workItemID: UUID?
+                    var shortTitle: String?
+                    if let rawTitle = args["title"] {
+                        guard let title = rawTitle as? String else { throw BlueprintError(message: "Provide a short task name.") }
+                        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !clean.isEmpty, clean.count <= 80, !clean.contains(where: \.isNewline) else {
+                            throw BlueprintError(message: "Provide a short task name on one line.")
+                        }
+                        shortTitle = clean
+                    }
+                    var reviewedBrief = brief
+                    if let reference = args["recommendation"] {
+                        guard let reference = reference as? String, reference.count <= 200 else {
+                            throw BlueprintError(message: "Provide an exact recommendation title or ID.")
+                        }
+                        let item = try ImprovementWorkItem.resolveRecommendation(reference, request: request.text,
+                                                                                  items: project?.improvementWorkItems ?? [])
+                        guard !isRecommendationReserved(item.id) else {
+                            throw BlueprintError(message: "This recommendation already has an approved waiting or active task. Review the development queue.")
+                        }
+                        workItemID = item.id
+                        if shortTitle == nil { shortTitle = item.title }
+                        if let context = item.recommendationTaskContext { reviewedBrief += "\n\n" + context }
+                    }
+                    let proposal = PreparedDevelopmentTask(brief: reviewedBrief, requestedMessage: request.text,
+                        images: request.images, workItemID: workItemID, specificationRevision: revision, sourceMessageID: request.id, shortTitle: shortTitle,
+                        scopeRevision: queueScopeRevision)
+                    if let existing = stagedDevelopmentTasks.firstIndex(where: {
+                        $0.brief == proposal.brief && $0.workItemID == proposal.workItemID ||
+                            proposal.workItemID != nil && $0.workItemID == proposal.workItemID
+                    }) {
+                        stagedDevelopmentTasks[existing] = proposal
+                    } else {
+                        stagedDevelopmentTasks.append(proposal)
+                    }
+                    success = true
+                    message = "Prepared a scoped development task. \(stagedDevelopmentTasks.count) distinct task draft(s) will appear after this planning turn completes for user review. No source has been changed."
+                } catch { message = error.localizedDescription }
+            } else { message = "Provide a valid scoped development brief." }
+        }
+        if canHandlePlanningTool(params), params["tool"] as? String == "read_task_queue",
+           let args = params["arguments"] as? JSON, let offset = args["offset"] as? Int,
+           let limit = args["limit"] as? Int, let project {
+            do {
+                if args["task_id"] != nil && args["task_id"] as? String == nil ||
+                   args["scope_offset"] != nil && args["scope_offset"] as? Int == nil {
+                    throw BlueprintError(message: "Invalid optional task ID or scope offset.")
+                }
+                message = try PlannerContext.taskQueue(project, offset: offset, limit: limit,
+                    taskID: args["task_id"] as? String, scopeOffset: args["scope_offset"] as? Int)
+                success = true
+            } catch { message = error.localizedDescription }
+        }
+        if canHandlePlanningTool(params), params["tool"] as? String == "read_development_history",
+           let args = params["arguments"] as? JSON, let query = args["query"] as? String,
+           let offset = args["offset"] as? Int, let limit = args["limit"] as? Int, let project {
+            do {
+                message = try PlannerContext.developmentHistory(project, query: query, offset: offset, limit: limit, reportOffset: args["reportOffset"] as? Int)
+                success = true
+            } catch { message = error.localizedDescription }
+        }
+        if canHandlePlanningTool(params), params["tool"] as? String == "queue_improvement",
+           let args = params["arguments"] as? JSON, let title = args["title"] as? String, let notes = args["notes"] as? String {
+            if addImprovementWorkItem(title, notes: notes) {
+                do {
+                    try await flushProjectCheckpoint()
+                    success = true
+                    message = "Queued user priority: \(title). It will be considered by subsequent authorized improvement passes."
+                } catch { message = error.localizedDescription }
+            } else { message = "The improvement could not be queued. Check its title and follow-up text." }
+        }
+        if canHandlePlanningTool(params), params["tool"] as? String == "discover_artifacts",
+           let args = params["arguments"] as? JSON {
+            do {
+                let observed = artifacts, warningCount = artifactWarnings.count
+                let query = args["query"] as? String ?? "", offset = args["offset"] as? Int ?? 0, limit = args["limit"] as? Int ?? 10
+                let page = try await Task.detached(priority: .userInitiated) {
+                    try PlannerContext.discoverArtifacts(observed, query: query, offset: offset, limit: limit, warningCount: warningCount)
+                }.value
+                guard canHandlePlanningTool(params) else { throw BlueprintError(message: "The planning turn is no longer active.") }
+                success = true; message = page
+            } catch { message = error.localizedDescription }
+        }
+        if canHandlePlanningTool(params), params["tool"] as? String == "read_artifact",
+           let args = params["arguments"] as? JSON, let path = args["path"] as? String,
+           path.hasSuffix(".md") || path.hasSuffix(".html") {
+            do {
+                let offset = args["offset"] as? Int ?? 0, limit = args["limit"] as? Int ?? 4_000
+                let expectedPageHash = knownHashes[path]
+                let changedPage = "Artifact changed or has no observed revision. Restart at offset 0 and discard any earlier pages."
+                let snapshot = try await relay.local("read", ["path": path]) as? JSON
+                guard canHandlePlanningTool(params) else { throw BlueprintError(message: "The planning turn is no longer active.") }
+                guard let hash = snapshot?["hash"] as? String, let text = snapshot?["text"] as? String else {
+                    throw BlueprintError(message: "Artifact could not be read")
+                }
+                if offset > 0, hash != expectedPageHash { throw BlueprintError(message: changedPage) }
+                let excerpt = try await Task.detached(priority: .userInitiated) { try PlannerContext.excerpt(text, offset: offset, limit: limit) }.value
+                guard canHandlePlanningTool(params) else { throw BlueprintError(message: "The planning turn is no longer active.") }
+                if offset == 0 {
+                    knownHashes[path] = hash
+                } else if hash != knownHashes[path] {
+                    throw BlueprintError(message: changedPage)
+                }
+                success = true
+                message = excerpt
+            } catch { message = error.localizedDescription }
+        }
+        if canHandlePlanningTool(params), params["tool"] as? String == "save_artifact",
+           let args = params["arguments"] as? JSON, let path = args["path"] as? String, let text = args["text"] as? String, let projectID = selected {
+            do {
+                guard !applyingArtifact else { throw BlueprintError(message: "Another artifact edit is in progress; retry after it finishes.") }
+                applyingArtifact = true
+                defer { applyingArtifact = false }
+                let expected = knownHashes[path]
+                var old = Artifact(path: path, text: "", hash: nil)
+                if let expected {
+                    let snapshot = try await relay.local("read", ["path": path]) as? JSON
+                    guard snapshot?["hash"] as? String == expected, let before = snapshot?["text"] as? String else {
+                        throw BlueprintError(message: "Artifact changed on disk")
+                    }
+                    old = Artifact(path: path, text: before, hash: expected)
+                }
+                guard canHandlePlanningTool(params) else { throw BlueprintError(message: "The planning turn is no longer active.") }
+                let result = try await relay.local("write", ["path": path, "text": text, "expected": expected as Any? ?? NSNull()]) as? JSON
+                guard let hash = result?["hash"] as? String else { throw BlueprintError(message: "The artifact save was not confirmed.") }
+                if canHandlePlanningTool(params) { knownHashes[path] = hash }
+                if hash != old.hash {
+                    recordChange(old, after: hash, projectID: projectID)
+                    if canHandlePlanningTool(params), !changedFiles.contains(path) { changedFiles.append(path) }
+                }
+                success = true; message = "Saved \(path)"
+                if canHandlePlanningTool(params), let i = index, projects[i].newProject == true {
+                    do {
+                        _ = try await relay.local("handoff")
+                        projects[i].newProject = false
+                        persist()
+                    } catch { message += ". Could not create the agent handoff: " + error.localizedDescription }
+                }
+                await refresh(force: true)
+            } catch { message = error.localizedDescription }
+        }
+        try? await relay.send(["id": requestID, "result": ["success": success, "contentItems": [["type": "inputText", "text": message]]]], connectionID: connectionID)
+    }
+
+    /// Accept a tool only while its isolated thread and project are active.
+    private func canHandlePlanningTool(_ params: JSON) -> Bool {
+        !isIdea && projectScope.isReady && planning && !stoppingPlan && PlanningToolAccess.permits(params, thread: planThread, turn: planTurn)
+    }
+
+    /// Enforce idea-only tool authority separately from the project filesystem planner.
+    private func handleIdeaTool(_ params: JSON, requestID: Any, connectionID: UUID?) async {
+        var success = false
+        var message = "Private idea tool rejected."
+        if isIdea, planningScopeReady, planning, !stoppingPlan,
+           PlanningToolAccess.permits(params, thread: planThread, turn: planTurn),
+           let i = index, let studio = projects[i].ideaStudio,
+           let args = params["arguments"] as? JSON {
+            do {
+                switch params["tool"] as? String {
+                case "name_idea":
+                    guard let raw = args["title"] as? String else { throw BlueprintError(message: "Provide an idea title.") }
+                    let title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !title.isEmpty, title.count <= 60, !title.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+                        throw BlueprintError(message: "Provide a short, single-line title.")
+                    }
+                    if studio.customTitle != true { stagedIdeaTitle = title }
+                    success = true
+                    message = "Idea title prepared; any user-assigned title is preserved."
+                case "prepare_idea_project":
+                    if let number = ideaImportCoverage.keys.sorted().first(where: { ideaImportCoverage[$0]?.nextOffset != nil }),
+                       let next = ideaImportCoverage[number]?.nextOffset {
+                        throw BlueprintError(message: "Read the remaining exact specification pages using read_idea_document for .blueprint/imported-specification-\(number + 1).md or read_idea_message for the current import. Next unread character offset: \(next).")
+                    }
+                    guard let rawName = args["name"] as? String, let summary = args["summary"] as? String,
+                          let specification = args["specification"] as? String else {
+                        throw BlueprintError(message: "Provide a name, summary and specification.")
+                    }
+                    let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !name.isEmpty, name.count <= 120, summary.count <= 2000,
+                          !specification.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          specification.utf8.count <= 1_000_000 else {
+                        throw BlueprintError(message: "Provide a valid project name and reviewable specification.")
+                    }
+                    stagedIdeaProposal = IdeaProposal(name: name, summary: summary, specification: specification)
+                    success = true
+                    message = "Project proposal prepared for explicit review. No project folder or development session has been created."
+                case "save_idea_document":
+                    guard let path = args["path"] as? String, IdeaStudioState.permitsDocument(path),
+                          let text = args["text"] as? String, text.utf8.count <= 2_000_000 else {
+                        throw BlueprintError(message: "Use a supported private draft document path and content size.")
+                    }
+                    var documents = studio.documents
+                    let document = Artifact(path: path, text: text, hash: nil)
+                    if let existing = documents.firstIndex(where: { $0.path == path }) { documents[existing] = document }
+                    else { documents.append(document) }
+                    projects[i].ideaStudio?.documents = documents
+                    persist()
+                    try await flushProjectCheckpoint()
+                    success = true
+                    message = "Saved private draft \(path). No project filesystem was accessed."
+                case "read_idea_document":
+                    guard let path = args["path"] as? String,
+                          let text = path == ".blueprint/product.md" && stagedIdeaProposal != nil
+                            ? stagedIdeaProposal?.specification
+                            : studio.workbook.first(where: { $0.path == path })?.text else {
+                        throw BlueprintError(message: "Private document not found.")
+                    }
+                    let offset = args["offset"] as? Int ?? 0, limit = args["limit"] as? Int ?? 4000
+                    message = try PlannerContext.excerpt(text, offset: offset, limit: limit)
+                    if let number = studio.importedPrompts.indices.first(where: { path == ".blueprint/imported-specification-\($0 + 1).md" }) {
+                        ideaImportCoverage[number]?.include(offset: offset, length: limit)
+                    }
+                    success = true
+                case "read_idea_message":
+                    let target: Message?
+                    if let id = args["id"] as? String {
+                        target = projects[i].messages.first { $0.id.uuidString.caseInsensitiveCompare(id) == .orderedSame }
+                    } else { target = projects[i].messages.last { $0.role == "user" && $0.status == "pending" } }
+                    guard let target else { throw BlueprintError(message: "Private conversation message not found.") }
+                    let offset = args["offset"] as? Int ?? 0, limit = args["limit"] as? Int ?? 4000
+                    message = try PlannerContext.excerpt(target.text, offset: offset, limit: limit)
+                    if target.role == "user", let number = studio.importedPrompts.firstIndex(of: target.text) {
+                        ideaImportCoverage[number]?.include(offset: offset, length: limit)
+                    }
+                    success = true
+                case "discover_idea_messages":
+                    let query = args["query"] as? String ?? "", offset = args["offset"] as? Int ?? 0, limit = args["limit"] as? Int ?? 10
+                    guard query.count <= 200, offset >= 0, (1...20).contains(limit) else {
+                        throw BlueprintError(message: "Invalid message discovery range.")
+                    }
+                    let matching = projects[i].messages.reversed().filter { query.isEmpty || $0.text.localizedCaseInsensitiveContains(query) }
+                    let page = matching.dropFirst(offset).prefix(limit)
+                    let next = offset + page.count
+                    message = "Matching messages: \(matching.count). " + (next < matching.count ? "Next offset: \(next)." : "End of results.") + "\n" +
+                        page.map { "\($0.id.uuidString) \($0.role): \(PlannerContext.bounded($0.text, bytes: 300))" }.joined(separator: "\n")
+                    success = true
+                case "discover_idea_documents":
+                    message = try PlannerContext.discoverArtifacts(studio.workbook, query: args["query"] as? String ?? "", offset: args["offset"] as? Int ?? 0, limit: args["limit"] as? Int ?? 10, warningCount: 0)
+                    success = true
+                case "supersede_idea_import":
+                    guard let number = args["number"] as? Int, number > 0, studio.importedPrompts.indices.contains(number - 1),
+                          let superseded = args["superseded"] as? Bool else {
+                        throw BlueprintError(message: "Identify an existing numbered imported specification.")
+                    }
+                    let action = superseded ? "Mark historical" : "Restore requirements"
+                    message = "The user must confirm this change in the Idea workbook. Select Imported spec \(number), choose \(action), then prepare an updated proposal. The original import status and text are unchanged."
+                default: break
+                }
+            } catch { message = error.localizedDescription }
+        }
+        try? await relay.send(["id": requestID, "result": ["success": success, "contentItems": [["type": "inputText", "text": message]]]], connectionID: connectionID)
+    }
+}

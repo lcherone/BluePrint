@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">Blueprint brand mark</title>
+  <g fill="#F5F2E9">
+    <path fill-rule="evenodd" d="M44 16h168a28 28 0 0 1 28 28v168a28 28 0 0 1-28 28H44a28 28 0 0 1-28-28V44a28 28 0 0 1 28-28Zm0 15a13 13 0 0 0-13 13v168a13 13 0 0 0 13 13h168a13 13 0 0 0 13-13V44a13 13 0 0 0-13-13Z"/>
+    <rect x="51" y="51" width="60" height="154" rx="6"/>
+    <rect x="126" y="51" width="79" height="70" rx="6"/>
+    <rect x="126" y="136" width="79" height="69" rx="6"/>
+  </g>
+</svg>

@@ -1,0 +1,872 @@
+import Foundation
+
+/// Latest reported specialist information for the current development run.
+struct SpecialistActivity: Identifiable, Equatable {
+    let id: String
+    var name = "Specialist"
+    var objective = ""
+    var status = "Unknown"
+    var update = ""
+    var updated = Date()
+
+    var active: Bool { ["Starting", "Working", "Active"].contains(status) }
+
+    /// Apply only identities and states explicitly reported by the installed App Server.
+    static func apply(_ item: JSON, to agents: inout [SpecialistActivity], redacting: (String) -> String) {
+        let type = item["type"] as? String
+        let lifecycle = type == "subAgentActivity"
+        guard lifecycle || type == "collabAgentToolCall" else { return }
+        let states = item["agentsStates"] as? [String: JSON] ?? [:]
+        let ids = lifecycle ? [item["agentThreadId"] as? String].compactMap { $0 }
+            : Array(Set((item["receiverThreadIds"] as? [String] ?? []) + Array(states.keys))).sorted()
+        let statuses = ["pendingInit": "Starting", "running": "Working", "interrupted": "Interrupted",
+                        "completed": "Completed", "errored": "Failed", "shutdown": "Closed", "notFound": "Unavailable"]
+        let kinds = ["started": "Active", "interacted": "Active", "interrupted": "Interrupted", "completed": "Completed"]
+        let tool = item["tool"] as? String ?? ""
+        let succeeded = item["status"] as? String == "completed"
+        for id in ids where !id.isEmpty {
+            let index = agents.firstIndex { $0.id == id }
+            guard index != nil || agents.count < 100 else { continue }
+            var agent = index.map { agents[$0] } ?? SpecialistActivity(id: id, name: "Specialist " + String(id.prefix(8)))
+            let previous = agent
+            if lifecycle {
+                if let path = item["agentPath"] as? String, !path.isEmpty {
+                    agent.name = ActivityText.bounded(redacting(path), limit: 256)
+                }
+                if let kind = item["kind"] as? String, let state = kinds[kind], kind != "interacted" || agent.active || index == nil {
+                    agent.status = state
+                }
+            } else {
+                if let state = states[id] {
+                    if let status = state["status"] as? String { agent.status = statuses[status] ?? "Unknown" }
+                    if let message = state["message"] as? String, !message.isEmpty {
+                        agent.update = ActivityText.bounded(redacting(message), limit: 2000)
+                    }
+                } else if succeeded && tool == "spawnAgent" && index == nil { agent.status = "Starting" }
+                if succeeded, ["spawnAgent", "followupTask", "sendInput"].contains(tool),
+                   let prompt = item["prompt"] as? String, !prompt.isEmpty {
+                    agent.objective = ActivityText.bounded(redacting(prompt), limit: 2000)
+                }
+            }
+            guard index == nil || agent != previous else { continue }
+            agent.updated = Date()
+            if let index { agents[index] = agent } else { agents.append(agent) }
+        }
+    }
+}
+
+/// Interpret the existing stored activity format without changing saved history or inventing details.
+struct BuildActivity {
+    let raw: String
+    let title: String
+    let detail: String?
+    let icon: String
+    let result: String?
+    let failureDetail: String?
+    private(set) var message = false
+
+    /// Extract named paths and whether the recorded operation removed each path.
+    /// Unified diff content starts with a diff marker, so only explicit operation headers are considered.
+    private var recordedFileChanges: [(path: String, deleted: Bool)] {
+        guard raw.hasPrefix("File changes · completed\n") else { return [] }
+        let lines = raw.components(separatedBy: "\n")
+        guard lines.count > 1 else { return [] }
+        let prefixes = ["Add · ", "Update · ", "Modify · ", "Change · ", "Move to · "]
+        let removedPrefixes = ["Delete · ", "Move from · "]
+        var changes: [(path: String, deleted: Bool)] = []
+        for line in lines.dropFirst(2) {
+            if let prefix = removedPrefixes.first(where: { line.hasPrefix($0) }) {
+                let path = String(line.dropFirst(prefix.count))
+                if Self.usablePath(path) { changes.append((path, true)) }
+            } else if let prefix = prefixes.first(where: { line.hasPrefix($0) }) {
+                let path = String(line.dropFirst(prefix.count))
+                if Self.usablePath(path) { changes.append((path, false)) }
+            }
+        }
+        if changes.isEmpty, !lines[1].contains(" · "), !lines[1].contains(" → "), Self.usablePath(lines[1]) {
+            changes.append((lines[1], false))
+        }
+        return changes
+    }
+
+    /// Offer only surviving, explicitly named paths as scoped editor links.
+    var changedFilePaths: [String] {
+        let changes = recordedFileChanges
+        var latest: [String: Bool] = [:]
+        var pathOrder: [String] = []
+        for change in changes {
+            if latest[change.path] == nil { pathOrder.append(change.path) }
+            latest[change.path] = change.deleted
+        }
+        return Array(pathOrder.filter { latest[$0] == false }.prefix(8))
+    }
+
+    /// Expose every named path recorded in the evidence, including deletions and repeated edits.
+    var namedPaths: [String] {
+        recordedFileChanges.map(\.path)
+    }
+
+    /// Do not mistake a serialization placeholder, redacted value or malformed text for a file path.
+    private static func usablePath(_ path: String) -> Bool {
+        !path.isEmpty && path != "Unknown file" && !path.hasPrefix("[Path unavailable")
+            && !path.hasPrefix("[Additional file") && !path.hasPrefix("[Earlier output")
+            && !path.contains("[redacted]")
+            && !path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+    }
+
+    init(_ raw: String) {
+        self.raw = raw
+        let firstLine = Self.headerPrefix(raw)
+        let first = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Most agent updates have no secondary detail. Only scan past their preview when needed.
+        var tail: String? {
+            let remainder = raw[firstLine.endIndex...].drop(while: { !$0.isNewline }).drop(while: { $0.isWhitespace })
+            return remainder.isEmpty ? nil : String(remainder.prefix(while: { !$0.isNewline }).prefix(1_200))
+        }
+        let parts = first.components(separatedBy: " · ")
+        let knownStatus = Self.status(first, parts: parts)
+        result = knownStatus
+        let failureLines = first.hasPrefix("Command · ") ? 2 : 1
+        let toolFailure = ["failed", "errored"].contains(knownStatus ?? "") && parts.count >= 3
+            && !first.hasPrefix("Agent ") && !first.hasPrefix("Improvement ")
+        if ["failed", "errored"].contains(knownStatus ?? ""), first.hasPrefix("Image generation · ") {
+            // Image generation stores a separate path and reported failure message.
+            let reason = raw.components(separatedBy: "\n").dropFirst(2)
+                .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            failureDetail = reason.map { String($0.prefix(1_200)) } ?? Self.missingToolError
+        } else if toolFailure {
+            failureDetail = tail ?? Self.missingToolError
+        } else {
+            let failed = ["failed", "errored"].contains(knownStatus ?? "")
+            let preview = failed ? Self.failurePreview(raw.components(separatedBy: "\n").dropFirst(failureLines)) : nil
+            let boundedPreview = preview.map { detail in
+                detail.count > 1_200 ? String(detail.prefix(1_200)) + "…" : detail
+            }
+            failureDetail = failed && (first.hasPrefix("Command · ") || first.hasPrefix("Agent · "))
+                ? boundedPreview ?? Self.missingToolError : boundedPreview
+        }
+        if first.hasPrefix("Command · ") {
+            let command = Self.recordedCommand(in: raw)
+            let preview = command.map(Self.commandPreview)
+            title = Self.commandTitle(preview); icon = "terminal"
+            detail = preview.map { $0.count > 1_200 ? String($0.prefix(1_200)) + "…" : $0 }
+        } else if first.hasPrefix("File changes · ") {
+            title = "File changes"; icon = "doc.badge.gearshape"; detail = tail?.hasPrefix("[") == true ? nil : tail
+        } else if Self.isSpecialistLifecycle(parts), let path = parts.first {
+            let agent = String(path.dropFirst("Agent ".count))
+            title = "Specialist · " + (agent.split(separator: "/").last.map(String.init) ?? agent)
+            icon = "person.2"
+            detail = knownStatus == nil ? [parts.last?.capitalized, tail].compactMap { $0 }.joined(separator: " · ") : tail
+        } else if Self.isSpecialistCoordination(parts) {
+            let tool = parts[1]
+            title = Self.specialistActions[tool] ?? "Coordinate specialists"
+            icon = "person.2"; detail = tail
+        } else if first.hasPrefix("Image generation · ") {
+            title = "Image generation"; icon = "photo"
+            let path = raw.components(separatedBy: "\n").dropFirst().first ?? ""
+            detail = path.isEmpty ? nil : String(path.prefix(1_200))
+        } else if first.hasPrefix("imageView") {
+            title = "Viewed image"; icon = "photo"; detail = tail
+        } else if first == "Web search" || first == "webSearch" {
+            title = "Web search"; icon = "globe"; detail = tail
+        } else if Self.storedApproval[first] != nil {
+            title = first; icon = "exclamationmark.shield"; detail = tail
+        } else if first == "Automatic improvement routines skipped for this request" {
+            title = first; icon = "arrow.triangle.2.circlepath"; detail = nil
+        } else if first.hasPrefix("Build requested") {
+            title = "Build requested"; icon = "arrow.triangle.2.circlepath"; detail = nil
+        } else if first.hasPrefix("Improvement evidence · ") {
+            title = "Improvement evidence"; icon = "list.bullet.clipboard"
+            detail = String(first.dropFirst("Improvement evidence · ".count))
+        } else if first.hasPrefix("Improvement ") {
+            title = first; icon = "arrow.triangle.2.circlepath"; detail = nil
+        } else if parts.count > 1 && knownStatus != nil {
+            title = ["cua_repl", "mcp__cua_repl"].contains(parts.first ?? "") ? "Computer interaction" : parts.dropLast().joined(separator: " · ")
+            icon = "wrench.and.screwdriver"; detail = toolFailure ? nil : tail
+        } else {
+            let narrativeTitle = first.hasPrefix("::browser-complete{title=")
+                ? Self.headerPrefix(ActivityText.agentNarrative(raw)).trimmingCharacters(in: .whitespacesAndNewlines) : first
+            if narrativeTitle.hasPrefix(ImprovementWorkItem.suggestionPrefix) {
+                title = "Suggested next steps"
+            } else if narrativeTitle.hasPrefix("Blueprint work item: ") {
+                title = "Improvement checklist update"
+            } else {
+                title = narrativeTitle.isEmpty ? "Agent update" : narrativeTitle
+            }
+            icon = "text.bubble"; detail = nil; message = true
+        }
+    }
+
+    /// Explain how to retry a recorded environment-dependent failure without changing permissions or the recorded outcome.
+    var recoveryGuidance: String? {
+        guard let failureDetail else { return nil }
+        if title == "Computer interaction", failureDetail.localizedCaseInsensitiveContains("Computer Use was not approved to use") {
+            return "Computer Use denied access to the requested app. Review any separate Computer Use approval prompt for that app, then retry the interaction. Command approval alone does not authorize computer interaction."
+        }
+        if title == "Computer interaction", failureDetail.localizedCaseInsensitiveContains("input_required did not complete within") {
+            return "Computer Use exhausted its repeated input-request interaction limit. Blueprint pauses the working timer and checks whether the turn can safely recover. If the tool session reset, reinitialize its application handle before attempting a fresh interaction."
+        }
+        if raw.hasPrefix("Command · "), raw.suffix(40_000).contains("Native WebKit checks failed (exit ") {
+            return "Native rendering and isolation remain unverified. Retry the native test in an authorized local macOS session; review the exact renderer or sandbox diagnostic if it still fails."
+        }
+        return nil
+    }
+
+    /// Bound classification to the visible activity header, independent of command output length.
+    private static func headerPrefix(_ raw: String) -> Substring {
+        var remaining = 1_200
+        return raw.prefix { character in
+            guard remaining > 0, !character.isNewline else { return false }
+            remaining -= 1
+            return true
+        }
+    }
+
+    private static let storedApproval: [String: String] = [
+        "Approval granted for this request": "completed",
+        "Approval declined": "declined",
+        "Approval canceled": "cancelled",
+        "Computer Use access approved": "completed",
+        "Computer Use access declined": "declined"
+    ]
+
+    /// Share status interpretation between feed navigation and rendered activity rows.
+    private static func status(_ first: String, parts: [String]) -> String? {
+        let routineStatus = first.hasPrefix("Improvement ") && parts.count > 1
+            ? parts.first.map { String($0.dropFirst("Improvement ".count)).lowercased() } : nil
+        let structured = parts.count >= 3 || (parts.count == 2
+            && (["Command", "File changes", "Image generation"].contains(parts[0]) || isSpecialistLifecycle(parts)))
+        let status = storedApproval[first] ?? routineStatus ?? (structured ? parts.last?.lowercased() : nil)
+        if status == "canceled" { return "cancelled" }
+        return ["completed", "failed", "inprogress", "interrupted", "declined", "cancelled", "errored"].contains(status ?? "") ? status : nil
+    }
+
+    /// Determine whether an activity row has an explicit failure without inspecting its diagnostics.
+    static func isFailure(_ raw: String) -> Bool {
+        let first = headerPrefix(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        return ["failed", "errored"].contains(status(first, parts: first.components(separatedBy: " · ")) ?? "")
+    }
+
+    /// The command is the first saved line after the event header, even when the field was empty.
+    fileprivate static func recordedCommand(in raw: String) -> String? {
+        guard raw.hasPrefix("Command · "), let end = raw.firstIndex(where: \.isNewline) else { return nil }
+        let line = raw[raw.index(after: end)...].prefix(while: { !$0.isNewline })
+        return line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : String(line)
+    }
+
+    /// Use the same verification classifier as routine continuation evidence on the actual saved command.
+    static func verificationKind(in raw: String) -> VerificationCommandKind? {
+        recordedCommand(in: raw).flatMap(VerificationCommandKind.recognize)
+    }
+
+    /// Recognize the saved collaboration and specialist activity record formats.
+    static func isSpecialistRecord(_ raw: String) -> Bool {
+        let parts = headerPrefix(raw).components(separatedBy: " · ")
+        return isSpecialistLifecycle(parts) || isSpecialistCoordination(parts)
+    }
+
+    private static let specialistActions = [
+        "spawnAgent": "Start specialist",
+        "sendInput": "Provide specialist input",
+        "resumeAgent": "Resume specialist",
+        "wait": "Wait for specialists",
+        "closeAgent": "Close specialist",
+        "sendMessage": "Message specialist",
+        "followupTask": "Assign follow-up task",
+        "interruptAgent": "Interrupt specialist",
+        "listAgents": "List specialists",
+        "Delegation": "Coordinate specialists"
+    ]
+
+    /// The native record carries a named specialist and reported lifecycle kind, independent of slash syntax.
+    private static func isSpecialistLifecycle(_ parts: [String]) -> Bool {
+        parts.count == 2 && parts[0].hasPrefix("Agent ") && parts[0].count > "Agent ".count
+            && ["started", "interacted", "interrupted", "completed", "failed", "errored", "activity"].contains(parts[1].lowercased())
+    }
+
+    /// Classify the installed collaboration tools and their legacy fallback from the saved record.
+    private static func isSpecialistCoordination(_ parts: [String]) -> Bool {
+        parts.count == 3 && parts[0] == "Agent" && specialistActions[parts[1]] != nil
+            && ["inprogress", "completed", "failed", "interrupted", "errored", "unknown"].contains(parts[2].lowercased())
+    }
+
+    /// Describe an actual started item without suggesting an outcome or guessing its purpose.
+    static func liveLabel(item: JSON, redacting: (String) -> String = ActivityText.redacted) -> String? {
+        func visible(_ value: String?) -> String? {
+            guard let value, value.utf8.count <= 8_192 else { return nil }
+            let label = redacting(value).components(separatedBy: .newlines).joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return label.isEmpty ? nil : String(label.prefix(120))
+        }
+        switch item["type"] as? String {
+        case "commandExecution":
+            guard let command = item["command"] as? String else { return "Running command" }
+            // Only a fixed classification is displayed, never the command itself. Bound the classification
+            // without redacting or traversing a potentially huge shell payload on the interface thread.
+            let prefix = command.prefix(1_201)
+            let title = commandTitle(commandPreview(String(prefix.prefix(1_200))))
+            switch title {
+            case "Run tests": return "Running tests"
+            case "Run checks": return "Running project checks"
+            case "Build application": return "Building application"
+            case "Check compilation": return "Checking compilation"
+            case "Check application signature": return "Verifying application signature"
+            case "Validate HTML", "Validate HTML and script syntax", "Check script syntax": return "Validating application content"
+            default:
+                let inspection = prefix.count <= 1_200 && !prefix.contains(where: \.isNewline)
+                    && BuildActivityGroup.isInspection("Command · completed\n" + String(prefix))
+                return inspection ? "Inspecting project files" : "Running command"
+            }
+        case "fileChange":
+            let paths = (item["changes"] as? [JSON] ?? []).compactMap { $0["path"] as? String }
+            if paths.count == 1, let path = paths.first, let name = visible((path as NSString).lastPathComponent) {
+                return "Editing \(name)"
+            }
+            return paths.isEmpty ? "Editing project files" : "Editing \(paths.count) files"
+        case "mcpToolCall":
+            let server = item["server"] as? String
+            if ["cua_repl", "mcp__cua_repl"].contains(server ?? "") { return "Using computer interaction" }
+            if let server = visible(server) { return "Using \(server)" }
+            return "Using application tool"
+        case "dynamicToolCall":
+            if let tool = visible(item["tool"] as? String) { return "Using \(tool)" }
+            return "Using application tool"
+        case "collabAgentToolCall":
+            return item["tool"] as? String == "wait" ? "Waiting for specialists" : "Coordinating specialists"
+        case "subAgentActivity":
+            if let path = item["agentPath"] as? String, let name = visible(path.split(separator: "/").last.map(String.init)) {
+                return "Specialist: \(name)"
+            }
+            return "Specialist activity"
+        case "imageGeneration": return "Generating image"
+        case "imageView": return "Viewing image"
+        case "webSearch": return "Searching the web"
+        case "reasoning": return "Thinking through the implementation"
+        default: return nil
+        }
+    }
+
+    private static let missingToolError = "No additional error details were provided"
+
+    /// Recognize a Computer Use authorization loop from the actual failed tool result.
+    static func computerUseInteractionLimit(_ item: JSON) -> Bool {
+        guard item["type"] as? String == "mcpToolCall",
+              ["cua_repl", "mcp__cua_repl"].contains(item["server"] as? String ?? "") else { return false }
+        let event = toolEvent(item)
+        let status = event.split(separator: "\n").first ?? ""
+        return (status.hasSuffix(" · failed") || status.hasSuffix(" · errored"))
+            && event.localizedCaseInsensitiveContains("input_required did not complete within")
+            && event.localizedCaseInsensitiveContains("MRTR rounds")
+    }
+
+    /// Normalize completed MCP call failures from the installed App Server's error and result fields.
+    static func toolEvent(_ item: JSON, redacting: (String) -> String = ActivityText.redacted) -> String {
+        func label(_ value: String) -> String {
+            ActivityText.bounded(redacting(value), limit: 256)
+                .components(separatedBy: .newlines).joined(separator: " ")
+        }
+        let server = label(item["server"] as? String ?? "Tool")
+        let tool = label(item["tool"] as? String ?? "")
+        let reportedStatus = item["status"] as? String ?? ""
+        let result = item["result"] as? JSON
+        let error = item["error"] as? JSON
+        let errorMessage = error?["message"] as? String
+        let explicitlyFailed = AccountAccess.reportedBoolean(result?["isError"]) == true
+            || error != nil
+        let known = ["inProgress", "completed", "failed", "errored", "interrupted", "cancelled", "canceled", "declined"].contains(reportedStatus)
+        let status = explicitlyFailed && (!known || reportedStatus == "completed") ? "failed"
+            : known ? reportedStatus : "unknown"
+        let header = "\(server) · \(tool) · \(status)"
+        // Successful tool output can contain arbitrary user data; keep only its activity header.
+        guard status == "failed" || status == "errored" else { return header }
+        var diagnostics = ""
+        func appendDiagnostic(_ value: String?) {
+            guard let value else { return }
+            let text = redacting(value).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, !diagnostics.contains(text) else { return }
+            let bounded = ActivityText.bounded(text)
+            diagnostics = ActivityText.bounded(diagnostics.isEmpty ? bounded : diagnostics + "\n" + bounded)
+        }
+        // Prefer the explicit structured error as the leading diagnosis when both forms are present.
+        appendDiagnostic(errorMessage)
+        for content in result?["content"] as? [Any] ?? [] {
+            guard let textContent = content as? JSON, textContent["type"] as? String == "text" else { continue }
+            appendDiagnostic(textContent["text"] as? String)
+        }
+        return header + "\n" + (diagnostics.isEmpty ? missingToolError : diagnostics)
+    }
+
+    /// Describe commands only from their actual executable or explicit test invocation.
+    private static func commandTitle(_ command: String?) -> String {
+        guard let command else { return "Command" }
+        if let kind = VerificationCommandKind.recognize(command) { return kind.title }
+        let tokens = command.split(whereSeparator: \.isWhitespace).prefix(2)
+        guard let executable = tokens.first.map({ $0.trimmingCharacters(in: CharacterSet(charactersIn: ";")) }) else { return "Command" }
+        let subcommand = tokens.dropFirst().first.map(String.init)
+        if executable == "git" && ["status", "diff"].contains(subcommand ?? "") { return "Inspect source changes" }
+        switch executable {
+        case "cat":
+            let redirectsOutput = command.split(whereSeparator: \.isWhitespace).dropFirst().contains { token in
+                token.hasPrefix(">") || token.hasPrefix("1>")
+            }
+            return redirectsOutput ? "Write file content" : "Read file content"
+        case "sed":
+            return subcommand?.hasPrefix("-i") == true ? "Edit file content" : "Read file content"
+        case "tee": return "Write file content"
+        case "head", "tail": return "Read file content"
+        case "pwd", "ls", "find", "rg": return "Inspect workspace"
+        case "python", "python3": return "Run Python"
+        case "node": return "Run Node.js"
+        case "command", "which": return "Check available tools"
+        case "codesign": return "Run code signing tool"
+        default: return "Command"
+        }
+    }
+
+    /// Prefer explicit diagnostics; a successful test summary is not evidence of command failure.
+    private static func failurePreview(_ lines: ArraySlice<String>) -> String? {
+        let diagnostic = lines.first { line in
+            let value = line.lowercased().trimmingCharacters(in: .whitespaces)
+            return value.hasPrefix("error:") || value.hasPrefix("fatal:") || value.contains("exception:")
+                || value.contains(": error:") || value.contains("error: ")
+        }
+        let exitStatus = lines.first { line in
+            let value = line.lowercased().trimmingCharacters(in: .whitespaces)
+            guard value.hasPrefix("exit code:") || value.hasPrefix("exit status:") else { return false }
+            return value.split(separator: ":").last.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }.map { $0 != 0 } == true
+        }
+        return diagnostic ?? exitStatus ?? lines.first { line in
+            let value = line.lowercased()
+            return value.contains("failed") && !value.contains("0 failed") && !value.contains("test result: ok")
+        }
+    }
+
+    /// Drop the shell launch prefix from the displayed preview while retaining the original output.
+    private static func commandPreview(_ line: String) -> String {
+        let prefixes = ["/bin/zsh -lc ", "/bin/bash -lc ", "/bin/sh -c "]
+        guard let prefix = prefixes.first(where: { line.hasPrefix($0) }) else { return line }
+        return String(line.dropFirst(prefix.count)).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+    }
+}
+
+/// Adjacent recorded inspection steps retain their original row offsets and complete available details.
+struct BuildActivityGroup: Identifiable, Equatable {
+    let inspection: Bool
+    var entries: [(offset: Int, element: String)]
+    var id: Int { entries[0].offset }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.inspection == rhs.inspection && lhs.entries.elementsEqual(rhs.entries) {
+            $0.offset == $1.offset && $0.element == $1.element
+        }
+    }
+
+    /// Group adjacent uncomplicated inspections without changing event identity or order.
+    static func group(_ entries: [(offset: Int, element: String)]) -> [Self] {
+        var groups: [Self] = []
+        for entry in entries { append(entry, to: &groups) }
+        return groups
+    }
+
+    /// Preserve a group's first row identity when subsequent inspections arrive.
+    static func append(_ entry: (offset: Int, element: String), to groups: inout [Self]) {
+        append(entry, inspection: isInspection(entry.element), to: &groups)
+    }
+
+    /// Reuse the classification of an unchanged retained activity record.
+    fileprivate static func append(_ entry: (offset: Int, element: String), inspection: Bool, to groups: inout [Self]) {
+        if inspection, groups.last?.inspection == true {
+            groups[groups.count - 1].entries.append(entry)
+        } else {
+            groups.append(Self(inspection: inspection, entries: [entry]))
+        }
+    }
+
+    static func isInspection(_ raw: String) -> Bool {
+        guard raw.hasPrefix("Command · completed\n") else { return false }
+        let commandLine = raw.dropFirst("Command · completed\n".count).prefix(1_201).prefix(while: { !$0.isNewline })
+        guard commandLine.count <= 1_200 else { return false }
+        var command = String(commandLine)
+        if let prefix = ["/bin/zsh -lc ", "/bin/bash -lc ", "/bin/sh -c "].first(where: { command.hasPrefix($0) }) {
+            let payload = command.dropFirst(prefix.count)
+            guard let quote = payload.first, ["\"", "'"].contains(quote), payload.last == quote else { return false }
+            command = String(payload.dropFirst().dropLast())
+        }
+        guard let words = inspectionWords(command), let executable = words.first else { return false }
+        if ["cat", "head", "tail", "ls", "pwd", "wc", "nl"].contains(executable) { return true }
+        if executable == "rg" { return !words.contains { $0.hasPrefix("--pre") } }
+        if executable == "git" { return words.dropFirst().first == "status" }
+        if executable == "sed", words.count >= 4, words[1] == "-n" {
+            // Restrict sed to numeric line display; scripts can execute commands or write files.
+            return words[2].range(of: #"^[0-9]+(,[0-9]+)?p$"#, options: .regularExpression) != nil
+                && words.dropFirst(3).allSatisfy { !$0.hasPrefix("-") }
+        }
+        return false
+    }
+
+    /// Recognize literal shell words without evaluating expansions or treating chained commands as inspections.
+    private static func inspectionWords(_ command: String) -> [String]? {
+        var words: [String] = []
+        var word = ""
+        var quote: Character?
+        for character in command {
+            if character == "\\" || character == "`" || character == "$" { return nil }
+            if let current = quote {
+                if character == current { quote = nil }
+                else { word.append(character) }
+            } else if character == "\"" || character == "'" {
+                quote = character
+            } else if ";&|<>(){}".contains(character) {
+                return nil
+            } else if character.isWhitespace {
+                if !word.isEmpty { words.append(word); word = "" }
+            } else {
+                word.append(character)
+            }
+        }
+        guard quote == nil else { return nil }
+        if !word.isEmpty { words.append(word) }
+        return words
+    }
+}
+
+/// Represent an inspection disclosure and its expanded events as separate windowed rows.
+enum BuildActivityDisplayRow: Identifiable {
+    enum ID: Hashable {
+        case inspection(Int), event(Int)
+    }
+
+    case inspection(offset: Int, count: Int)
+    case event(offset: Int, raw: String)
+
+    var id: ID {
+        switch self {
+        case let .inspection(offset, _): return .inspection(offset)
+        case let .event(offset, _): return .event(offset)
+        }
+    }
+
+    /// Flatten visible groups so a large expanded inspection has one layout target per event.
+    static func rows(_ groups: ArraySlice<BuildActivityGroup>, compact: Bool, expanded: Set<Int>) -> [Self] {
+        var result: [Self] = []
+        for group in groups {
+            if compact && group.inspection {
+                result.append(.inspection(offset: group.id, count: group.entries.count))
+                guard expanded.contains(group.id) else { continue }
+            }
+            for entry in group.entries {
+                result.append(.event(offset: entry.offset, raw: entry.element))
+            }
+        }
+        return result
+    }
+}
+
+/// Incrementally project a single saved history into visible groups and failure navigation.
+struct BuildActivityFeed {
+    /// Offset-independent classifications survive retention shifts without reparsing command output.
+    private struct Record {
+        let inspection: Bool
+        let evidence: BuildRunEvidence
+
+        init(_ raw: String) {
+            inspection = BuildActivityGroup.isInspection(raw)
+            var evidence = BuildRunEvidence()
+            evidence.record(raw, offset: 0)
+            self.evidence = evidence
+        }
+    }
+
+    private var source: [String] = []
+    private var records: [String: Record] = [:]
+    private var omittedSummaryOffset: Int?
+    private(set) var groups: [BuildActivityGroup] = []
+    private(set) var lastFailureOffset: Int?
+    private(set) var currentRunGroupIndex: Int = 0
+    private(set) var evidence = BuildRunEvidence()
+    private(set) var currentRunStartOffset: Int?
+    var hasRunBoundary: Bool { currentRunStartOffset != nil }
+
+    /// Distinguish the latest run from previous saved history without discarding any events.
+    var currentGroups: ArraySlice<BuildActivityGroup> { groups.dropFirst(currentRunGroupIndex) }
+    var earlierGroups: ArraySlice<BuildActivityGroup> { groups.prefix(currentRunGroupIndex) }
+
+    /// Rebuild when history was replaced or its omitted summary changed; report invalidated event offsets.
+    @discardableResult mutating func refresh(_ events: [String], excludingSummary summary: String?) -> Bool {
+        let excluded = summary.flatMap { events.lastIndex(of: $0) }
+        guard events != source || excluded != omittedSummaryOffset else { return false }
+        let existingOffsetsMatch = events.prefix(source.count).elementsEqual(source)
+        let appendOnly = excluded == omittedSummaryOffset && existingOffsetsMatch
+        if !appendOnly {
+            let retained = Set(events)
+            records = records.filter { retained.contains($0.key) }
+            groups = []
+            lastFailureOffset = nil
+            currentRunGroupIndex = 0
+            evidence = BuildRunEvidence()
+            currentRunStartOffset = nil
+        }
+        let start = appendOnly ? source.count : 0
+        let evidenceStart = events[start..<events.count].lastIndex(where: Self.isRunBoundary) ?? start
+        for index in start..<events.count {
+            let event = events[index]
+            if Self.isRunBoundary(event) {
+                lastFailureOffset = nil
+                currentRunGroupIndex = groups.count
+                evidence = BuildRunEvidence()
+                currentRunStartOffset = index
+            }
+            guard index != excluded, Self.isVisible(event) else { continue }
+            let record = records[event] ?? Record(event)
+            records[event] = record
+            BuildActivityGroup.append((index, event), inspection: record.inspection, to: &groups)
+            if index >= evidenceStart, evidence.append(record.evidence, offset: index) { lastFailureOffset = index }
+        }
+        source = events
+        omittedSummaryOffset = excluded
+        return !existingOffsetsMatch
+    }
+
+    /// Check for visible activity before displaying the initial empty state.
+    static func hasVisibleEvents(_ events: [String], excludingSummary summary: String?) -> Bool {
+        let excluded = summary.flatMap { events.lastIndex(of: $0) }
+        return events.enumerated().contains { $0.offset != excluded && isVisible($0.element) }
+    }
+
+    /// Search saved event text and readable row titles, keeping the original event identity.
+    static func search(_ events: [String], excludingSummary summary: String?, query: String,
+                       filter: BuildActivityFilter, allRuns: Bool) -> [BuildActivitySearchMatch] {
+        let start = allRuns ? 0 : events.lastIndex(where: Self.isRunBoundary) ?? 0
+        let omitted = summary.flatMap { events.lastIndex(of: $0) }
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        var matches: [BuildActivitySearchMatch] = []
+        for offset in start..<events.count {
+            if Task.isCancelled { return [] }
+            let raw = events[offset]
+            guard offset != omitted, isVisible(raw), filter.includes(raw) else { continue }
+            if term.isEmpty || raw.localizedStandardContains(term) || BuildActivity(raw).title.localizedStandardContains(term) {
+                matches.append(BuildActivitySearchMatch(offset: offset, raw: raw))
+            }
+        }
+        return matches
+    }
+
+    private static func isVisible(_ event: String) -> Bool {
+        guard !event.hasPrefix("Started:") && !event.hasPrefix("reasoning:") && !event.hasPrefix("userMessage:") else { return false }
+        // A directive-only record must begin with that directive after whitespace. Avoid
+        // searching the output of every command again when retained activity is projected.
+        let start = event.unicodeScalars.drop(while: CharacterSet.whitespacesAndNewlines.contains).startIndex
+        return !event[start...].hasPrefix("::browser-complete{title=") || !ActivityText.agentNarrative(event).isEmpty
+    }
+
+    /// Find request boundaries in the saved event stream.
+    private static func isRunBoundary(_ event: String) -> Bool {
+        event.hasPrefix("Build requested · revision ") || event.hasPrefix("Improvement run requested · ")
+    }
+}
+
+/// Filter recorded activity while retaining exact evidence counter semantics for edits, checks and failures.
+enum BuildActivityFilter: String, CaseIterable {
+    case all = "All events"
+    case edits = "File changes"
+    case commands = "Completed commands"
+    case checks = "Checks"
+    case failures = "Failures"
+    case specialists = "Specialists"
+
+    func includes(_ raw: String) -> Bool {
+        switch self {
+        case .all: return true
+        case .edits: return raw.hasPrefix("File changes · completed\n")
+        case .commands: return BuildRunEvidence.isCompletedCommand(raw)
+        case .checks: return BuildRunEvidence.isCompletedCheck(raw)
+        case .failures: return BuildActivity.isFailure(raw)
+        case .specialists: return BuildActivity.isSpecialistRecord(raw)
+        }
+    }
+}
+
+struct BuildActivitySearchMatch: Identifiable {
+    let offset: Int
+    let raw: String
+    var id: Int { offset }
+}
+
+/// Summarize recorded outcomes since the latest explicit request. Counts are events, not unique files or productive time.
+struct BuildRunEvidence {
+    private(set) var changeRecords = 0
+    private(set) var completedCommands = 0
+    private(set) var completedChecks = 0
+    private(set) var failedSteps = 0
+    private(set) var lastChangeOffset: Int?
+    private(set) var lastCommandOffset: Int?
+    private(set) var lastCheckOffset: Int?
+    private(set) var lastChangeDetail: String?
+    private(set) var namedPaths = Set<String>()
+    private(set) var skippedAutomaticRoutines = false
+    private(set) var routineOnly = false
+
+    /// Count completed command records that contain an actual command.
+    static func isCompletedCommand(_ raw: String) -> Bool {
+        raw.hasPrefix("Command · completed\n") && BuildActivity.recordedCommand(in: raw) != nil
+    }
+
+    /// Recognize completed verification commands without equating arbitrary command success with a test.
+    static func isCompletedCheck(_ raw: String) -> Bool {
+        guard raw.hasPrefix("Command · completed\n") else { return false }
+        return BuildActivity.verificationKind(in: raw) != nil
+    }
+
+    /// Count explicit file-change, command, recognized verification and failure records independently.
+    @discardableResult mutating func record(_ raw: String, offset: Int) -> Bool {
+        if raw == "Automatic improvement routines skipped for this request" { skippedAutomaticRoutines = true }
+        if raw.hasPrefix("Improvement run requested · ") { routineOnly = true }
+        let failed = BuildActivity.isFailure(raw)
+        if failed { failedSteps += 1 }
+        if raw.hasPrefix("File changes · completed\n") {
+            changeRecords += 1
+            lastChangeOffset = offset
+            let activity = BuildActivity(raw)
+            lastChangeDetail = activity.detail
+            namedPaths.formUnion(activity.namedPaths)
+        }
+        if raw.hasPrefix("Command · completed\n"), let command = BuildActivity.recordedCommand(in: raw) {
+            completedCommands += 1
+            lastCommandOffset = offset
+            if VerificationCommandKind.recognize(command) != nil {
+                completedChecks += 1
+                lastCheckOffset = offset
+            }
+        }
+        return failed
+    }
+
+    /// Accumulate one previously classified record at its current retained offset.
+    @discardableResult fileprivate mutating func append(_ record: Self, offset: Int) -> Bool {
+        changeRecords += record.changeRecords
+        completedCommands += record.completedCommands
+        completedChecks += record.completedChecks
+        failedSteps += record.failedSteps
+        if record.changeRecords > 0 {
+            lastChangeOffset = offset
+            lastChangeDetail = record.lastChangeDetail
+            namedPaths.formUnion(record.namedPaths)
+        }
+        if record.completedCommands > 0 { lastCommandOffset = offset }
+        if record.completedChecks > 0 { lastCheckOffset = offset }
+        skippedAutomaticRoutines = skippedAutomaticRoutines || record.skippedAutomaticRoutines
+        routineOnly = routineOnly || record.routineOnly
+        return record.failedSteps > 0
+    }
+}
+
+/// Calculate which currently retained records a lower local history limit would remove.
+struct BuildActivityRetentionImpact {
+    let counts: (projects: Int, events: Int)
+
+    init(eventCounts: [Int], limit: Int) {
+        let affected = eventCounts.map { max(0, $0 - limit) }.filter { $0 > 0 }
+        counts = (affected.count, affected.reduce(0, +))
+    }
+}
+
+/// Describe the configured automatic workload, with a duration target counted once per routine invocation.
+struct BuildAutomaticPlan {
+    let passes: Int
+    let minimumMinutes: Int
+
+    init(_ routines: [ImprovementRoutine]) {
+        let automatic = routines.filter { $0.valid && $0.automatic }
+        passes = ImprovementPass.queue(automatic, automatic: true).count
+        let minutes = automatic.reduce(0.0) { $0 + ($1.minimumSeconds / 60) }
+        minimumMinutes = Int(min(Double(Int.max / 2), minutes))
+    }
+
+    /// Display the actual pass count and summed active-time targets without multiplying by passes.
+    var summary: String {
+        guard passes > 0 else { return "Manual routines only" }
+        let passesLabel = "\(passes) automatic \(passes == 1 ? "pass" : "passes")"
+        guard minimumMinutes > 0 else { return passesLabel }
+        let hours = minimumMinutes / 60
+        let minutes = minimumMinutes % 60
+        let duration = hours == 0 ? "\(minutes)m" : minutes == 0 ? "\(hours)h" : "\(hours)h \(minutes)m"
+        return "\(passesLabel) · \(duration) minimum"
+    }
+}
+
+/// Present a saved completion using only the recorded status, agent text and routine outcomes.
+struct BuildCompletionReport {
+    private static let terminalStatuses: Set<String> = ["completed", "failed", "interrupted", "paused", "disconnected", "errored", "cancelled", "canceled"]
+    private static let timingMarkerPrefix = Data(" · minimum ".utf8)
+    let status: String
+    let taskOutcome: DevelopmentTaskOutcome?
+    let unsupportedCompletionClaim: Bool
+    let noWorkRecorded: Bool
+    let summary: String?
+    let routineResults: [String]
+    let timing: String?
+    let turnCounts: String?
+    let historyUnconfirmed: Bool
+
+    /// Check whether the report can be displayed without walking saved activity.
+    static func isAvailable(for project: Project) -> Bool {
+        terminalStatuses.contains(project.buildStatus.lowercased()) || project.buildSummary?.isEmpty == false
+    }
+
+    init?(_ project: Project) {
+        guard Self.isAvailable(for: project) else { return nil }
+        status = project.buildStatus
+        taskOutcome = project.taskOutcome
+        unsupportedCompletionClaim = project.developmentTaskRun?.outcome == .complete && project.developmentTaskRun?.observedWork != true
+        noWorkRecorded = project.developmentTaskRun?.endedWithoutObservedWork == true
+        summary = project.buildSummary.flatMap { $0.isEmpty ? nil : $0 }
+        historyUnconfirmed = project.buildStatus == "History unavailable" || project.buildStatus.contains("still active")
+            || project.buildStatus.lowercased().hasPrefix("disconnected") || project.buildSubmissionPending == true
+        let start = project.events.lastIndex(where: {
+            $0.hasPrefix("Build requested · revision ") || $0.hasPrefix("Improvement run requested · ")
+        })
+        if project.improvementProgress != nil, start != nil || project.buildHistoryTrimmed == true {
+            let states = ["completed", "failed", "interrupted", "cancelled", "canceled", "errored"]
+            var outcomes: [String] = []
+            var counts: [String: Int] = [:]
+            for event in project.events.dropFirst(start.map { $0 + 1 } ?? 0) {
+                if let state = states.first(where: { event.hasPrefix("Improvement \($0) · ") }) {
+                    outcomes.append(event)
+                    counts[state, default: 0] += 1
+                } else if event.hasPrefix("Improvement evidence · ") || Self.containsTimingMarker(event) {
+                    outcomes.append(event)
+                }
+            }
+            routineResults = outcomes
+            let labels = states.compactMap { state in counts[state].map { "\($0) \(state)" } }
+            turnCounts = labels.isEmpty ? nil : labels.joined(separator: " · ")
+        } else {
+            routineResults = []
+            turnCounts = nil
+        }
+        if let recordedTiming = project.improvementTiming, !routineResults.contains(recordedTiming) {
+            timing = recordedTiming
+        } else { timing = nil }
+    }
+
+    /// Most activity contains large diagnostics with no timing marker. Reject those using
+    /// a byte search before applying the original character-level match to the rare hits.
+    private static func containsTimingMarker(_ event: String) -> Bool {
+        Data(event.utf8).range(of: timingMarkerPrefix) != nil
+            && (event.contains(" · minimum met · ") || event.contains(" · minimum unmet · "))
+    }
+
+    /// Copy the same status and recorded details shown in the report, including the exact agent summary.
+    var clipboardText: String {
+        var sections = ["Development status: \(status)"]
+        if let taskOutcome { sections.append("Task delivery: " + taskOutcome.label) }
+        if unsupportedCompletionClaim { sections.append("The agent declared completion, but no successful work activity was recorded for the task turn.") }
+        if noWorkRecorded, !unsupportedCompletionClaim { sections.append("No successful work activity was recorded. Retry the original task in a fresh development session.") }
+        if historyUnconfirmed { sections.append("Current development history is unconfirmed.") }
+        if let turnCounts { sections.append("Recorded improvement turns: " + turnCounts) }
+        if let timing { sections.append(timing) }
+        if !routineResults.isEmpty { sections.append(routineResults.joined(separator: "\n")) }
+        sections.append(summary ?? "No agent summary was recorded.")
+        return sections.joined(separator: "\n\n")
+    }
+}

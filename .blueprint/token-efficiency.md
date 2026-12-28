@@ -1,0 +1,47 @@
+# Token efficiency
+
+## Baseline and acceptance
+
+The 28 December 2026 Blueprint development session recorded 31,143,702 input tokens, of which 30,899,668 were cached, 59,002 output tokens and 29,994 reasoning output tokens. The largest request used 253,607 input tokens. These are model counters, not subscription allowance units. The current build defaults to medium effort and high on recovery. Planning already supports model and effort selection and avoids resending offered document excerpts.
+
+Implement focused changes in this order:
+
+- Surface server-reported input, cached input, output, reasoning and current context for the latest planning and development sessions. Keep numeric summaries only and distinguish unavailable measurements.
+- Allow independent development model and effort selection from the managed catalog, retaining the existing automatic defaults.
+- Apply a reversible context budget using supported Codex thread configuration. Cap oversized retained tool results and compact earlier, preserving exact source and workbook access. Keep the runtime default selectable.
+- Reduce redundant planning state and improve command guidance. Keep full state on changes, exact user input, dynamic tools, all approval and isolation boundaries, and full custom routine instructions.
+- Compare equivalent fixture prompts using a tokenizer and exercise the managed runtime with a bounded paired task. Record cached and uncached usage, completion and context size. Run model and Workspace regressions, then the full suite and build.
+- Evaluate Compact Task Language (CTL2) for structured handovers only. Adopt it only if a representative token comparison demonstrates savings including decoding instructions and semantic fidelity. Do not compress arbitrary source or user requests.
+
+## Decisions
+
+Use official Codex App Server usage notifications and thread configuration. Earlier compaction is a tradeoff with summary overhead and retained detail; measure it and provide a runtime-default option. Avoid modifying global Codex configuration or creating extra agent sessions solely for bookkeeping.
+
+## Implemented controls
+
+- Settings → Account → Development inference offers managed model selection, supported reasoning levels, and Efficient or Codex default context budgets. Automatic reasoning retains medium/high recovery behavior. The efficient profile requests a 96,000-token automatic compaction threshold and a 4,000-token retained-tool-output budget on new development threads.
+- Settings and Build show latest server-reported thread counters. Project storage retains only a numeric snapshot for the latest planning/development session; notifications from other threads or stale turns are ignored.
+- Unchanged planning development state is replaced by a short status reference with exact queue/history lookup tools. Changed state and new sessions receive full bounded context. Compaction invalidates previously offered state and artifact markers. Planning retains the runtime's exact read limits, because imposing the development output cap would risk truncating imported specification pages that Blueprint marks as read.
+- New development prompts explicitly encourage filtered, bounded shell output and exact rereads when truncated. The bundled improvement mission is reused across later passes while its context remains available; full instructions are restored after observed compaction or high context. Custom routine prompts remain exact.
+
+## Measured evidence (28 December 2026)
+
+Managed subscription-backed App Server, GPT-6.3 Astra, low effort. The synthetic fixture reads are disposable and all expected responses were verified; no project data was sent for the benchmarks.
+
+| Controlled comparison | Baseline input | Optimized input | Reduction |
+| --- | ---: | ---: | ---: |
+| Repeated planning state, runtime tool limits unchanged | 36,522 | 35,227 | 3.5% |
+| Development oversized shell output versus bounded head/tail output | 58,712 | 45,854 | 21.9% |
+| Isolated experimental dynamic-tool output cap plus repeated-state omission | 36,522 | 16,739 | 54.2% |
+
+Planning's last request fell from 18,195 to 16,900 tokens. Development's last request fell from 35,812 to 22,976 tokens, and uncached total input fell from 35,815 to 16,835. Both development runs returned the exact same marker values and preserved the fixture. The initial dynamic-tool experiment showed the runtime cap was effective for that tool type, but applying it to planning would risk exact-read integrity. The production planner therefore uses the repeated-state optimization only. A shell investigation where the model filtered the result inside the tool call already had comparable usage in both modes; the configuration alone did not reduce those shell results. The bounded-inspection instructions target the expensive unfiltered-output path observed in the original development session. These savings are fixture-specific and do not establish an equivalent reduction in subscription allowance.
+
+Reproduce the matched planning and development measurements with `python3 scripts/token_benchmark.py`. It validates managed account allowance before every turn and checks actual response text, model identity, workspace boundary and measured input reduction. It includes a deliberately oversized baseline to isolate the cost of retaining unnecessary output.
+
+### CTL2 decision
+
+The published CTL2 example was compared with compact JSON and a concise equivalent handover using the OpenAI o200k_base tokenizer. JSON used 309 bytes / 71 tokens, CTL2 used 123 bytes / 65 tokens, and CTL2 with a short decoding guide used 420 bytes / 123 tokens. The plain-language handover used 139 bytes / 32 tokens with the same substantive populated fields. This tokenizer is a comparison proxy, since the exact GPT-6.3 tokenizer was not exposed. CTL2 reduces byte size substantially versus JSON, but the modest token savings disappear with decoder instructions and plain language is cheaper on this sample. No CTL2 runtime dependency or custom model codec is justified by these measurements. Deterministic serialization remains potentially useful for persistence/transport if that becomes a requirement.
+
+A separate managed development fixture used a deliberately lower 30,000-token compaction threshold to exercise the same runtime mechanism without filling a 96,000-token context. The durable Codex session recorded a compaction event after a 29,074-token request; observed subsequent inputs were 22,957 and 22,992 tokens. Both marker queries returned correct results, including the follow-up after compaction. This validates the supported mechanism and continuity on a small fixture; it does not quantify savings or accuracy over a full hour-long routine.
+
+The actual CTL2 v0.3.0 release was also evaluated on a realistic synthetic Blueprint handover covering context changes, artifact access, isolation, acceptance checks and test commands. Both compact and abstract forms decoded back to the exact original structured task. With the same tokenizer proxy, compact JSON measured 1,381 bytes / 244 tokens, compact CTL2 1,111 bytes / 414 tokens, abstract CTL2 1,146 bytes / 495 tokens, compact CTL2 with decoding instructions 1,425 bytes / 477 tokens, and a readable field list 1,328 bytes / 250 tokens. Compact CTL2 reduced bytes by 19.6% against JSON but increased tokens by 69.7%. The observed dictionary references and escaped word separators are inefficient for this tokenizer. The evaluation used a transient release checkout and dependencies, which were removed afterward.
