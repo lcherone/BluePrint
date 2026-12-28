@@ -51,6 +51,7 @@ import Synchronization
         interruptedRoutine.buildTurnID = "fixture-previous-pass"
         interruptedRoutine.buildSubmissionPending = true
         interruptedRoutine.buildStatus = "Building"
+        interruptedRoutine.buildSummary = "Prior continuation result"
         interruptedRoutine.improvementProgress = "Continuation in progress"
         interruptedRoutine.improvementTiming = "Sustained · 8m 20s active / 15m 0s minimum"
         var retentionFixture = Project(name: "Retention", root: directory.appendingPathComponent("Retention").path)
@@ -1002,6 +1003,7 @@ import Synchronization
         print("Workspace project-specific development approvals, policy persistence, distinct request types and revocation passed")
 
         try await testComputerInteractionRecovery(workspace, directory: directory)
+        try await verifyMissingRoutineReport(workspace)
 
         let sustained = ImprovementRoutine(name: "Fixture duration", prompt: "mock sustained routine", automatic: false, passes: 2, minimumWorkingMinutes: 1)
         await workspace.runRoutine(sustained)
@@ -1211,15 +1213,19 @@ import Synchronization
         workspace.select(interruptedRoutine.id)
         try await until("previous active turn still leaves the continuation uncertain") { workspace.selected == interruptedRoutine.id && !workspace.busy }
         precondition(workspace.project?.buildSubmissionPending == true && workspace.project?.buildTurnID == "fixture-previous-pass")
+        precondition(workspace.project?.buildSummary == "Prior continuation result")
         try JSONSerialization.data(withJSONObject: ["threadId": "fixture-stored-routine", "turnId": "fixture-recovered-continuation", "status": "inProgress"]).write(to: activeMarker, options: .atomic)
         try await until("unconfirmed continuation recovered", timeout: 14) { workspace.project?.buildSubmissionPending == nil && workspace.project?.buildTurnID == "fixture-recovered-continuation" }
         precondition(workspace.project?.buildSubmissionPending == nil)
         precondition(workspace.project?.buildStatus.contains("still active") == true)
         precondition(workspace.project?.improvementTiming?.contains("8m 20s active") == true)
         precondition(workspace.project?.improvementSequenceStatus == "Interrupted")
+        precondition(workspace.project?.buildSummary == nil)
         try JSONSerialization.data(withJSONObject: ["threadId": "fixture-stored-routine", "turnId": "fixture-recovered-continuation", "status": "completed"]).write(to: activeMarker, options: .atomic)
         try await until("interrupted sequence result restored", timeout: 14) { workspace.project?.buildStatus == "Interrupted" }
         precondition(workspace.project?.improvementTiming?.contains("8m 20s active") == true)
+        precondition(workspace.project?.messages.last?.developmentTurnID == "fixture-recovered-continuation")
+        precondition(workspace.project?.messages.last?.text.contains("No agent completion report was recovered.") == true)
         precondition((try? Data(contentsOf: lastTurnMarker)) == submittedBefore)
         print("Workspace recovered a submitted continuation without losing the prior duration or replaying work")
 
@@ -1562,6 +1568,18 @@ import Synchronization
         let state = directory.appendingPathComponent("state")
         var project = Project(name: "Fixture", root: root.path)
         project.improvementRoutines = []
+        if CommandLine.arguments[3] == "recovery" {
+            project.buildThread = "fixture-report-recovery"
+            project.buildTurnID = "fixture-old-turn"
+            project.buildSubmissionPending = true
+            project.buildStatus = "Building"
+            let earlierSummary = "An earlier turn reported success."
+            project.buildSummary = earlierSummary
+            project.recordDevelopmentUpdate(turnID: "fixture-old-turn", title: "Earlier task", state: "completed", summary: earlierSummary)
+            project.developmentTaskRun = DevelopmentTaskRun(brief: "Recover the new request", referenceImages: [], includeRoutines: false)
+            try JSONSerialization.data(withJSONObject: ["threadId": "fixture-report-recovery", "turnId": "fixture-new-turn", "status": "completed"])
+                .write(to: directory.appendingPathComponent("stored-turn-state.json"), options: .atomic)
+        }
         try ProjectStore.save([project], to: state)
         try state.appendingPathComponent("projects.json").path.write(to: directory.appendingPathComponent("assert-intent-path"), atomically: true, encoding: .utf8)
         let defaultsName = "local.blueprint.focused." + UUID().uuidString
@@ -1591,12 +1609,62 @@ import Synchronization
         case "proposals":
             try await verifyMultiplePreparedTasks(workspace: workspace, directory: directory)
         case "recovery":
+            try await verifyMissingDevelopmentReport(workspace, directory: directory)
             try await testComputerInteractionRecovery(workspace, directory: directory)
+            try await verifyMissingRoutineReport(workspace)
         default:
             throw BlueprintError(message: "Unknown Workspace case: " + CommandLine.arguments[3])
         }
     }
     #endif
+
+    /// Recover a terminal turn whose narrative becomes available only on a later history read.
+    @MainActor private static func verifyMissingDevelopmentReport(_ workspace: Workspace, directory: URL) async throws {
+        let marker = directory.appendingPathComponent("stored-turn-state.json")
+        precondition(workspace.project?.buildTurnID == "fixture-new-turn")
+        precondition(workspace.project?.taskOutcome == .unconfirmed)
+        precondition(workspace.project?.buildSummary == nil, "The new turn inherited the earlier summary")
+        let missing = workspace.project?.messages.last
+        precondition(missing?.developmentTurnID == "fixture-new-turn")
+        precondition(missing?.text.contains("No agent completion report was recovered.") == true)
+        precondition(missing?.text.contains("Requested scope: Recover the new request") == true)
+        await workspace.reconcile()
+        precondition(workspace.project?.messages.count == 2 && workspace.project?.messages.last?.id == missing?.id)
+
+        let report = "Recovered the request.\nBlueprint task result: complete"
+        try JSONSerialization.data(withJSONObject: ["threadId": "fixture-report-recovery", "turnId": "fixture-new-turn", "status": "completed", "items": [
+            ["type": "commandExecution", "id": "fixture-recovered-command", "command": "inspect fixture", "status": "completed", "exitCode": 0],
+            ["type": "agentMessage", "id": "fixture-recovered-report", "text": report]
+        ]]).write(to: marker, options: .atomic)
+        await workspace.reconcile()
+        precondition(workspace.project?.taskOutcome == .complete && workspace.project?.buildSummary == report)
+        let recovered = workspace.project?.messages.last
+        precondition(recovered?.id == missing?.id && recovered?.text.contains("Recovered the request.") == true)
+        precondition(recovered?.text.contains("Requested scope: Recover the new request") == true)
+        precondition(workspace.project?.messages.first?.text.contains("An earlier turn reported success.") == true)
+
+        try JSONSerialization.data(withJSONObject: ["threadId": "fixture-report-recovery", "turnId": "fixture-new-turn", "status": "completed"])
+            .write(to: marker, options: .atomic)
+        await workspace.reconcile()
+        precondition(workspace.project?.messages.count == 2 && workspace.project?.messages.last?.text == recovered?.text)
+        precondition(workspace.project?.taskOutcome == .complete && workspace.project?.buildSummary == report)
+        precondition(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("turn-started.json").path))
+        print("Workspace recovered a missing terminal report in place, preserved earlier history and submitted no turn")
+    }
+
+    /// Keep a silent final routine pass distinct from the preceding pass's reported result.
+    @MainActor private static func verifyMissingRoutineReport(_ workspace: Workspace) async throws {
+        let routine = ImprovementRoutine(name: "Missing routine report", prompt: "mock missing routine report", automatic: false, passes: 2)
+        let messageCount = workspace.project?.messages.count ?? 0
+        await workspace.runRoutine(routine)
+        try await until("silent final routine pass finished") { !workspace.building && !workspace.startingBuild }
+        let reports = Array((workspace.project?.messages ?? []).dropFirst(messageCount))
+        precondition(reports.count == 2)
+        precondition(reports.first?.text.contains("First routine pass reported success.") == true)
+        precondition(reports.last?.text.contains("No agent completion report was recovered.") == true)
+        precondition(workspace.project?.buildSummary == nil)
+        print("Workspace kept the final silent routine pass separate from the prior reported result")
+    }
 
     /// Verify independent activity observation, live retention counts and persistence before the turn ends.
     @MainActor private static func verifyActivityCheckpoint(workspace: Workspace, directory: URL,
@@ -1903,7 +1971,39 @@ import Synchronization
         precondition(workspace.project?.improvementWorkItems?.first(where: { $0.id == export.id })?.userNotes == "Only include portable export after review.")
         await workspace.reconcile()
         precondition(workspace.project?.improvementWorkItems?.first(where: { $0.id == export.id })?.status == .pending)
-        print("Workspace captured recommendations, retained review decisions, excluded review-only work from routines and linked explicit delivery")
+        // Batch approval schedules both plans and implementations without consuming a draft.
+        guard let shortcuts = workspace.project?.improvementWorkItems?.first(where: { $0.title == "Consider fixture shortcuts" }) else {
+            fatalError("Missing shortcut recommendation")
+        }
+        workspace.composer = "Keep this unsent draft"
+        let failedPlan = directory.appendingPathComponent("fail-recommendation-plan")
+        try Data().write(to: failedPlan)
+        let held = await workspace.build(brief: "mock held queue build", runImprovements: false)
+        precondition(held && workspace.building)
+        precondition(workspace.approveSuggestions([export.id, shortcuts.id, export.id]))
+        precondition(workspace.project?.developmentQueue?.count == 2)
+        precondition(workspace.project?.developmentQueue?.allSatisfy { $0.needsRecommendationPlan == true } == true)
+        precondition(!workspace.approveSuggestions([export.id]))
+        let release = directory.appendingPathComponent("release-held-queue-build")
+        try Data().write(to: release)
+        try await until("failed recommendation planning retains the batch") {
+            !workspace.busy && workspace.project?.developmentQueuePaused == true
+        }
+        try FileManager.default.removeItem(at: release)
+        precondition(workspace.project?.developmentQueue?.count == 2)
+        precondition(workspace.project?.developmentQueue?.first?.needsRecommendationPlan == true)
+        precondition(workspace.project?.preparedTasks.isEmpty == true)
+        try FileManager.default.removeItem(at: failedPlan)
+        workspace.resumeDevelopmentQueue()
+        try await until("approved recommendations planned and implemented", timeout: 30) {
+            !workspace.busy && !workspace.hasWaitingDevelopmentTasks
+        }
+        precondition(workspace.composer == "Keep this unsent draft")
+        precondition(workspace.project?.improvementWorkItems?.first(where: { $0.id == export.id })?.status == .completed)
+        precondition(workspace.project?.improvementWorkItems?.first(where: { $0.id == shortcuts.id })?.status == .completed)
+        precondition(workspace.project?.preparedTasks.isEmpty == true)
+        workspace.composer = ""
+        print("Workspace captured recommendations, preserved review decisions, and automatically planned and implemented approved batches with retry after planning failure")
 
     }
 

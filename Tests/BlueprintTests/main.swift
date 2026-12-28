@@ -1084,13 +1084,19 @@ func testImprovementRoutines() throws {
     var pendingHandoff = Project(name: "Handoff", root: "/sample")
     pendingHandoff.buildRevision = "confirmed-revision"
     pendingHandoff.buildTurnID = "confirmed-turn"
+    pendingHandoff.buildSummary = "Confirmed turn result"
     pendingHandoff.buildSubmissionPending = true
     pendingHandoff.pendingBuildRevision = "prepared-revision"
     var persistedHandoff = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(pendingHandoff))
     persistedHandoff.reconcileBuildTurn("confirmed-turn", status: "inProgress")
     precondition(persistedHandoff.buildRevision == "confirmed-revision" && persistedHandoff.pendingBuildRevision == "prepared-revision" && persistedHandoff.buildSubmissionPending == true)
+    precondition(persistedHandoff.buildSummary == "Confirmed turn result")
     persistedHandoff.reconcileBuildTurn("new-turn", status: "completed")
     precondition(persistedHandoff.buildRevision == "prepared-revision" && persistedHandoff.pendingBuildRevision == nil && persistedHandoff.buildSubmissionPending == nil)
+    precondition(persistedHandoff.buildSummary == nil)
+    persistedHandoff.buildSummary = "New turn result"
+    persistedHandoff.confirmBuildTurn("new-turn")
+    precondition(persistedHandoff.buildSummary == "New turn result")
     pendingHandoff.clearBuildSubmissionIntent()
     precondition(pendingHandoff.buildRevision == "confirmed-revision" && pendingHandoff.pendingBuildRevision == nil)
     project.improvementRoutines = []

@@ -480,6 +480,16 @@ for line in sys.stdin:
                 elif "mock conflict tool" in text:
                     reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
                     conflict_tool(thread, turn, "conflict-first-page", limit=4)
+                elif "prepare exactly one scoped implementation plan" in text and threads.get(thread) == "readOnly":
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    if (folder / "fail-recommendation-plan").exists():
+                        plan_summary(thread, turn, "Could not prepare a recommendation plan.")
+                        continue
+                    request = f"fixture-prepare-task-{turn['id']}"
+                    pending[request] = (thread, turn, "prepare-task")
+                    send({"id": request, "method": "item/tool/call", "params": {
+                        "threadId": thread, "turnId": turn["id"], "tool": "prepare_development_task",
+                        "arguments": {"brief": "mock immediate build: verify approved recommendation", "title": "Verify recommendation"}}})
                 elif "mock prepare named recommendation" in text and threads.get(thread) == "readOnly":
                     reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
                     request = f"fixture-prepare-task-{turn['id']}"
@@ -682,6 +692,13 @@ for line in sys.stdin:
                     (folder / "deny-allowance").touch()
                     turn["status"] = "completed"
                     event("turn/completed", {"threadId": thread, "turn": turn})
+                elif "mock missing routine report" in text:
+                    event_item(thread, turn, {"type": "commandExecution", "id": f"routine-{turn['id']}",
+                        "status": "completed", "command": "fixture verification", "exitCode": 0})
+                    if " · pass 1 of 2." in text:
+                        event_item(thread, turn, {"type": "agentMessage", "id": f"routine-result-{turn['id']}",
+                            "text": "First routine pass reported success.\nBlueprint routine result: progress"})
+                    complete(thread, turn, "completed")
                 elif "mock sustained routine" in text or "mock allowance pause" in text:
                     event_item(thread, turn, {"type": "commandExecution", "id": f"routine-{turn['id']}",
                         "status": "completed", "command": "fixture verification", "aggregatedOutput": "Verification passed."})

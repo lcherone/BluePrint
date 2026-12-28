@@ -946,6 +946,8 @@ struct QueuedDevelopmentTask: Codable, Identifiable, Equatable {
     var reviewReason: String?
     var shortTitle: String?
     var scopeRevision: String?
+    /// Approved recommendation awaiting a scoped plan against the current project.
+    var needsRecommendationPlan: Bool?
     var needsReview: Bool { reviewReason != nil }
 
     /// Show a readable task name without exposing its full instructions in a list row.
@@ -1309,6 +1311,8 @@ struct Project: Codable, Identifiable {
         if buildSubmissionPending == true, buildTurnID != turn, let pendingBuildRevision {
             buildRevision = pendingBuildRevision
         }
+        // A summary belongs to its confirmed turn and must not survive a new turn identity.
+        if buildTurnID != turn { buildSummary = nil }
         buildTurnID = turn
         clearBuildSubmissionIntent()
         BuildHistory.retainLatestTurnIdentities(in: &self)

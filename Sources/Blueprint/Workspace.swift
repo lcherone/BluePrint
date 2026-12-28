@@ -365,9 +365,9 @@ import Combine
     private(set) var revision = ArtifactRevision.full([])
     private(set) var queueScopeRevision = ArtifactRevision.queueScope([])
     var canComposeRequest: Bool {
-        connected && projectPersistenceError == nil && queueAcceptanceID == nil && !preparingToQuit && !signingIn && !loginPending && !checkingAllowance && planningScopeReady && !openingProject && !startingBuild && !startingPlan && !planning && !imageGenerating && !applyingArtifact && !importingAttachments && !capturingAttachment
+        connected && projectPersistenceError == nil && queueAcceptanceID == nil && planningRecommendationTaskID == nil && !preparingToQuit && !signingIn && !loginPending && !checkingAllowance && planningScopeReady && !openingProject && !startingBuild && !startingPlan && !planning && !imageGenerating && !applyingArtifact && !importingAttachments && !capturingAttachment
     }
-    var busy: Bool { cleaningTemporaryFiles || queueAcceptanceID != nil || preparingToQuit || loadingProjects || privateStoreError != nil || signingIn || loginPending || checkingAllowance || planning || building || imageGenerating || startingPlan || startingBuild || applyingArtifact || importingAttachments || capturingAttachment || reconciling || openingProject }
+    var busy: Bool { planningRecommendationTaskID != nil || cleaningTemporaryFiles || queueAcceptanceID != nil || preparingToQuit || loadingProjects || privateStoreError != nil || signingIn || loginPending || checkingAllowance || planning || building || imageGenerating || startingPlan || startingBuild || applyingArtifact || importingAttachments || capturingAttachment || reconciling || openingProject }
 
     /// Initialize the workspace with the local app store and bundled transport by default.
     init(relay: Relay? = nil, storeLocation: URL = ProjectStore.directory, preferences: UserDefaults = .standard, store: ProjectStoreWriter? = nil, openLoginURL: ((URL) -> Bool)? = nil, computerRecoveryDelay: Duration = .seconds(30), computerQuietDelay: Duration = .seconds(90)) {
@@ -1133,6 +1133,47 @@ import Combine
         return true
     }
 
+    /// Approve saved recommendations together, preserving their exact scope and queue order.
+    var canApproveRecommendations: Bool {
+        connected && projectScope.isReady && !isIdea && !preparingToQuit &&
+            projectPersistenceError == nil && queueAcceptanceID == nil
+    }
+
+    /// Accept a batch for automatic planning and serial implementation.
+    @discardableResult func approveSuggestions(_ ids: [UUID]) -> Bool {
+        guard canApproveRecommendations, let i = index else { return false }
+        let wasEmpty = !hasWaitingDevelopmentTasks
+        var accepted = false
+        for id in ids {
+            guard !isRecommendationReserved(id),
+                  let item = projects[i].improvementWorkItems?.first(where: { $0.id == id }),
+                  [.suggested, .pending, .blocked].contains(item.status),
+                  let context = item.recommendationTaskContext else { continue }
+            let request = "Implement the approved next step: \(item.title)."
+            let brief = request + "\n\n" + context
+            var task = QueuedDevelopmentTask(brief: brief, originalRequest: request, images: [],
+                includeRoutines: false, workItemID: id, revision: revision, referenceHashes: [:],
+                approvedRoutines: [], shortTitle: item.title, scopeRevision: queueScopeRevision)
+            task.needsRecommendationPlan = true
+            projects[i].developmentQueue = (projects[i].developmentQueue ?? []) + [task]
+            for proposal in projects[i].preparedTasks where proposal.workItemID == id {
+                projects[i].removePreparedTask(proposal.id)
+            }
+            accepted = true
+        }
+        guard accepted else { return false }
+        if wasEmpty {
+            projects[i].developmentQueuePaused = false
+            projects[i].developmentQueueNotice = nil
+        }
+        persist()
+        scheduleQueuedDevelopment()
+        return true
+    }
+
+    /// Identify the recommendation currently being planned for automatic implementation.
+    private(set) var planningRecommendationTaskID: UUID?
+
     /// Save the user's own follow-up without changing a suggestion's queue or review status.
     @discardableResult func setSuggestionNotes(_ id: UUID, notes: String) -> Bool {
         guard let i = index, !preparingToQuit, projectPersistenceError == nil,
@@ -1819,7 +1860,13 @@ import Combine
 
     /// Start an isolated planning turn or honor an explicit development/image command in the composer.
     func send() async {
-        let submittedText = composer
+        guard planningRecommendationTaskID == nil else { return }
+        await sendPlanningRequest()
+    }
+
+    /// Submit ordinary chat or an approved recommendation without consuming the user draft.
+    private func sendPlanningRequest(approvedRequest: String? = nil) async {
+        let submittedText = approvedRequest ?? composer
         let text = submittedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, connected, queueAcceptanceID == nil, !preparingToQuit, !signingIn, !loginPending, !checkingAllowance, !planning, !imageGenerating, !startingPlan, !startingBuild, !openingProject, !importingAttachments, !capturingAttachment, let i = index else { return }
         guard projectPersistenceError == nil else { error = projectPersistenceError; return }
@@ -1855,7 +1902,7 @@ import Combine
             startingPlan = false
             if !planning { stoppingPlan = false; scheduleQueuedDevelopment() }
         }
-        let images = attachments
+        let images = approvedRequest == nil ? attachments : []
         let selectedContextPath = selectedArtifact
         let root = conversationImageRoot ?? projects[i].root
         let request = projectScope.requestID
@@ -1970,7 +2017,7 @@ import Combine
                 throw error
             }
             // Consume only the submitted input after its durable pending record is confirmed.
-            consumeDraft(text: submittedText, images: images)
+            if approvedRequest == nil { consumeDraft(text: submittedText, images: images) }
             if idea, projects[i].name == "Untitled idea", projects[i].ideaStudio?.customTitle != true {
                 let firstLine = submittedText.split(whereSeparator: \.isNewline).first.map(String.init) ?? text
                 let title = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2406,11 +2453,12 @@ import Combine
             if status != "inProgress" {
                 projects[i].recordSuggestedTaskResult(turn: turn, state: status, summary: redacted(summary ?? ""), outcome: outcome)
             }
-            if status != "inProgress", let summary, !summary.isEmpty {
+            let hasSavedReport = projects[i].messages.contains { $0.developmentTurnID == turn }
+            if status != "inProgress", summary != nil || (!unsubmittedTask && !hasSavedReport) {
                 let recoveredTitle = projects[i].developmentTaskRun?.turnID == turn
                     ? projects[i].developmentTaskRun.map { "Development task: " + redacted($0.displayTitle) } ?? "Recovered development result"
                     : "Recovered development result"
-                projects[i].recordDevelopmentUpdate(turnID: turn, title: recoveredTitle, state: status, summary: redacted(summary),
+                projects[i].recordDevelopmentUpdate(turnID: turn, title: recoveredTitle, state: status, summary: redacted(summary ?? ""),
                                                     scope: projects[i].developmentTaskRun?.turnID == turn ? projects[i].developmentTaskRun?.brief.map(redacted) : nil,
                                                     taskOutcome: outcome)
             }
@@ -2596,7 +2644,7 @@ import Combine
     var isDispatchingQueuedTask: Bool { queueDispatchID != nil }
     /// A queued scope remains approved across derived preview snapshots, but legacy approvals compare full revision.
     func queuedTaskNeedsReview(_ task: QueuedDevelopmentTask) -> Bool {
-        task.needsReview || (task.scopeRevision.map { $0 != queueScopeRevision } ?? (task.revision != revision))
+        task.needsReview || (task.needsRecommendationPlan != true && (task.scopeRevision.map { $0 != queueScopeRevision } ?? (task.revision != revision)))
     }
 
     /// Flag an older prepared draft without treating new preview snapshots as changed requirements.
@@ -2687,7 +2735,7 @@ import Combine
 
     /// Change only waiting entries, preserving approval and provenance.
     func moveQueuedTask(_ id: UUID, direction: Int) {
-        guard let i = index, var tasks = projects[i].developmentQueue,
+        guard planningRecommendationTaskID == nil, let i = index, var tasks = projects[i].developmentQueue,
               let offset = tasks.firstIndex(where: { $0.id == id }), tasks[offset].dispatching != true,
               tasks.indices.contains(offset + direction), tasks[offset + direction].dispatching != true else { return }
         let task = tasks.remove(at: offset)
@@ -2698,7 +2746,7 @@ import Combine
 
     /// Move a dragged waiting task to the target row's position, keeping the other tasks in order.
     @discardableResult func moveQueuedTask(_ id: UUID, to targetID: UUID) -> Bool {
-        guard let tasks = project?.developmentQueue, id != targetID,
+        guard planningRecommendationTaskID == nil, let tasks = project?.developmentQueue, id != targetID,
               let source = tasks.firstIndex(where: { $0.id == id }),
               let target = tasks.firstIndex(where: { $0.id == targetID }),
               tasks[source].dispatching != true, tasks[target].dispatching != true else { return false }
@@ -2708,7 +2756,7 @@ import Combine
 
     /// Remove a waiting request, or discard an uncertain entry after reviewing build history.
     func removeQueuedTask(_ id: UUID) {
-        guard let i = index, queueDispatchID != id, queueAcceptanceID != id else { return }
+        guard let i = index, queueDispatchID != id, queueAcceptanceID != id, planningRecommendationTaskID != id else { return }
         projects[i].developmentQueue?.removeAll { $0.id == id }
         if queueRunOnceID == id {
             queueRunOnceID = nil
@@ -2734,7 +2782,7 @@ import Combine
     /// Explicitly approve revised scope and refresh the task's observed reference and specification snapshot.
     @discardableResult func editQueuedTask(_ id: UUID, brief: String, includeRoutines: Bool, title: String? = nil) -> Bool {
         guard let i = index, let offset = projects[i].developmentQueue?.firstIndex(where: { $0.id == id }),
-              let task = projects[i].developmentQueue?[offset], task.dispatching != true, queueAcceptanceID != id,
+              let task = projects[i].developmentQueue?[offset], task.dispatching != true, queueAcceptanceID != id, planningRecommendationTaskID != id,
               !brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let hashes = queueReferenceHashes(task.images) else {
             error = "The task or reference images are unavailable. Review the queue before approving."
@@ -2767,6 +2815,7 @@ import Combine
         projects[i].developmentQueue?[offset].referenceHashes = hashes
         projects[i].developmentQueue?[offset].approvedRoutines = approvedRoutines
         projects[i].developmentQueue?[offset].reviewReason = nil
+        projects[i].developmentQueue?[offset].needsRecommendationPlan = task.needsRecommendationPlan == true ? true : nil
         if task.needsReview, projects[i].developmentQueuePaused == true {
             projects[i].developmentQueueNotice = "Task reviewed. Resume the queue when ready."
         }
@@ -2798,7 +2847,7 @@ import Combine
     private func scheduleQueuedDevelopment() {
         guard connected, !busy, projectPersistenceError == nil,
               let project, project.developmentQueuePaused != true, hasWaitingDevelopmentTasks,
-              queueDispatchID == nil else { return }
+              queueDispatchID == nil, planningRecommendationTaskID == nil else { return }
         let projectID = project.id
         Task { [weak self] in
             guard let self, self.selected == projectID else { return }
@@ -2815,6 +2864,32 @@ import Combine
             projects[i].developmentQueuePaused = true
             projects[i].developmentQueueNotice = "The queue order changed. Choose the next task again."
             persist()
+            return
+        }
+        if task.needsRecommendationPlan == true, !task.needsReview, task.dispatching != true {
+            guard planningRecommendationTaskID == nil else { return }
+            planningRecommendationTaskID = task.id
+            do { try await flushProjectCheckpoint() }
+            catch {
+                planningRecommendationTaskID = nil
+                requireQueuedTaskReview(task.id, reason: "Could not save the approved recommendation before planning.")
+                report(error)
+                return
+            }
+            guard projects[i].developmentQueuePaused != true,
+                  projects[i].developmentQueue?.first?.id == task.id, selected == projects[i].id else {
+                planningRecommendationTaskID = nil
+                return
+            }
+            await sendPlanningRequest(approvedRequest: (task.brief ?? task.originalRequest) +
+                "\n\nPrepare exactly one scoped implementation plan using prepare_development_task. The user has already approved this recommendation. Do not use the recommendation reference parameter, edit artifacts, or add checklist items. Keep the plan strictly within the approved scope and include verification.")
+            if !planning, planningRecommendationTaskID == task.id {
+                planningRecommendationTaskID = nil
+                projects[i].developmentQueuePaused = true
+                projects[i].developmentQueueNotice = "Could not start recommendation planning. Resume to retry."
+                persist()
+            }
+            scheduleQueuedDevelopment()
             return
         }
         let runOnce = queueRunOnceID == task.id
@@ -3750,13 +3825,28 @@ import Combine
                       projects[i].ideaStudio?.customTitle != true, projects[i].isIdea {
                 projects[i].name = title
             }
-            if state == "completed", recovery != .historyUnavailable, !projects[i].isIdea {
+            if let taskID = planningRecommendationTaskID,
+               let offset = projects[i].developmentQueue?.firstIndex(where: { $0.id == taskID }) {
+                if state == "completed", recovery != .historyUnavailable, stagedDevelopmentTasks.count == 1,
+                   let plan = stagedDevelopmentTasks.first,
+                   let approved = projects[i].developmentQueue?[offset].brief {
+                    projects[i].developmentQueue?[offset].brief = approved +
+                        "\n\nProposed implementation plan (follow only where consistent with the approved scope above):\n" + plan.brief
+                    projects[i].developmentQueue?[offset].revision = revision
+                    projects[i].developmentQueue?[offset].scopeRevision = queueScopeRevision
+                    projects[i].developmentQueue?[offset].needsRecommendationPlan = false
+                } else {
+                    projects[i].developmentQueuePaused = true
+                    projects[i].developmentQueueNotice = "Recommendation planning did not produce one confirmed task. Resume to retry planning."
+                }
+            } else if state == "completed", recovery != .historyUnavailable, !projects[i].isIdea {
                 for var proposal in stagedDevelopmentTasks {
                     proposal.replyMessageID = replyMessage.id
                     projects[i].addPreparedTask(proposal)
                 }
             }
         }
+        planningRecommendationTaskID = nil
         stagedDevelopmentTasks.removeAll()
         stagedIdeaProposal = nil
         stagedIdeaTitle = nil
@@ -3799,7 +3889,7 @@ import Combine
             if !narrative.isEmpty { projects[i].events.append(redacted(narrative)) }
             buildPartial = ""
         }
-        if !lastBuildText.isEmpty { projects[i].buildSummary = redacted(lastBuildText) }
+        projects[i].buildSummary = lastBuildText.isEmpty ? nil : redacted(lastBuildText)
         let stalledInteraction = computerInteractionStall
         let recoveryNote = stalledInteraction.map { "Computer Use recovery: \($0.reason)." } ?? ""
         let reportSummary = [redacted(lastBuildText), recoveryNote].filter { !$0.isEmpty }.joined(separator: "\n\n")
@@ -4462,6 +4552,9 @@ import Combine
                     }
                     var reviewedBrief = brief
                     if let reference = args["recommendation"] {
+                        guard planningRecommendationTaskID == nil else {
+                            throw BlueprintError(message: "The approved recommendation is already linked. Prepare the plan without a recommendation parameter.")
+                        }
                         guard let reference = reference as? String, reference.count <= 200 else {
                             throw BlueprintError(message: "Provide an exact recommendation title or ID.")
                         }
@@ -4596,7 +4689,9 @@ import Combine
 
     /// Accept a tool only while its isolated thread and project are active.
     private func canHandlePlanningTool(_ params: JSON) -> Bool {
-        !isIdea && projectScope.isReady && planning && !stoppingPlan && PlanningToolAccess.permits(params, thread: planThread, turn: planTurn)
+        !isIdea && projectScope.isReady && planning && !stoppingPlan &&
+            (planningRecommendationTaskID == nil || !["save_artifact", "queue_improvement"].contains(params["tool"] as? String ?? "")) &&
+            PlanningToolAccess.permits(params, thread: planThread, turn: planTurn)
     }
 
     /// Enforce idea-only tool authority separately from the project filesystem planner.

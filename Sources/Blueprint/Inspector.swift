@@ -2204,8 +2204,57 @@ private struct SavedSessionActivity: View, Equatable {
     }
 }
 
-/// Local appearance, managed account and planner settings.
-/// Compact server-reported usage totals, shared by settings and build progress.
+/// A compact development status row with exact token counters available on demand.
+struct BuildTokenUsage: View {
+    let usage: ThreadTokenUsage
+    @State private var showDetails = false
+
+    var body: some View {
+        Button { showDetails.toggle() } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "chart.bar.xaxis")
+                    .foregroundStyle(BlueprintForm.focus)
+                    .accessibilityHidden(true)
+                Text("Tokens").fontWeight(.medium)
+                Spacer(minLength: 4)
+                metric("In", usage.input)
+                metric("Out", usage.output)
+                metric("Context", usage.context)
+                Image(systemName: "chevron.down")
+                    .font(.caption2)
+                    .accessibilityHidden(true)
+            }
+            .font(.caption)
+            .foregroundStyle(BlueprintForm.secondaryText)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Development session token usage")
+        .accessibilityValue("Input \(usage.input.formatted()), output \(usage.output.formatted()), last request input \(usage.context.formatted())")
+        .help("Show exact development session token counts")
+        .popover(isPresented: $showDetails) {
+            TokenUsageSummary(title: "Development session tokens", usage: usage)
+                .padding(14)
+                .frame(width: 300, alignment: .leading)
+        }
+    }
+
+    /// Keep the frequently changing counts compact and visually aligned.
+    private func metric(_ label: String, _ value: Int) -> some View {
+        HStack(spacing: 3) {
+            Text(label)
+            Text(value.formatted(.number.notation(.compactName)))
+                .fontWeight(.semibold)
+                .foregroundStyle(.primary)
+                .monospacedDigit()
+        }.fixedSize()
+    }
+}
+
+/// Server-reported usage totals for settings and detailed build statistics.
 struct TokenUsageSummary: View {
     let title: String
     let usage: ThreadTokenUsage?

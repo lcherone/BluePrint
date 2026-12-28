@@ -1126,8 +1126,9 @@ private struct QueuedTaskRow: View {
     let onRemove: () -> Void
 
     var body: some View {
-        let dispatching = task.dispatching == true
-        let activeDispatch = dispatching && ws.isDispatchingQueuedTask
+        let planningTask = ws.planningRecommendationTaskID == task.id
+        let dispatching = task.dispatching == true || planningTask
+        let activeDispatch = planningTask || (dispatching && ws.isDispatchingQueuedTask)
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 7) {
                 if !dispatching {
@@ -1156,13 +1157,16 @@ private struct QueuedTaskRow: View {
                 }
             }
             if dispatching {
-                Label(activeDispatch ? "Preparing submission" : "Review required · previous submission uncertain",
+                Label(planningTask ? "Planning recommendation" : activeDispatch ? "Preparing submission" : "Review required · previous submission uncertain",
                       systemImage: activeDispatch ? "hourglass" : "exclamationmark.circle")
                     .font(.caption).foregroundStyle(activeDispatch ? BlueprintForm.secondaryText : BlueprintForm.warning)
             } else if ws.queuedTaskNeedsReview(task) {
                 Label(task.reviewReason ?? "Specification changed · review before running", systemImage: "exclamationmark.circle")
                     .font(.caption).foregroundStyle(BlueprintForm.warning)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            if task.needsRecommendationPlan == true && !planningTask {
+                Label("Queued for planning", systemImage: "list.bullet").font(.caption).foregroundStyle(BlueprintForm.secondaryText)
             }
             HStack(spacing: 8) {
                 Text(routineSummary).font(.caption).foregroundStyle(BlueprintForm.secondaryText)
@@ -1171,12 +1175,12 @@ private struct QueuedTaskRow: View {
                     Image(systemName: "arrow.up")
                 }
                 .accessibilityLabel("Move task up").accessibilityHint(task.title)
-                .help("Move task up").disabled(!canMoveUp || dispatching)
+                .help("Move task up").disabled(!canMoveUp || dispatching || ws.planningRecommendationTaskID != nil)
                 Button { ws.moveQueuedTask(task.id, direction: 1) } label: {
                     Image(systemName: "arrow.down")
                 }
                 .accessibilityLabel("Move task down").accessibilityHint(task.title)
-                .help("Move task down").disabled(!canMoveDown || dispatching)
+                .help("Move task down").disabled(!canMoveDown || dispatching || ws.planningRecommendationTaskID != nil)
                 if !dispatching {
                     Button("Review…", action: onReview)
                         .accessibilityLabel("Review task").accessibilityHint(task.title)

@@ -28,7 +28,11 @@ extension Workspace {
     /// Describe the existing linked task so the recommendation view can expose its actual execution route.
     fileprivate func recommendationDevelopmentStatus(_ id: UUID) -> RecommendationDevelopmentState? {
         if building, project?.developmentTaskRun?.workItemID == id { return .running }
-        if project?.hasQueuedRecommendation(id) == true { return .waiting }
+        if let task = project?.developmentQueue?.first(where: { $0.workItemID == id }) {
+            if planningRecommendationTaskID == task.id { return .planning }
+            if task.needsRecommendationPlan == true { return .queuedForPlanning }
+            return .waiting
+        }
         if project?.preparedTasks.contains(where: { $0.workItemID == id }) == true { return .prepared }
         return nil
     }
@@ -42,8 +46,10 @@ extension Workspace {
 /// Present the distinct preparation, approval and execution states of a linked recommendation.
 private enum RecommendationDevelopmentState: String {
     case prepared = "Task prepared"
-    case waiting = "In development queue"
-    case running = "Task running"
+    case queuedForPlanning = "Queued for planning"
+    case planning = "Planning"
+    case waiting = "Ready to implement"
+    case running = "Implementing"
 
     var reservesWork: Bool { self != .prepared }
 }
@@ -302,8 +308,8 @@ struct BuildInspector: View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: compactHeight ? 7 : 12) {
                 header
-                if ws.developmentUsage != nil {
-                    TokenUsageSummary(title: "Development session tokens", usage: ws.developmentUsage)
+                if let usage = ws.developmentUsage {
+                    BuildTokenUsage(usage: usage)
                 }
                 let waitingCount = (project.developmentQueue ?? []).filter { $0.dispatching != true }.count
                 if waitingCount > 0 {
@@ -1902,6 +1908,10 @@ struct NextStepSuggestionsView: View {
 
     private var hasDraft: Bool { !ws.composerPresentation.isEmpty || !ws.attachments.isEmpty }
     private var decisionsUnavailable: Bool { ws.preparingToQuit || ws.projectPersistenceError != nil }
+    private var approvableSuggestions: [ImprovementWorkItem] {
+        ImprovementWorkItem.recommendations(allItems).filter { !ws.isRecommendationReserved($0.id) }
+    }
+
     private var taskReviewUnavailable: Bool {
         decisionsUnavailable || ws.planning || ws.startingPlan || ws.startingBuild
     }
@@ -1915,7 +1925,17 @@ struct NextStepSuggestionsView: View {
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            Text("Discuss a finding, add it to the improvement checklist or prepare a specific task for approval.")
+            HStack {
+                Text("Approve findings to plan and implement them automatically.")
+                    .font(.callout).foregroundStyle(.secondary)
+                Spacer()
+                Button("Approve all") {
+                    ws.approveSuggestions(approvableSuggestions.map(\.id))
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!ws.canApproveRecommendations || approvableSuggestions.isEmpty)
+            }
+            Text("Discuss, save to the checklist or prepare a task for manual review at any time.")
                 .font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Picker("Recommendation status", selection: $filter) {
@@ -1985,7 +2005,7 @@ struct NextStepSuggestionsView: View {
         switch ws.recommendationDevelopmentStatus(item.id) {
         case .prepared:
             return "This note is saved with the recommendation. Dismiss the prepared task draft and prepare it again to include the new note in its reviewed scope."
-        case .waiting, .running:
+        case .queuedForPlanning, .planning, .waiting, .running:
             return "This note is saved for future discussion or tasks. The approved development task keeps its reviewed scope."
         case nil:
             return "Keep any context or priorities you want the next authorized task to consider."
@@ -2076,6 +2096,13 @@ struct NextStepSuggestionsView: View {
                             .help("Add this finding to the improvement checklist; items requiring task review still require approval")
                     }
                     if [.suggested, .pending, .blocked].contains(item.status) {
+                        Button(item.status == .blocked ? "Retry" : "Approve") {
+                            ws.approveSuggestions([item.id])
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!ws.canApproveRecommendations || developmentReserved)
+                        .accessibilityLabel("Approve \(item.title) for automatic planning and implementation")
+                        .help("Plan and implement this recommendation through the serial development queue")
                         if developmentStatus == .prepared,
                            let task = ws.project?.preparedTasks.first(where: { $0.workItemID == item.id }) {
                             Button("Review prepared task") { onReviewPreparedTask(task.id) }

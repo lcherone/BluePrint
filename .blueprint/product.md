@@ -110,7 +110,7 @@ Make the main conversation feel comparable in quality to a modern general-purpos
 
 ### Agent-suggested next steps
 
-While a development agent works, let it identify concrete opportunities and explain what would be useful to do next. Surface recommendations from the current project in the main conversation, with a reason, priority and source evidence. The user can discuss, queue, or review a specific task. Relevant queued items can flow into authorized continuous improvement; broader proposals need explicit review. Keep the existing project checklist and workbook aligned with actual results. See [agent-suggested next steps](next-steps.md).
+While a development agent works, let it identify concrete opportunities and explain what would be useful to do next. Surface recommendations from the current project in the main conversation, with a reason, priority and source evidence. The user can discuss, queue, or review a specific task, or approve a recommendation for automatic planning and serial implementation. Approve all processes the open suggestions in priority order. Relevant queued items can flow into authorized continuous improvement; broader proposals need explicit review. Keep the existing project checklist and workbook aligned with actual results. See [agent-suggested next steps](next-steps.md).
 
 ## 4. The planning intelligence: the most important feature
 
