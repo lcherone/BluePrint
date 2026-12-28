@@ -152,6 +152,8 @@ struct BuildInspector: View {
     @State private var readingReport: Message?
     @Binding var feedProjection: BuildActivityFeed
     @State private var activityRefreshTask: Task<Void, Never>?
+    @State private var activityRefreshPending = false
+    @State private var pendingRunStart: Date?
     @State private var activityScrollRequest = 0
     @State private var showEarlierActivity = false
     @State private var activityWindow = ConversationWindow()
@@ -196,31 +198,50 @@ struct BuildInspector: View {
         ws.currentActivity.hasPrefix("Could not stop.") || ws.currentActivity.hasPrefix("Stop requested.")
     }
 
-    /// Refresh visible activity and failure navigation from the current saved history.
-    private func updateLastFailure() {
-        guard let current = ws.project, current.id == project.id else { return }
-        let previousRun = feedProjection.currentRunStartOffset
-        if feedProjection.refresh(current.events, excludingSummary: ws.building ? nil : current.buildSummary) {
+    /// Apply rows and offset-sensitive navigation together on the main actor.
+    private func applyActivityProjection(_ projection: (feed: BuildActivityFeed, offsetsChanged: Bool)) {
+        feedProjection = projection.feed
+        if projection.offsetsChanged {
             // Retention or reconciliation can assign existing row offsets to completely different records.
             expandedInspectionGroups.removeAll()
             expandedActivityEntries.removeAll()
         }
-        if feedProjection.currentRunStartOffset != previousRun {
-            showEarlierActivity = false
-            activityWindow.latest()
-            followLatest = true
-        }
     }
 
-    /// Refresh the activity projection at a bounded rate while events stream continuously.
-    private func scheduleActivityRefresh() {
-        guard activityRefreshTask == nil, !concurrentPlan else { return }
+    /// Keep one projection in flight, then catch up with the newest saved activity if it changed during the work.
+    private func scheduleActivityRefresh(immediate: Bool = false) {
+        guard !concurrentPlan else { return }
+        activityRefreshPending = true
+        guard activityRefreshTask == nil else { return }
         activityRefreshTask = Task { @MainActor in
-            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-            guard !Task.isCancelled, ws.project?.id == project.id else { return }
-            activityRefreshTask = nil
-            guard !concurrentPlan else { return }
-            updateLastFailure()
+            var updateImmediately = immediate
+            while activityRefreshPending, !Task.isCancelled {
+                let shouldScroll = updateImmediately || !developmentActive
+                if !shouldScroll {
+                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                }
+                guard !Task.isCancelled else { return }
+                guard !concurrentPlan, let current = ws.project, current.id == project.id else { break }
+                activityRefreshPending = false
+                let runStart = ws.buildStarted
+                let projection = await feedProjection.projected(current.events, excludingSummary: ws.building ? nil : current.buildSummary)
+                guard !Task.isCancelled else { return }
+                guard !concurrentPlan, ws.selected == current.id else { break }
+                if ws.buildStarted == runStart {
+                    if let projection { applyActivityProjection(projection) }
+                    let startedNewRun = pendingRunStart != nil && pendingRunStart == runStart
+                    if startedNewRun {
+                        // Reset only for a run that actually started while this view was open.
+                        pendingRunStart = nil
+                        showEarlierActivity = false
+                        activityWindow.latest()
+                        followLatest = true
+                    }
+                    if shouldScroll || startedNewRun { requestActivityScroll() }
+                }
+                updateImmediately = false
+            }
+            if !Task.isCancelled { activityRefreshTask = nil }
         }
     }
 
@@ -229,10 +250,11 @@ struct BuildInspector: View {
         if !showActivitySearch && followLatest && !userScrolling { activityScrollRequest += 1 }
     }
 
-    /// Flush pending presentation work when the current turn ends or the inspector closes.
+    /// Discard pending presentation work when the inspector or activity context changes.
     private func cancelActivityRefresh() {
         activityRefreshTask?.cancel()
         activityRefreshTask = nil
+        activityRefreshPending = false
     }
 
     /// Both an initial pass and a duration-driven continuation are active improvement stages.
@@ -360,33 +382,27 @@ struct BuildInspector: View {
             }
             .onChange(of: project.events) { _, _ in
                 // The search snapshot stays fixed, while the header continues to describe the live run.
-                guard !concurrentPlan else { return }
-                if developmentActive {
-                    scheduleActivityRefresh()
-                } else {
-                    cancelActivityRefresh()
-                    updateLastFailure()
-                    requestActivityScroll()
-                }
+                scheduleActivityRefresh()
             }
             .onChange(of: project.buildSummary) { _, _ in
-                guard !concurrentPlan else { return }
-                updateLastFailure()
-                requestActivityScroll()
+                scheduleActivityRefresh(immediate: true)
             }
             .onChange(of: developmentActive) { _, _ in
                 cancelActivityRefresh()
-                guard !concurrentPlan else { return }
-                updateLastFailure()
-                requestActivityScroll()
+                scheduleActivityRefresh(immediate: true)
+            }
+            .onChange(of: ws.buildStarted) { _, started in
+                guard started != nil else { return }
+                pendingRunStart = started
+                cancelActivityRefresh()
+                scheduleActivityRefresh(immediate: true)
             }
             .onChange(of: concurrentPlan) { _, paused in
                 cancelActivityRefresh()
                 if !paused {
                     activityWindow.latest()
                     followLatest = true
-                    updateLastFailure()
-                    requestActivityScroll()
+                    scheduleActivityRefresh(immediate: true)
                 }
             }
             .onDisappear { cancelActivityRefresh() }
@@ -854,13 +870,7 @@ struct BuildInspector: View {
                         .accessibilityLabel("Find in build activity")
                         .keyboardShortcut("f", modifiers: [.command, .option])
                     if !followLatest || !atLatest || hasFinalSummary || concurrentPlan {
-                        Button {
-                            followLatest = true
-                            activityWindow.latest()
-                            requestActivityScroll()
-                            if hasFinalSummary { proxy.scrollTo("summary", anchor: .top) }
-                            else { proxy.scrollTo("latest", anchor: .bottom) }
-                        } label: {
+                        Button { jumpToLatestActivity(proxy) } label: {
                             Label(hasFinalSummary ? "Summary" : "Latest", systemImage: hasFinalSummary ? "doc.text" : "arrow.down.to.line")
                         }.buttonStyle(.borderless).font(.caption)
                     }
@@ -956,8 +966,7 @@ struct BuildInspector: View {
                     requestActivityScroll()
                 }
                 .onAppear {
-                    updateLastFailure()
-                    requestActivityScroll()
+                    scheduleActivityRefresh(immediate: true)
                 }
                 .onChange(of: activityScrollRequest) { _, _ in
                     guard followLatest && !userScrolling else { return }
@@ -1145,6 +1154,15 @@ struct BuildInspector: View {
             content().accessibilityElement(children: .ignore).accessibilityLabel(title).accessibilityValue("\(count)")
                 .help("No recorded \(title.lowercased())")
         }
+    }
+
+    /// Resume following from any activity page and reveal the latest status or final summary.
+    private func jumpToLatestActivity(_ proxy: ScrollViewProxy) {
+        followLatest = true
+        activityWindow.latest()
+        requestActivityScroll()
+        if hasFinalSummary { proxy.scrollTo("summary", anchor: .top) }
+        else { proxy.scrollTo("latest", anchor: .bottom) }
     }
 
     /// Move through bounded pages while keeping a shared activity row in view.

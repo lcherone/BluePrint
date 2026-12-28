@@ -450,7 +450,7 @@ struct BuildActivity {
 }
 
 /// Adjacent recorded inspection steps retain their original row offsets and complete available details.
-struct BuildActivityGroup: Identifiable, Equatable {
+struct BuildActivityGroup: Identifiable, Equatable, Sendable {
     let inspection: Bool
     var entries: [(offset: Int, element: String)]
     var id: Int { entries[0].offset }
@@ -563,9 +563,9 @@ enum BuildActivityDisplayRow: Identifiable {
 }
 
 /// Incrementally project a single saved history into visible groups and failure navigation.
-struct BuildActivityFeed {
+struct BuildActivityFeed: Sendable {
     /// Offset-independent classifications survive retention shifts without reparsing command output.
-    private struct Record {
+    private struct Record: Sendable {
         let inspection: Bool
         let evidence: BuildRunEvidence
 
@@ -593,8 +593,26 @@ struct BuildActivityFeed {
 
     /// Rebuild when history was replaced or its omitted summary changed; report invalidated event offsets.
     @discardableResult mutating func refresh(_ events: [String], excludingSummary summary: String?) -> Bool {
+        rebuild(events, excludingSummary: summary, shouldStop: { false }) ?? false
+    }
+
+    /// Prepare a complete, cancellable replacement from a value snapshot away from the main actor.
+    func projected(_ events: [String], excludingSummary summary: String?) async -> (feed: Self, offsetsChanged: Bool)? {
+        guard !Task.isCancelled else { return nil }
+        let worker = Task.detached(priority: .userInitiated) { () -> (feed: Self, offsetsChanged: Bool)? in
+            var feed = self
+            guard let offsetsChanged = feed.rebuild(events, excludingSummary: summary, shouldStop: { Task.isCancelled }),
+                  !Task.isCancelled else { return nil }
+            return (feed, offsetsChanged)
+        }
+        return await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
+    }
+
+    /// Classify records and recompute offsets against one consistent saved history.
+    private mutating func rebuild(_ events: [String], excludingSummary summary: String?, shouldStop: () -> Bool) -> Bool? {
+        guard !shouldStop() else { return nil }
         let excluded = summary.flatMap { events.lastIndex(of: $0) }
-        guard events != source || excluded != omittedSummaryOffset else { return false }
+        guard events != source || excluded != omittedSummaryOffset else { return nil }
         let existingOffsetsMatch = events.prefix(source.count).elementsEqual(source)
         let appendOnly = excluded == omittedSummaryOffset && existingOffsetsMatch
         if !appendOnly {
@@ -609,6 +627,7 @@ struct BuildActivityFeed {
         let start = appendOnly ? source.count : 0
         let evidenceStart = events[start..<events.count].lastIndex(where: Self.isRunBoundary) ?? start
         for index in start..<events.count {
+            if shouldStop() { return nil }
             let event = events[index]
             if Self.isRunBoundary(event) {
                 lastFailureOffset = nil
@@ -693,7 +712,7 @@ struct BuildActivitySearchMatch: Identifiable {
 }
 
 /// Summarize recorded outcomes since the latest explicit request. Counts are events, not unique files or productive time.
-struct BuildRunEvidence {
+struct BuildRunEvidence: Sendable {
     private(set) var changeRecords = 0
     private(set) var completedCommands = 0
     private(set) var completedChecks = 0

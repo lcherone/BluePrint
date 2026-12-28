@@ -14,6 +14,7 @@ import Network
             checkDesignSelection()
             checkBuildActivity()
             checkBuildActivityFeed()
+            await checkBackgroundActivityProjection()
         checkBuildCompletionReport()
             checkSnapshotPaths()
             try await checkSnapshotTimeout()
@@ -463,6 +464,39 @@ import Network
                          rollingFeed.evidence.namedPaths == fresh.evidence.namedPaths)
         }
         print("Verified activity feed append, summary omission, history replacement, recovered row identities and scoped run evidence")
+    }
+
+    /// Preserve offset-sensitive results across worker refreshes and discard canceled snapshots.
+    @MainActor private static func checkBackgroundActivityProjection() async {
+        let command = "Command · completed\nls"
+        let failure = "Command · failed\n./scripts/test.sh"
+        let boundary = "Build requested · revision fixture"
+        let initial = [boundary, command, command, failure]
+        let empty = BuildActivityFeed()
+        let first = await empty.projected(initial, excludingSummary: nil)
+        precondition(first?.offsetsChanged == false && first?.feed.lastFailureOffset == 3)
+        precondition(empty.groups.isEmpty, "A worker refresh must leave the published snapshot untouched")
+        let previous = first!.feed
+
+        let appended = initial + ["Build requested · revision next", command, "Exact final report"]
+        let next = await previous.projected(appended, excludingSummary: appended.last)
+        precondition(next?.offsetsChanged == false && next?.feed.currentRunStartOffset == 4)
+        precondition(next?.feed.currentGroups.flatMap(\.entries).map(\.offset) == [4, 5])
+
+        let retained = Array(appended.dropFirst(2)) + [failure]
+        let rolled = await next!.feed.projected(retained, excludingSummary: appended.last)
+        precondition(rolled?.offsetsChanged == true && rolled?.feed.lastFailureOffset == retained.count - 1)
+        var fresh = BuildActivityFeed()
+        fresh.refresh(retained, excludingSummary: appended.last)
+        precondition(rolled?.feed.groups == fresh.groups && rolled?.feed.evidence.completedCommands == fresh.evidence.completedCommands)
+
+        let unchanged = await rolled!.feed.projected(retained, excludingSummary: appended.last)
+        precondition(unchanged == nil)
+        let canceled = Task { await previous.projected(appended, excludingSummary: nil) }
+        canceled.cancel()
+        let canceledResult = await canceled.value
+        precondition(canceledResult == nil)
+        print("Verified background activity snapshots, rolling retention offsets, no-op updates and cancellation")
     }
 
     /// Completion reports preserve saved terminal status even when no agent message was returned.
