@@ -688,8 +688,11 @@ private struct ImprovementRunOverview: View {
     @Environment(Workspace.self) private var ws
     let onDiscuss: (ImprovementWorkItem) -> Void
     let onOpenAgents: () -> Void
+    let onReviewPreparedTask: (UUID) -> Void
     @State private var showChecklist = false
     @State private var showSuggestions = false
+    @State private var preparedTaskToReview: UUID?
+    @State private var featuredSuggestionID: UUID?
 
     var body: some View {
         let allItems = ws.project?.improvementWorkItems ?? []
@@ -707,7 +710,10 @@ private struct ImprovementRunOverview: View {
                     Text(active?.title ?? (ws.building || ws.startingBuild ? "Development" : "Improvements")).font(.caption.weight(.semibold)).lineLimit(1)
                     Spacer(minLength: 4)
                     if hasSuggestionHistory {
-                        Button { showSuggestions = true } label: {
+                        Button {
+                            featuredSuggestionID = nil
+                            showSuggestions = true
+                        } label: {
                             Label(ImprovementWorkItem.recommendationCountLabel(suggestions.count), systemImage: "lightbulb")
                                 .font(.caption.weight(.medium))
                         }.buttonStyle(.bordered)
@@ -751,7 +757,10 @@ private struct ImprovementRunOverview: View {
                     }
                 }
                 if let next = suggestions.first {
-                    Button { showSuggestions = true } label: {
+                    Button {
+                        featuredSuggestionID = next.id
+                        showSuggestions = true
+                    } label: {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Image(systemName: "lightbulb").foregroundStyle(BlueprintForm.focus)
                             Text("Suggested next").font(.caption.weight(.medium)).foregroundStyle(BlueprintForm.secondaryText)
@@ -759,6 +768,7 @@ private struct ImprovementRunOverview: View {
                             Spacer(minLength: 0)
                             Image(systemName: "chevron.right").font(.caption2)
                         }.font(.caption).foregroundStyle(.primary)
+                            .contentShape(Rectangle())
                     }.buttonStyle(.plain)
                         .help(next.suggestion?.reason ?? "Review the recommendation")
                         .accessibilityLabel("Suggested next step: \(next.title)")
@@ -794,10 +804,20 @@ private struct ImprovementRunOverview: View {
                 .sheet(isPresented: $showChecklist) {
                     ImprovementChecklistView(onDiscuss: onDiscuss).environment(ws)
                 }
-                .sheet(isPresented: $showSuggestions) {
-                    NextStepSuggestionsView(onDiscuss: onDiscuss).environment(ws)
+                .sheet(isPresented: $showSuggestions, onDismiss: reviewPreparedTask) {
+                    NextStepSuggestionsView(featuredSuggestionID: featuredSuggestionID, onDiscuss: onDiscuss, onReviewPreparedTask: { id in
+                        preparedTaskToReview = id
+                        showSuggestions = false
+                    }).environment(ws)
                 }
         }
+    }
+
+    /// Hand off to the existing queue once the recommendation sheet has closed.
+    private func reviewPreparedTask() {
+        guard let id = preparedTaskToReview else { return }
+        preparedTaskToReview = nil
+        onReviewPreparedTask(id)
     }
 }
 
@@ -810,9 +830,16 @@ private struct PreparedDevelopmentTaskCard: View {
         case composer, conversation, queue
     }
 
-    @State private var showFullBrief = false
+    @State private var showFullBrief: Bool
     @State private var fullBriefHeight: CGFloat = 150
-    var placement: Placement = .composer
+    let placement: Placement
+
+    /// Keep the preview compact unless the user opened this draft specifically to review it.
+    init(task: PreparedDevelopmentTask, placement: Placement = .composer, showsFullBrief: Bool = false) {
+        self.task = task
+        self.placement = placement
+        _showFullBrief = State(initialValue: showsFullBrief)
+    }
 
     var body: some View {
         let compact = placement != .composer
@@ -911,10 +938,13 @@ private struct DevelopmentQueueView: View {
     @State private var removing: QueuedDevelopmentTask?
     @State private var queueContentHeight: CGFloat?
     let onReviewHistory: () -> Void
+    var preparedTaskID: UUID? = nil
 
     var body: some View {
         let tasks = ws.project?.developmentQueue ?? []
         let drafts = ws.project?.preparedTasks ?? []
+        let selectedDraft = drafts.first { $0.id == preparedTaskID }
+        let otherDrafts = drafts.filter { $0.id != preparedTaskID }
 
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top) {
@@ -941,6 +971,16 @@ private struct DevelopmentQueueView: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
+                        if let selectedDraft {
+                            PreparedDevelopmentTaskCard(task: selectedDraft, placement: .queue, showsFullBrief: true)
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .strokeBorder(BlueprintForm.focus, lineWidth: 2)
+                                        .allowsHitTesting(false)
+                                        .accessibilityHidden(true)
+                                }
+                                .id(selectedDraft.id)
+                        }
                         ForEach(Array(tasks.enumerated()), id: \.element.id) { offset, task in
                             QueuedTaskRow(task: task, offset: offset,
                                           canMoveUp: offset > 0 && tasks[offset - 1].dispatching != true,
@@ -951,14 +991,14 @@ private struct DevelopmentQueueView: View {
                                               else { ws.removeQueuedTask(task.id) }
                                           })
                         }
-                        if !drafts.isEmpty {
+                        if !otherDrafts.isEmpty {
                             if !tasks.isEmpty { Divider().padding(.vertical, 4) }
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("Awaiting your approval").font(.headline)
                                 Text("Review a prepared task before it joins the queue or starts development.")
                                     .font(.caption).foregroundStyle(BlueprintForm.secondaryText)
                             }
-                            ForEach(drafts) { task in PreparedDevelopmentTaskCard(task: task, placement: .queue).id(task.id) }
+                            ForEach(otherDrafts) { task in PreparedDevelopmentTaskCard(task: task, placement: .queue).id(task.id) }
                         }
                     }.padding(2)
                         .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { queueContentHeight = $0 }
@@ -1298,6 +1338,7 @@ private struct ConversationPane: View {
     @State private var streamingMessageID = UUID()
     @State private var showIdeaImport = false
     @State private var showDevelopmentQueue = false
+    @State private var developmentQueueDraftID: UUID?
     @State private var readingMessage: Message?
     @State private var readingQuery: String?
     @FocusState private var searchFocused: Bool
@@ -1326,7 +1367,7 @@ private struct ConversationPane: View {
                     }, onOpenAgents: {
                         inspector = true
                         ws.tab = "Build"
-                    })
+                    }, onReviewPreparedTask: { openDevelopmentQueue(preparedTaskID: $0) })
                 }
                 if showConversationSearch { conversationSearchBar(project) }
                 if project.isIdea && project.messages.isEmpty && !ws.planning && !ws.startingPlan && !ws.imageGenerating {
@@ -1636,6 +1677,15 @@ private struct ConversationPane: View {
         composerFocus.wrappedValue = true
     }
 
+    /// Open the existing queue at the exact draft without approving it.
+    private func openDevelopmentQueue(preparedTaskID: UUID? = nil) {
+        if let preparedTaskID,
+           ws.project?.preparedTasks.contains(where: { $0.id == preparedTaskID }) != true { return }
+        developmentQueueDraftID = preparedTaskID
+        ws.setBlockingDialog("developmentQueue", presented: true)
+        showDevelopmentQueue = true
+    }
+
     /// Keep planning and the active development session distinct even when the context pane is hidden.
     private var conversationHeader: some View {
         HStack(alignment: .center, spacing: 10) {
@@ -1656,10 +1706,7 @@ private struct ConversationPane: View {
                 let count = project.developmentQueue?.count ?? 0
                 let drafts = project.preparedTasks.count
                 let paused = count > 0 && project.developmentQueuePaused == true
-                Button {
-                    ws.setBlockingDialog("developmentQueue", presented: true)
-                    showDevelopmentQueue = true
-                } label: {
+                Button { openDevelopmentQueue() } label: {
                     ViewThatFits(in: .horizontal) {
                         Label("Queue · \(count)" + (drafts > 0 ? " · \(drafts) \(drafts == 1 ? "draft" : "drafts")" : ""),
                               systemImage: paused ? "pause.circle" : "list.number")
@@ -1679,7 +1726,7 @@ private struct ConversationPane: View {
                         DevelopmentQueueView(onReviewHistory: {
                             ws.tab = "Build"
                             inspector = true
-                        }).environment(ws)
+                        }, preparedTaskID: developmentQueueDraftID).environment(ws)
                     }
             }
             if ws.project?.messages.isEmpty == false {

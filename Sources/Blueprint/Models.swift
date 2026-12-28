@@ -332,13 +332,18 @@ struct ImprovementWorkItem: Codable, Identifiable, Equatable {
         return result
     }
 
-    /// Put high-impact actionable recommendations first, retaining discovery order for ties.
-    static func recommendations(_ items: [Self]) -> [Self] {
+    /// Rank recommendations by priority, elevating only the selected suggestion for its review.
+    static func recommendations(_ items: [Self], featuring featuredID: UUID? = nil) -> [Self] {
         let rank: [Priority: Int] = [.high: 0, .normal: 1, .low: 2]
-        return items.enumerated().filter { $0.element.status == .suggested && $0.element.suggestion != nil }.sorted { left, right in
+        var ranked = items.enumerated().filter { $0.element.status == .suggested && $0.element.suggestion != nil }.sorted { left, right in
             let l = rank[left.element.effectivePriority] ?? 1, r = rank[right.element.effectivePriority] ?? 1
             return l == r ? left.offset < right.offset : l < r
         }.map(\.element)
+        if let featuredID, let index = ranked.firstIndex(where: { $0.id == featuredID }), index > 0 {
+            let featured = ranked.remove(at: index)
+            ranked.insert(featured, at: 0)
+        }
+        return ranked
     }
 
     /// Compute just the visible count and best next step for the frequently updated chat overview.
@@ -2008,14 +2013,21 @@ enum BuildHistory {
 
 /// Retain actionable activity diagnostics without leaking commonly printed credential values.
 enum ActivityText {
+    private static let tokenName = #"access_token|refresh_token|api_key|apikey"#
+    private static let credentialMarker = try? NSRegularExpression(
+        pattern: #"(?i)bearer|(?-i:sk-)|(?:\#(tokenName))"#
+    )
     private static let patterns = [
         #"(?i)\bbearer\s+[a-z0-9._~+/=-]{16,}"#,
         #"sk-[a-zA-Z0-9_-]{15,}"#,
-        #"(?i)\b(?:[a-z0-9_]*_)?(?:access_token|refresh_token|api_key|apikey)\b["']?\s*[:=]\s*["']?[^"'\s,;}\]]+"#
+        #"(?i)\b(?:[a-z0-9_]*_)?(?:\#(tokenName))\b["']?\s*[:=]\s*["']?[^"'\s,;}\]]+"#
     ].compactMap { try? NSRegularExpression(pattern: $0) }
 
     static func redacted(_ text: String) -> String {
-        patterns.reduce(text) { value, pattern in
+        // Use the same case folding as the full expressions, including for non-ASCII text.
+        if let credentialMarker,
+           credentialMarker.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) == nil { return text }
+        return patterns.reduce(text) { value, pattern in
             pattern.stringByReplacingMatches(in: value, range: NSRange(value.startIndex..., in: value), withTemplate: "[redacted]")
         }
     }

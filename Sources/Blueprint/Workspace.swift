@@ -191,7 +191,13 @@ import Combine
     var stream = ""
     private(set) var planPreviewTruncated = false
     var buildStream = ""
-    private(set) var commandOutput = ""
+    private(set) var commandOutput = "" {
+        didSet {
+            let available = !commandOutput.isEmpty
+            if hasCommandOutput != available { hasCommandOutput = available }
+        }
+    }
+    private(set) var hasCommandOutput = false
     var currentActivity = ""
     private(set) var specialists: [SpecialistActivity] = []
     private(set) var latestDevelopmentUpdate = ""

@@ -110,6 +110,13 @@ func testSuggestedNextSteps() throws {
     precondition((try? ImprovementWorkItem.resolveRecommendation(duplicate.title, request: "Implement New export feature", items: [duplicate])) == nil)
     let preview = ImprovementWorkItem.recommendationPreview(items)
     precondition(preview.count == 3 && preview.first?.title == "New export feature")
+    let ranked = ImprovementWorkItem.recommendations(items)
+    let featured = ImprovementWorkItem.recommendations(items, featuring: ranked[2].id)
+    precondition(featured.map(\.id) == [ranked[2].id, ranked[0].id, ranked[1].id])
+    var closed = ranked[2]
+    closed.status = .dismissed
+    precondition(ImprovementWorkItem.recommendations(Array(ranked.prefix(2)) + [closed], featuring: closed.id) == Array(ranked.prefix(2)))
+    precondition(ImprovementWorkItem.recommendations(items, featuring: UUID()) == ranked)
     precondition(ImprovementWorkItem.recommendationCountLabel(0) == "Next steps")
     precondition(ImprovementWorkItem.recommendationCountLabel(1) == "1 next step")
     precondition(ImprovementWorkItem.recommendationCountLabel(3) == "3 next steps")
@@ -764,6 +771,13 @@ func testHistoryMerge() {
     precondition(ActivityText.agentNarrative("Example: " + directive) == "Example: " + directive)
     let diagnostic = ActivityText.redacted(#"Authorization: Bearer abcdefghijklmnopqrstuvwxyz "api_key": "privatekey123456789" OPENAI_API_KEY=sk-1234567890123456789"#)
     precondition(!diagnostic.contains("abcdefghijklmnopqrstuvwxyz") && !diagnostic.contains("privatekey123456789") && !diagnostic.contains("sk-123"))
+    let ordinary = String(repeating: "Checked example.swift: no issues 🚀\n", count: 250)
+    precondition(ActivityText.redacted(ordinary) == ordinary)
+    precondition(ActivityText.redacted("BEARER abcdefghijklmnopqrstuvwxyz") == "[redacted]")
+    precondition(ActivityText.redacted("sk-1234567890123456789") == "[redacted]")
+    precondition(ActivityText.redacted(ordinary + "APP_API_KEY=synthetic-value") == ordinary + "[redacted]")
+    precondition(ActivityText.redacted("acceſſ_token: synthetic-value") == "[redacted]")
+    precondition(ActivityText.redacted("Bearer unavailable; api_key documentation") == "Bearer unavailable; api_key documentation")
     let protected = ActivityText.redacted("a [redacted] private-token", protecting: ["a", "private-token"])
     precondition(protected == "[redacted] [redacted] [redacted]")
     precondition(ActivityText.redacted(protected, protecting: ["a", "private-token"]) == protected,

@@ -210,7 +210,7 @@ struct BuildInspector: View {
 
     /// Keep one projection in flight, then catch up with the newest saved activity if it changed during the work.
     private func scheduleActivityRefresh(immediate: Bool = false) {
-        guard !concurrentPlan else { return }
+        guard !concurrentPlan, !userScrolling else { return }
         activityRefreshPending = true
         guard activityRefreshTask == nil else { return }
         activityRefreshTask = Task { @MainActor in
@@ -922,17 +922,9 @@ struct BuildInspector: View {
                                     Text(ws.buildStream).font(.callout).lineSpacing(3)
                                 }.padding(.vertical, 9)
                             }
-                            if !ws.commandOutput.isEmpty {
+                            if ws.hasCommandOutput {
                                 DisclosureGroup("Live command output", isExpanded: $liveOutputExpanded) {
-                                    ScrollView([.horizontal, .vertical]) {
-                                        Text(ws.commandOutput).font(.system(.caption, design: .monospaced))
-                                            .fixedSize(horizontal: true, vertical: true).padding(8)
-                                    }.defaultScrollAnchor(.bottomLeading).frame(height: 140)
-                                        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
-                                    Text("Recent output. Completed command details appear in activity history.")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                    BlueprintCopyButton(title: "Copy live command output", text: ws.commandOutput)
-                                        .font(.caption).buttonStyle(.borderless)
+                                    if liveOutputExpanded { LiveBuildCommandOutput() }
                                 }.font(.callout).padding(.vertical, 8)
                                     .onChange(of: liveOutputExpanded) { _, expanded in
                                         if expanded { followLatest = false }
@@ -951,7 +943,15 @@ struct BuildInspector: View {
                     if userScrolling && phase == .idle {
                         followLatest = atLatest && BlueprintScrollFollow.nearEnd(context.geometry)
                     }
-                    userScrolling = phase == .tracking || phase == .interacting || phase == .decelerating
+                    let scrolling = phase == .tracking || phase == .interacting || phase == .decelerating
+                    guard userScrolling != scrolling else { return }
+                    userScrolling = scrolling
+                    if scrolling {
+                        // Keep the displayed rows steady through the gesture and its momentum.
+                        cancelActivityRefresh()
+                    } else {
+                        scheduleActivityRefresh(immediate: true)
+                    }
                 }
                 .onChange(of: followLatest) { _, value in
                     if value { activityWindow.latest() }
@@ -968,12 +968,13 @@ struct BuildInspector: View {
                 .onAppear {
                     scheduleActivityRefresh(immediate: true)
                 }
+                .onDisappear { userScrolling = false }
                 .onChange(of: activityScrollRequest) { _, _ in
                     guard followLatest && !userScrolling else { return }
                     if hasFinalSummary { proxy.scrollTo("summary", anchor: .top) }
                     else { proxy.scrollTo("latest", anchor: .bottom) }
                 }
-                .onChange(of: !ws.commandOutput.isEmpty) { _, available in
+                .onChange(of: ws.hasCommandOutput) { _, available in
                     if !available { liveOutputExpanded = false }
                 }
             }
@@ -1544,6 +1545,24 @@ private struct BuildActivitySearchView: View {
     }
 }
 
+/// Observe the streaming preview only inside the expanded output disclosure.
+private struct LiveBuildCommandOutput: View {
+    @Environment(Workspace.self) private var ws
+
+    var body: some View {
+        let output = ws.commandOutput
+        ScrollView([.horizontal, .vertical]) {
+            Text(output).font(.system(.caption, design: .monospaced))
+                .fixedSize(horizontal: true, vertical: true).padding(8)
+        }.defaultScrollAnchor(.bottomLeading).frame(height: 140)
+            .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+        Text("Recent output. Completed command details appear in activity history.")
+            .font(.caption).foregroundStyle(.secondary)
+        BlueprintCopyButton(title: "Copy live command output", text: output)
+            .font(.caption).buttonStyle(.borderless)
+    }
+}
+
 /// Keep diagnostic output collapsed and bounded, including long commands and source listings.
 private struct BuildActivityRow: View, Equatable {
     let raw: String
@@ -1864,7 +1883,9 @@ struct NextStepSuggestionsView: View {
     @State private var noteItem: ImprovementWorkItem?
     @State private var noteText = ""
     @State private var sourceReport: Message?
+    let featuredSuggestionID: UUID?
     let onDiscuss: (ImprovementWorkItem) -> Void
+    let onReviewPreparedTask: (UUID) -> Void
 
     private var allItems: [ImprovementWorkItem] {
         (ws.project?.improvementWorkItems ?? []).filter { $0.suggestion != nil }
@@ -1872,7 +1893,7 @@ struct NextStepSuggestionsView: View {
 
     private var items: [ImprovementWorkItem] {
         switch filter {
-        case "Suggested": return ImprovementWorkItem.recommendations(allItems)
+        case "Suggested": return ImprovementWorkItem.recommendations(allItems, featuring: featuredSuggestionID)
         case "Checklist": return ImprovementWorkItem.ordered(allItems.filter(\.isChecklistItem))
         case "Dismissed": return allItems.filter { $0.status == .dismissed }
         default: return ImprovementWorkItem.recommendations(allItems) + allItems.filter { $0.status != .suggested }
@@ -1890,8 +1911,9 @@ struct NextStepSuggestionsView: View {
         return VStack(alignment: .leading, spacing: 13) {
             HStack {
                 Text("Suggested next steps").font(.title2.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             Text("Discuss a finding, add it to the improvement checklist or prepare a specific task for approval.")
                 .font(.callout).foregroundStyle(.secondary)
@@ -1981,6 +2003,7 @@ struct NextStepSuggestionsView: View {
                         .accessibilityLabel("Completed")
                 }
                 Text(item.title).font(.body.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 8)
                 if item.canEditRecommendationPriority {
                     Menu(item.effectivePriority.rawValue.capitalized + " priority") {
@@ -1988,6 +2011,7 @@ struct NextStepSuggestionsView: View {
                             Button(priority.rawValue.capitalized) { ws.setImprovementPriority(item.id, priority: priority) }
                         }
                     }.menuStyle(.borderlessButton).font(.caption).fixedSize().disabled(decisionsUnavailable)
+                        .accessibilityLabel("\(item.effectivePriority.rawValue.capitalized) priority: \(item.title)")
                 } else {
                     Text(item.effectivePriority.rawValue.capitalized + " priority")
                         .font(.caption.weight(.medium)).foregroundStyle(.primary).fixedSize()
@@ -2019,6 +2043,7 @@ struct NextStepSuggestionsView: View {
                     noteText = item.userNotes ?? ""
                     noteItem = item
                 }.buttonStyle(.borderless).font(.caption).foregroundStyle(BlueprintForm.focus).disabled(decisionsUnavailable)
+                    .accessibilityLabel((item.userNotes == nil ? "Add note for " : "Edit note for ") + item.title)
             }.font(.caption2).foregroundStyle(.secondary)
                 .help("Source development turns: " + suggestion.sourceTurns.joined(separator: ", "))
             if let source = ws.project?.messages.last(where: { message in
@@ -2027,31 +2052,45 @@ struct NextStepSuggestionsView: View {
                 Button { sourceReport = source } label: {
                     Label("View source report", systemImage: "doc.text")
                 }.buttonStyle(.borderless).font(.caption.weight(.medium)).foregroundStyle(BlueprintForm.focus)
+                    .accessibilityLabel("View source report for \(item.title)")
             }
             HStack(spacing: 14) {
                 if item.status == .dismissed {
                     Button("Reopen") {
                         if ws.setSuggestionDismissed(item.id, dismissed: false) { filter = "Suggested" }
                     }.disabled(decisionsUnavailable || ws.startingBuild)
+                        .accessibilityLabel("Reopen \(item.title)")
                 } else {
                     Button("Discuss") { dismiss(); onDiscuss(item) }.disabled(hasDraft)
+                        .accessibilityLabel("Discuss \(item.title)")
                         .help("Continue discussing this recommendation in the main conversation")
                     if item.status == .completed {
                         Button("Reopen") { ws.setSuggestionDismissed(item.id, dismissed: false) }
                             .disabled(decisionsUnavailable || ws.startingBuild)
+                            .accessibilityLabel("Reopen \(item.title)")
                     }
                     if item.status == .suggested {
                         Button("Add to checklist") { if ws.queueSuggestion(item.id) { filter = "Checklist" } }
                             .disabled(decisionsUnavailable || developmentReserved)
+                            .accessibilityLabel("Add \(item.title) to checklist")
                             .help("Add this finding to the improvement checklist; items requiring task review still require approval")
                     }
                     if [.suggested, .pending, .blocked].contains(item.status) {
-                        Button("Prepare task") { if ws.prepareSuggestion(item.id) { dismiss() } }
-                            .disabled(taskReviewUnavailable || developmentStatus != nil)
-                            .help("Prepare a task card in chat for explicit Run or Queue task approval")
+                        if developmentStatus == .prepared,
+                           let task = ws.project?.preparedTasks.first(where: { $0.workItemID == item.id }) {
+                            Button("Review prepared task") { onReviewPreparedTask(task.id) }
+                                .accessibilityLabel("Review prepared task: \(item.title)")
+                                .help("Open this draft in the development queue for review")
+                        } else {
+                            Button("Prepare task") { if ws.prepareSuggestion(item.id) { dismiss() } }
+                                .disabled(taskReviewUnavailable || developmentStatus != nil)
+                                .accessibilityLabel("Prepare task for \(item.title)")
+                                .help("Prepare a task card in chat for explicit Run or Queue task approval")
+                        }
                         Spacer(minLength: 0)
                         Button("Dismiss") { ws.setSuggestionDismissed(item.id, dismissed: true) }
                             .foregroundStyle(.secondary).disabled(decisionsUnavailable || ws.startingBuild || developmentReserved)
+                            .accessibilityLabel("Dismiss \(item.title)")
                             .help(developmentStatus == .prepared ? "Dismiss this recommendation and remove its unapproved task draft." : "Keep this recommendation in dismissed history.")
                     }
                 }
