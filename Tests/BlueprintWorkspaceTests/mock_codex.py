@@ -65,6 +65,25 @@ def held_allowance(identifier, result):
     release.unlink()
     reply(identifier, result)
 
+def held_recommendation_plan(thread, turn):
+    """Hold terminal notification after the plan callback has been accepted."""
+    release = folder / "release-recommendation-plan"
+    (folder / "accepted-recommendation-plan").touch()
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not release.exists():
+        time.sleep(.02)
+    if turn["status"] == "inProgress":
+        plan_summary(thread, turn, "Mock held recommendation plan completed.")
+
+def held_development_thread(identifier, result):
+    """Allow the fixture to edit the workbook while the writer starts."""
+    release = folder / "release-development-thread"
+    (folder / "captured-development-thread").touch()
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not release.exists():
+        time.sleep(.02)
+    reply(identifier, result)
+
 def event(method, params):
     send({"method": method, "params": params})
 
@@ -185,9 +204,41 @@ def approval_wait(thread, turn):
             return
         choice = marker.read_text().strip()
         marker.unlink()
+        if choice == "update-progress":
+            event("turn/plan/updated", {"threadId": thread, "turnId": turn["id"],
+                "plan": [{"step": "Check progress observation", "status": "inProgress"}]})
+            threading.Thread(target=approval_wait, args=(thread, turn), daemon=True).start()
+            return
         if choice in ("checkpoint-first", "checkpoint-second"):
             event_item(thread, turn, {"type": "commandExecution", "id": choice,
                 "status": "completed", "command": f"verify fixture {choice}", "exitCode": 0})
+            threading.Thread(target=approval_wait, args=(thread, turn), daemon=True).start()
+            return
+        if choice == "status-long-complete":
+            event_item(thread, turn, {"type": "commandExecution", "id": "status-long", "status": "completed",
+                "command": "swift test", "exitCode": 0, "aggregatedOutput": "Final fixture command output."})
+            threading.Thread(target=approval_wait, args=(thread, turn), daemon=True).start()
+            return
+        if choice in ("status-burst", "status-long", "status-approval"):
+            command = "git status" if choice == "status-approval" else "swift test"
+            item = {"type": "commandExecution", "id": choice, "status": "inProgress", "command": command}
+            event("item/started", {"threadId": thread, "turnId": turn["id"], "item": item})
+            if choice != "status-approval":
+                event("item/commandExecution/outputDelta", {"threadId": thread, "turnId": turn["id"],
+                    "itemId": choice, "delta": "Fixture command output."})
+            if choice == "status-burst":
+                for delta in ("\nAPI_", "KEY=synthetic-disposable-output"):
+                    event("item/commandExecution/outputDelta", {"threadId": thread, "turnId": turn["id"],
+                        "itemId": choice, "delta": delta})
+                event_item(thread, turn, {**item, "status": "completed", "exitCode": 0})
+            if choice == "status-approval":
+                request_approval(thread, turn, "approval")
+            else:
+                threading.Thread(target=approval_wait, args=(thread, turn), daemon=True).start()
+            return
+        if choice in ("milestone-first", "milestone-repeat"):
+            event_item(thread, turn, {"type": "agentMessage", "id": choice,
+                "text": "Fixture milestone\nAPI_KEY=synthetic-disposable-value"})
             threading.Thread(target=approval_wait, args=(thread, turn), daemon=True).start()
             return
         if choice in ("complete", "fail"):
@@ -258,7 +309,9 @@ for line in sys.stdin:
                 continue
             if any(value[1] is turn and value[2] not in ("stale-tool", "stale-queue") for value in pending.values()):
                 continue
-            if kind in ("tool", "queue", "development-history", "task-queue", "prepare-task", "discovery") or kind.startswith("idea-"):
+            if kind == "prepare-task" and result.get("success") and (folder / "hold-recommendation-plan").exists():
+                threading.Thread(target=held_recommendation_plan, args=(thread, turn), daemon=True).start()
+            elif kind in ("tool", "queue", "development-history", "task-queue", "prepare-task", "discovery") or kind.startswith("idea-"):
                 plan_summary(thread, turn, "Mock planning tool response observed.")
             else:
                 event_item(thread, turn, {"type": "agentMessage", "id": "fixture-result-" + turn["id"],
@@ -330,12 +383,20 @@ for line in sys.stdin:
             if (folder / "account-change-during-thread").exists():
                 (folder / "account-change-during-thread").unlink()
                 event("account/updated", {})
+            if read_only and not params.get("config", {}).get("features.image_generation"):
+                (folder / "planning-thread-params.json").write_text(json.dumps(params))
             if not read_only:
                 (folder / "development-thread-params.json").write_text(json.dumps(params))
-            reply(identifier, {"model": params.get("model", "fixture-model"), "modelProvider": "openai", "runtimeWorkspaceRoots": params.get("runtimeWorkspaceRoots", []), "sandbox": {"type": "readOnly" if read_only else "workspaceWrite", "networkAccess": False, "writableRoots": []},
+            result = {"model": params.get("model", "fixture-model"), "modelProvider": "openai", "runtimeWorkspaceRoots": params.get("runtimeWorkspaceRoots", []), "sandbox": {"type": "readOnly" if read_only else "workspaceWrite", "networkAccess": False, "writableRoots": []},
                 "isolatedDynamicTools": bool(params.get("isolatedDynamicTools")), "approvalPolicy": params.get("approvalPolicy", "never"),
                 "approvalsReviewer": params.get("approvalsReviewer", "user"), "cwd": cwd,
-                "thread": {"id": thread, "cwd": cwd, "modelProvider": "openai", "environments": [], "ephemeral": bool(params.get("ephemeral"))}})
+                "thread": {"id": thread, "cwd": cwd, "modelProvider": "openai", "environments": [], "ephemeral": bool(params.get("ephemeral"))}}
+            hold = folder / "hold-development-thread"
+            if not read_only and hold.exists():
+                hold.unlink()
+                threading.Thread(target=held_development_thread, args=(identifier, result), daemon=True).start()
+            else:
+                reply(identifier, result)
         elif method == "config/read":
             reply(identifier, {"config": {}})
         elif method == "thread/list":
@@ -482,6 +543,17 @@ for line in sys.stdin:
                     conflict_tool(thread, turn, "conflict-first-page", limit=4)
                 elif "prepare exactly one scoped implementation plan" in text and threads.get(thread) == "readOnly":
                     reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    config = json.loads((folder / "planning-thread-params.json").read_text())
+                    instructions = config.get("developerInstructions", "")
+                    tools = {tool["name"]: tool for tool in config.get("dynamicTools", [])}
+                    plan_tool = tools.get("prepare_development_task", {})
+                    if ("even though the task is already queued" not in instructions
+                            or "Avoid preparing a duplicate" in instructions
+                            or "save_artifact" in tools or "queue_improvement" in tools
+                            or "recommendation" in plan_tool.get("inputSchema", {}).get("properties", {})
+                            or "creates no duplicate" not in instructions):
+                        plan_summary(thread, turn, "Already queued; declining to create a duplicate task.")
+                        continue
                     if (folder / "fail-recommendation-plan").exists():
                         plan_summary(thread, turn, "Could not prepare a recommendation plan.")
                         continue
@@ -584,7 +656,8 @@ for line in sys.stdin:
                 images = [item for item in params.get("input", []) if item.get("type") == "image"]
                 if images:
                     (folder / "build-image-input.json").write_text(json.dumps({"count": len(images),
-                        "validPNG": all(item.get("url", "").startswith("data:image/png;base64,iVBORw0KGgo") for item in images)}))
+                        "validPNG": all(item.get("url", "").startswith("data:image/png;base64,iVBORw0KGgo") for item in images),
+                        "urls": [item["url"] for item in images]}))
                 early = "mock early build" in text or "mock duplicate terminal routine" in text
                 if not early:
                     reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
@@ -781,7 +854,12 @@ for line in sys.stdin:
                     event_item(thread, turn, {"type": "agentMessage", "id": "fixture-delivery-" + turn["id"],
                         "text": "No implementation or verification was completed in this turn."})
                     complete(thread, turn, "completed")
-                elif "mock immediate build" in text or "build & install reviewfixture (local.blueprint.review-fixture)." in text or early:
+                elif "build & install reviewfixture (local.blueprint.review-fixture)." in text and (folder / "fail-build-install").exists():
+                    event_item(thread, turn, {"type": "commandExecution", "id": "fixture-build-failure-" + turn["id"],
+                        "status": "completed", "command": "mock workflow helper", "exitCode": 1})
+                    complete(thread, turn, "failed")
+                elif ("mock immediate build" in text or "build & install reviewfixture (local.blueprint.review-fixture)." in text
+                      or "build & install blueprint (local.blueprint.desktop)." in text or early):
                     event_item(thread, turn, {"type": "commandExecution", "id": "fixture-inspect-" + turn["id"],
                         "status": "completed", "command": "read fixture context", "exitCode": 0})
                     event_item(thread, turn, {"type": "mcpToolCall", "id": "fixture-tool-" + turn["id"], "server": "cua_repl", "tool": "js",

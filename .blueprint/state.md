@@ -2,9 +2,213 @@
 
 ## Build state
 
-Blueprint is a local SwiftUI and Rust application. [The current signed candidate](../dist/Blueprint.app) is version 0.5.4 build 9 dated 2026-12-28 15:16:23 UTC. The build and strict recursive signature verification passed. The installed application at `/Applications/Blueprint.app` still reported the earlier 14:54:13 UTC build. The candidate can be applied through Check for local Blueprint update.
+Blueprint is a local SwiftUI and Rust application. The current signed candidate is version 0.5.6 build 11 dated 2026-12-29 23:08:42 UTC, with source fingerprint `ad854e5ba6bef99b9635e60dadfc0f887a7624e3cfe3b96ae87e4ab56442186f`. The production build and strict recursive signature verification passed. Native recommendation checks used a separate disposable fixture. The user can review installation and relaunch through **Check for local Blueprint update**. [Signed candidate](../dist/Blueprint.app)
+
+The 22:54:41 UTC candidate passed the production build and strict recursive signature verification with source fingerprint `d05629b3e1e77f2d11120c118b88080e85df9913c53b3cd61622d48ff910990f`. That candidate was not launched.
+
+The preceding 22:48:08 UTC candidate passed the production build and strict recursive signature verification with source fingerprint `205c7a5cff7d057439def728f5e6a11ec789746f86cb923159a7f2e09c48acaf`. It opened a disposable application store in an isolated startup check. A visible window and mock relay handshake were unconfirmed at the eight-second deadline.
+
+The preceding 22:36:17 UTC candidate passed the production build and strict recursive signature verification with source fingerprint `d764712cf4295ac7f5f338256fbb8a5d5324472ee3e7c955dcbdcb919a6293fe`.
+
+The 2026-12-28 21:02:58 UTC candidate passed the production build and strict recursive signature verification with source fingerprint `da00aef5966d0135380ddd68963339b8e5571b087cc17360a59585fafa6876d5`. Recommendation rendering used a separate disposable native window fixture.
+
+The preceding 20:56:27 UTC candidate passed the production build and strict recursive signature verification with source fingerprint `cc28a532a8f7bfe8fa38162b312a3010d8fbedb57d0331b9d65506405481f90e`. The installed bundle on disk observed at `/Applications/Blueprint.app` was dated 20:25:52 UTC.
+
+The preceding 20:48:56 UTC candidate passed the production build and strict recursive signature verification with source fingerprint `45b42a567bbd815310a76903abf66d4426220e0737a9271a72428e3e6348950b`. That exact candidate launched and initialized the mock relay using disposable application data with network access disabled.
+
+The preceding 20:42:53 UTC candidate passed the production build and strict recursive signature verification with source fingerprint `7884d417ebef6623e8bfce2ffcf8ce1af74f8a1fe6f8c0950c8f35b74c69d202`. That exact candidate opened a native window and initialized the mock relay using disposable application data with network access disabled. The installed bundle observed during that build was dated 20:25:52 UTC.
+
+The preceding 20:30:40 UTC candidate passed the production build and strict recursive signature verification with source fingerprint `0c66e8ceabd97132c58d2735ed3367e691a6aaa68297becc8239a5c14531f727`. The installed bundle observed during that build was dated 20:25:52 UTC.
+
+The earlier 20:25:52 UTC candidate passed strict recursive signature verification with source fingerprint `9f0caa23572c475cb0128d826cb7440cca6f7b15e16c78564cf19c37659b4f32`, matching the 20:23:12 UTC candidate it superseded. The installed bundle observed during that earlier build was dated 19:22:15 UTC.
+
+### Recommendation review and approval (29 December 2026)
+
+- The chat overview says **1 next step** in both its visible count and accessibility name. Dismissed and completed records render static priority text. The model checks cover the zero, singular and plural labels.
+- Bulk approval counts eligible suggestions and preserves separately prepared drafts and already approved entries. The focused recommendation, queue and proposal scenarios passed, including mixed approvals, queue ordering and rejection of dismissal against a changed draft.
+- A recommendation opens the report that supplied the evidence shown in its row. The focused model checks passed for original and updated evidence, unchanged repeats, retained fallbacks and protected decisions.
+- Linked work shows its current queue or review state. **View in queue** selects the exact approved task by ID and preserves the existing queue order and approval.
+- The disposable native fixture used the recommendation SwiftUI views in 600 × 550 point light and 860 × 550 point dark windows. Matched screenshots showed the eligibility count and paused state. Final captures in both appearances showed readable static priority in Dismissed and a single status on the paused row. A mouse click opened review, arrow keys selected filters, and Escape closed the sheet in both appearances. Clicking **Approve all (1)** in the dark fixture added only the eligible recommendation, retained the exact saved draft, and left the queue paused.
+- Full Keyboard Access was off and the fixture lacked accessibility trust. Tab traversal, focus restoration, VoiceOver and end-to-end navigation to a deep queue entry remain open.
+
+### Live Build header and input responsiveness (29 December 2026)
+
+[Matched measurements and fixture procedure](evidence/2026-12-29-build-header-observation/README.md)
+
+The continuation added opt-in markers for feed appearance, accepted automatic scroll requests, and executed scrolls to the latest activity or final summary. The focused inspector suite passed. Comparing these markers with the first displayed frame remains open.
+
+- Token totals and specialist updates now refresh their own Build sections. Specialist expansion and the action that opens filtered activity search keep their existing behavior. The focused inspector, view and Workspace activity suites passed.
+- Sixteen matched native trials used 830 × 560 and 1,230 × 760 point windows, with the inspector open or closed and with idle or active mock development. Each trial verified text input and retained activity. Active trials verified terminal output and final usage, and the wheel events moved the conversation in every condition. The instrumented `native-observation/Blueprint Observation Fixture.app` in the run scratch directory was version 0.5.6 build 11, dated 22:42:57 UTC. The installed session observed separately was `/Applications/Blueprint.app/Contents/MacOS/Blueprint`, version 0.5.6 build 11 dated 28 December 22:01:20 UTC.
+- With Build open during active playback, feed evaluations fell from 42 to 9 at compact width and from 35 to 9 at regular width. In each original trial, 13 isolated usage writes coincided with a feed evaluation, compared with zero in each changed trial. The compact 95th-percentile typing queue delay fell from 24.16 to 11.86 milliseconds. At regular width it moved from 13.57 to 12.76 milliseconds. End-to-next-main-callback measurements varied in both directions across inputs and conditions. The worst active inspector switch moved from 51.46 to 62.61 milliseconds at compact width and from 98.61 to 56.27 milliseconds at regular width. The Build region matched pixel for pixel in both settled screenshot pairs. The conversation in each pair was at a different scroll offset.
+- A separate three-second sample of the compact active fixture with Build open captured AppKit and SwiftUI layout on the main thread. Timestamped input markers put one 28.06-millisecond typing queue delay immediately after activity row publication. The first wheel event queued for 9.56 milliseconds, and the three returns to Build took 57.44 to 70.50 milliseconds to reach the next main callback. Attribution to a specific layout operation, hardware trackpad behavior, first-frame presentation, and performance against managed inference remain open.
+
+### Build inspector first layout (28 December 2026)
+
+- Build selects its layout from the available inspector height before creating the activity feed. The focused view and inspector suites passed.
+- A native comparison used the instrumented `build-height/HeightFixture.app` bundle in the run scratch directory, version 0.5.6 build 11, with 5,000 synthetic messages and 500 activity records. It switched from Specification to Build in 24 trials across 850 × 560 and 1,260 × 760 point windows, idle and with the building flag set. In the compact window, median time from selection to the first correct layout evaluation fell from 61.20 to 1.87 milliseconds idle and from 48.84 to 2.06 milliseconds in the simulated active state. The compact layout was correct on the first evaluation in all six changed compact trials. At the regular size, both versions were correct on the first evaluation, with medians between 1.61 and 2.43 milliseconds. Settled before-and-after screenshots matched pixel for pixel at both sizes.
+- This comparison timed SwiftUI body evaluation after programmatic selection. First-frame presentation, live event contention, and input-aligned profiling for typing and scrolling hitches remain open.
+
+### Live status and command output during checkpoints (28 December 2026)
+
+- Ordinary activity labels update at the existing 120-millisecond preview interval. Only the last surviving event is classified. Approvals, Stop and interruption still update immediately. A command completed within that interval no longer opens the live output section. When a terminal record omits output, Blueprint saves the bounded streamed output with the recorded command.
+- The focused Workspace activity and recovery, inspector, and Build & Install checks passed. The production code suppressed brief label and preview notifications, retained streamed-only output in the saved command, used final output when provided, and preserved approvals, later checkpoints, Stop and recovery. A follow-up activity check confirmed that stored output retained safe text and masked a synthetic credential split across separate stream events.
+- A matched native SwiftUI fixture compared immediate labels against coalesced labels alone at 850 and 1,260 points, idle and active, with the inspector both open and closed. It delivered 3,520 native key events across 32 trials, verified every draft, and observed 10–11 active checkpoints per trial. Active label writes fell from 380–386 per trial to zero. With the inspector closed during builds, the 95th-percentile key queue delay fell from 1.68–2.77 to 0.04–0.05 milliseconds. Total key-to-next-main-callback time moved less and included a 24-millisecond outlier after coalescing. With the inspector open, latency varied in both directions. Wide and compact screenshots showed the same settled layout.
+- A separate compact navigation fixture moved the native conversation's scroll clip 12 times per condition and switched between Specification and Build six times per direction during idle and mock activity. The median layout time on returning to Build was about 50 milliseconds idle and 63 milliseconds active in both variants. Active scroll median fell from 2.82 to 0.85 milliseconds in this pair, with a worst case near 12 milliseconds in each. The fixture used programmatic clips and forced layout. Trackpad scrolling and the first Build frame still need event-aligned measurements. The existing `BuildTiming` markers can correlate inspector body evaluation and row publication with the first frame.
+- A two-second process sample during compact active typing with the inspector open contained 1,675 main-thread samples, including AppKit display, SwiftUI layout, composer updates and relay item recording. The sampled bundle was `activity-pass/native/BlueprintActivityFixture.app` under the run scratch directory, version 0.5.6 build 11, stamped 20:35 UTC. The slowest individual key event still needs a timestamp-aligned trace. The mock comparison did not exercise managed inference.
+- A disposable recommendation sheet responded to Escape. It did not consistently become the key window during the arrow and Tab probes. Recommendation traversal, editor focus return and VoiceOver remain open.
+
+### Queued attachment approval (29 December 2026)
+
+- Queued review captures the thumbnail and fingerprint from the same scoped read. Approving after an image has changed preserves the prior approval and refreshes the preview without clearing the edited task name or scope. Missing images can be reloaded after restoration.
+- Focused Workspace queue and delivery checks passed with mock transport. The queue case replaced an image after preview, verified rejection and preservation of the approved fingerprint, and checked that the writer received the exact replacement bytes after fresh approval. Removing an approved image while the writer opened sent no new turn and returned the task to review.
+- The full regression initially found a missing-file diagnostic regression in direct development starts. The fingerprint preflight now names the unreadable file and tells the user to remove or reattach it.
+- The Workspace suite passed after the diagnostic fix. Cache, Rust, transport, model, relay, view, inspector, Build & Install and temporary-storage checks passed before the fix, with their inputs unchanged afterward.
+- The sandbox prevented native WebKit startup. The authorized isolated retry passed both viewport snapshots, script and network isolation, and stalled-renderer recovery.
+- An isolated native screenshot comparison used a synthetic image before the change, after the change, after replacement and with the image missing. The final changed and missing labels fit within the preview column. The missing-image layout measured 733 points tall at its natural size. Compact window interaction, assistive technology and live managed inference were outside this check.
+
+### Attachment review during writer setup (28 December 2026)
+
+- Blueprint checks approved reference files again before sending the first writer turn. A late change retains the waiting queue entry for reapproval or restores the previous retry task and opens a fresh attachment review. The writer still receives the exact bytes checked against the approved fingerprints.
+- The focused queue, delivery, recommendation and Build & Install Workspace checks passed with mock transport. The queue and retry fixtures held writer setup while removing an approved image, confirmed that the turn request count stayed unchanged, and verified successful submission after explicit reapproval. The retry fixture also confirmed that the previous turn and fingerprints survived the refused submission.
+- A follow-up restores the previous development session, confirmed turn and report when late attachment drift blocks a retry. The focused delivery and queue suites passed. The delivery fixture verified that the refused retry sends no turn, the prior report remains available through history reconciliation, and a fresh approval sends the exact replacement bytes.
+- Native attachment-review interaction and live managed inference were outside these checks.
+
+### Build diagnostic disclosures through retention
+
+- The signed candidate for that change was version 0.5.6 build 11 dated 19:50:49 UTC with source fingerprint `0288ce7936c4996227eac5fb4818e69d40b1b2afe61ad9c6ea5ca4c8bbffe461`. The production build and strict recursive signature verification passed.
+- The Build inspector identifies each retained command occurrence by its saved history coordinate. The coordinate survives saving and reloading the retained snapshot, even when command text repeats. Rollover removes evicted disclosures and keeps surviving details reachable inside an open inspection group.
+- The inspector, model and Workspace activity checks passed. A focused regression drove the history checkpoint and trim paths, verified two snapshots with identical text had different retained occurrences, and checked saved reload, visible details, eviction, manual collapse and project isolation.
+- A signed, instrumented native fixture ran from `/private/tmp/blueprint-scratch-524C427C-DA0A-49A3-9AAB-63E2A82C6AE5-CB6DB7D9-B695-4EF6-95DE-F9DC8B63FD76/retention-native/Blueprint Retention Fixture.app`, version 0.5.6 build 11 dated 19:53:54 UTC on 28 December 2026. It invoked the inspector’s disclosure actions, published a Workspace activity checkpoint and observed the rendered SwiftUI details. The survivor stayed open with its output visible, the duplicate and new row stayed closed, the evicted row disappeared and manual collapse worked. Native accessibility interaction was outside this observed result.
+
+### Recommendation scanning in agent reports (28 December 2026)
+
+- The signed candidate for that change was version 0.5.6 build 11 dated 19:17:38 UTC with source fingerprint `789ccd89d85d4e290e1c0b9a9030959cc8c58312f8c099326a932ae9db510c22`. The production build and strict recursive signature verification passed.
+- The parser now trims only lines that could open or close a Markdown fence. It continues to preserve fenced examples, quoted text, and malformed records.
+- The model suite and 3,000 byte-for-byte comparisons passed. In an optimized Swift fixture, 95th-percentile recommendation-removal time fell from 278.9 to 263.5 microseconds for a 25,689-byte narrative and from 551.6 to 534.1 microseconds with a valid recommendation appended. The test measured report processing alone.
+- The current candidate still needs matched native interaction measurements and a hitch trace. The older disposable lifecycle window remains interrupted and does not establish one-hour completion or final report delivery.
+
+### Live development milestones (28 December 2026)
+
+- Build reuses one redacted copy of each agent milestone for history and the live report. An identical preview no longer refreshes the progress card or the latest milestone readers. Distinct activity records still enter the checkpoint.
+- The Workspace activity fixture passed. Two completed events with identical text and distinct identifiers both appeared in history with their synthetic credential removed. The second event did not notify the preview or progress observers.
+- In a local optimized Swift comparison using the production redactor and synthetic 20-kilobyte narratives, 95th-percentile redaction time fell from 1.46 to 0.73 milliseconds for ordinary text and from 3.13 to 1.57 milliseconds for text containing a synthetic credential and a protected answer. All 2,000 paired outputs matched. These timings measure redaction alone. Matched native typing, scrolling and inspector switching and a hitch trace remain open after the earlier candidate attachment timeouts.
+
+### Conversation retry lookup (28 December 2026)
+
+- Active Plan and Build conversations skip retry target lookup while compact rows are shown. Idle conversations start at the first visible retry and find the latest preceding request, including requests on earlier history pages.
+- The native view suite passed. A local Swift fixture matched idle retry targets across 36,000 history windows and verified empty retry maps in compact mode. With 5,001 messages and the request already in the visible window, the 95th-percentile lookup time fell from 47.1 to 0.5 microseconds across 2,000 pairs. This measures lookup in isolation.
+- In the older disposable recommendation window, another Tab left accessibility focus on the sheet. Current candidate focus, VoiceOver traversal, native interaction timings and a hitch trace remain open.
+
+### Conversation progress observation (28 December 2026)
+
+- The conversation reads a separate scroll target for the live development card. The card observes live progress content directly, so checklist edits no longer invalidate the conversation through the target.
+- The Workspace activity fixture sent a plan update through the mock transport. It notified the content observer, preserved the scroll target without notifying its observer and replaced it when the turn ended. The same fixture verified activity checkpoint refresh and persistence.
+- Native interaction timings and a profiler trace remain outstanding after the earlier candidate attachment timeouts.
+
+### Live Build status observation (28 December 2026)
+
+- Build’s live activity label and timer observe their updates in a dedicated view. The timeline and approval card observe the Stop state independently, so routine label changes do not notify Stop controls.
+- The Workspace activity and recovery suites passed in disposable fixtures. The activity suite verified independent label and Stop updates, the stopping and retry states, and reset. Recovery checks covered a confirmed interruption before retry and preventing overlap after an unconfirmed interruption.
+- This verifies observation and recovery behavior. Matched native typing, scrolling and inspector-switching timings and a hitch trace remain open after the earlier candidate attachment timeouts.
+
+### Activity checkpoint retention (28 December 2026)
+
+- When an activity checkpoint reaches the retention limit, it constructs the retained list directly. It still records every new item identity so recovery cannot reinsert evicted records.
+- The model and Workspace activity suites passed. In a local optimized comparison, all 9,000 paired mutations produced identical records, identities and trim flags. With 500 retained records and batches of 1, 12 and 200, the 95th-percentile time was 6.21 to 6.00, 4.25 to 3.63 and 5.04 to 4.83 microseconds respectively. With 5,000 retained records it was 22.17 to 21.17, 22.38 to 21.33 and 26.92 to 23.25 microseconds. These timings cover only the history mutation. Native input delay and a hitch trace remain open.
+- Computer Use reached an older disposable recommendation fixture. Opening a note focused its editor. Escape dismissed the note and left focus on the recommendation sheet, where focus remained after the first Tab. The current candidate’s note focus restoration and VoiceOver traversal remain unverified.
+
+### Managed routine result parsing (28 December 2026)
+
+- The scheduler recognizes the terminal result when the runtime appends a complete memory-citation footer. Citation text is excluded from progress evidence and repeat detection, so a citation alone cannot substantiate progress or make the same verification report appear new.
+- The focused model suite passed progress, exhaustion, malformed and nonterminal footer cases. Its simulated clock verified serial continuation at 59 minutes 59 seconds, exclusion of idle gaps, and no further continuation at one hour of active time. A full managed-account run and native final delivery remain unverified.
+- Computer Use inspected the existing disposable lifecycle window. Its interrupted run reported 18 minutes 30 seconds active and 41 minutes 30 seconds remaining, with the latest agent update visible in the run report. This verifies the visible interrupted state on that fixture. Its bundle build was not identified.
+
+### Recommendation note keyboard focus (28 December 2026)
+
+- The follow-up note sheet sets initial focus on its editor and includes the recommendation title in the editor’s accessible name. Dismissing the sheet requests focus on the Add note or Edit note button for the same recommendation.
+- The focused Workspace suite passed recommendation capture, approval, planning retry, stale scope review and automatic batch implementation. The suite exercises the recommendation workflow model. Native Tab order, focus restoration after saving and canceling, and VoiceOver traversal still need a window check. Earlier disposable fixture attachment attempts timed out.
+
+### Recommendation review keyboard handoff (28 December 2026)
+
+- A disposable native window compared the initial filter before and after the focus change. Right Arrow selected Checklist after the change. Escape returned to the chat editor. Discuss closed the review and focused an editable Plan draft that contained the selected title and reason. Escape closed a nested source report before closing the recommendation review. Reopening a completed row from All selected Checklist and changed its static priority to the editable menu.
+- The model suite passed singular and plural labels and closed-priority presentation rules. The focused Workspace regression verified that reopening a completed recommendation returns it to the checklist while retaining the result, source turns and follow-up note. It started no development task.
+- Full Tab and Shift-Tab traversal, source-button focus restoration and VoiceOver remain unverified. Full Keyboard Access was disabled in the fixture. Tab and Shift-Tab retained group focus, and Space did not reopen the source report after returning to the review.
+- A 29 December isolated native fixture set initial filter focus and confirmed that Escape dismissed the sheet. The sheet could not become the key window, Full Keyboard Access was off, and native accessibility trust was unavailable. Row-by-row traversal and focus restoration still need a keyboard-enabled desktop check.
+
+### Recommendation destination visibility (28 December 2026)
+
+- Adding a recommendation to Checklist or reopening it reveals the affected row in the destination filter. An empty project opens Suggested, and a blocked recommendation's action now reads Retry in its accessible name.
+- Three matched native fixture comparisons covered adding to Checklist, reopening a completed item into Checklist, and reopening a dismissed item into Suggested. Each destination contained 32 existing rows. The moved recommendation was out of view before the change and visible after it. All six runs persisted the expected status and created no prepared or queued development task.
+- The fixture invoked the production state transitions programmatically because synthetic mouse events stalled. Native input and VoiceOver remain open checks.
+
+### Composer command recognition on large drafts (28 December 2026)
+
+- Plan recognizes the same explicit Build commands while avoiding whole-draft case conversion for prose that starts like a command. Explicit scoped briefs still retain their original text on submission.
+- The model suite passed, including punctuation, whitespace, and long multilingual draft cases. An optimized local fixture compared the previous and new classifiers on 4,032 combinations of command phrases, prefixes, punctuation and whitespace with matching results. Across 1,000 timed calls per size, the 95th percentile for multilingual notes starting with `!` dropped from 97 to 0.54 µs at 4 KB, 335 to 0.58 µs at 25 KB, and 1,796 to 0.58 µs at 123 KB. This measures command recognition only. Earlier native fixture attachment timeouts still leave matched typing, scrolling, inspector switching and a hitch trace open.
+
+### Live Build response layout (28 December 2026)
+
+- Build renders the latest portion of long streaming agent responses using the same display budget as Plan. It indicates when earlier text is omitted. The copy button still copies the full available redacted response, and short responses display in full.
+- The focused view suite passed. A standalone AppKit text layout fixture used 100 matched updates per case after warmup, at 300- and 560-point widths. For roughly 24,000-character prose and multiline responses, the 95th percentile fell from 5.79–7.33 ms to 1.85–2.16 ms, including preview preparation. Short responses took 0.019–0.020 ms before and 0.023–0.024 ms after. These results measure isolated layout without the application window or display presentation. Earlier native fixture attachment timeouts remain the blocker for matched input timings, screenshots and a hitch trace.
+
+### Build timeline during live previews and saved search (28 December 2026)
+
+- The live agent preview observes response text in its own view. The timeline pauses projection while saved search is open, and saved activity continues to reach search. The timeline catches up when search is closed and any overlapping scroll or planning pause ends.
+- The inspector suite passed. A local refresh scheduler fixture verified cancellation during projection, activity added during search, an overlapping scroll, and one catch-up projection showing the saved records. Earlier native fixture attachment timeouts leave interaction latency and the hitch trace unverified.
+
+### Build inspector observation during activity checkpoints (28 December 2026)
+
+- Activity-only checkpoints signal the Build timeline scheduler after saving activity to the in-memory project. The outer inspector continues to observe general project changes. Open search and the paused timeline count still observe saved activity, so their existing updates continue during a pause.
+- The Workspace activity fixture verified one refresh signal for the selected project, activity readable when the signal arrived, no general project invalidation, live Storage counts, and persistence before the run ended. The inspector suite also passed. Earlier Computer Use attachment timeouts leave native timing and profiler evidence open for this candidate.
+
+### Build timeline refresh during conversation scrolling (28 December 2026)
+
+- While the user scrolls the conversation or Build timeline, Build defers timeline refreshes for the selected project and catches up after both panes settle. The same guard drops any projection that finishes after scrolling begins. Build checkpoints and saved history continue independently.
+- A local fixture exercising the refresh scheduler verified cancellation during a projection, overlapping scroll gestures, catch-up to the latest event, project isolation and the concurrent planning pause. The Workspace activity suite verified that activity-only checkpoints still persist and refresh the Build and Storage state independently of the conversation.
+- The earlier scroll captures recorded five to eight timeline publications during each active conversation gesture with Build open. Those captures establish the overlap. The effect of deferring refreshes on native latency still needs a matched run. [Baseline scroll evidence](evidence/2026-12-28-scroll-layout/README.md)
+
+### Build timeline identity during retention (28 December 2026)
+
+- The timeline now keeps presentation identities for the exact suffix retained across an activity rollover. Saved event offsets still reflect the current snapshot. Row actions resolve against that snapshot and expired identities no longer resolve. When the history has no matching suffix, it gets fresh identities.
+- The inspector suite verified rollover, duplicate commands, history replacement, and action offset resolution. Computer Use returned `-10005: timeoutReached` for both disposable native fixtures. The effect on native typing, scrolling and inspector switching remains unmeasured.
+
+### Build timeline row preparation (28 December 2026)
+
+- The background projection prepares the default Updates and All activity row lists. The inspector takes its visible page from those lists. Expanding an inspection group still builds the selected view on demand. The inspector suite verified equivalent rows and order in both modes, earlier runs, and expanded inspections.
+- An optimized local timing fixture compared flattening the retained records with taking the prepared slice, including mapping 24 visible row identities in both cases. Across 1,000 iterations per condition, the 95th percentile fell from 2.88–3.67 µs to 0.13 µs for 500 retained records and from 24.42–32.13 µs to 0.13 µs for 5,000. Visible identities matched on every iteration. This measured row selection and identity mapping only.
+- The updated native fixture compiled, but Computer Use timed out attaching to it (`-10005`). No screenshot, native input timing or profiler trace was captured for this change.
+
+### Native composer redraws and activity checkpoints (28 December 2026)
+
+- The composer now requests a full redraw when its placeholder appears, disappears or changes while visible. AppKit handles drawing the edited text. Native interaction confirmed that the first character replaced the placeholder, deleting it restored the placeholder, and the draft survived reopening and scrolling the Build inspector. The focused view suite passed.
+- Sequential native fixtures used the scratch bundles `Blueprint Checkpoint control.app` and `Blueprint Checkpoint candidate.app`, both version 0.5.6 build 11 with an instrumented executable dated 18:21 UTC. At 1,260 points, each ran 144 AppKit key events per condition on a disposable 5,000-message project with 500 retained events and 920 paced mock commands. All 576 edits per bundle produced the expected text. The control issued 576 full-editor redraw requests and the candidate issued zero during ordinary edits. AppKit still performed 575 draws per bundle. Both fixtures retained 500 records and included the final mock command.
+
+| Condition | Control 95th percentile / max | Candidate 95th percentile / max |
+| --- | ---: | ---: |
+| Idle, inspector open | 5.32 / 12.02 ms | 5.84 / 7.97 ms |
+| Idle, inspector closed | 5.16 / 8.66 ms | 5.50 / 11.58 ms |
+| Active, inspector open | 12.76 / 53.14 ms | 13.09 / 41.79 ms |
+| Active, inspector closed | 5.20 / 15.42 ms | 5.65 / 14.11 ms |
+
+These timings run from dispatch enqueue through key handling and the next main-queue callback. Display presentation and hardware input are outside that interval. The two active conditions captured 27 synchronous activity checkpoints per bundle. The longest was 0.31 ms, and the longest key-queue delay in each fixture was outside the checkpoint bodies. The separate active-open sample produced no trace because macOS denied attachment to the fixture process. Work triggered by activity publication, including inspector layout, remains a candidate for investigation.
+
+### Prepared Build activity rows (28 December 2026)
+
+- The background Build projection prepares recorded row details alongside the group and offset indexes. Normal activity rows reuse the prepared details, including for failures and expanded diagnostics. Saved-activity search retains its existing parser.
+- Paired native fixtures used 5,000 messages, 500 retained events and the same paced stream of 920 mock commands. The scratch bundles were `Blueprint Timeline control.app` and `Blueprint Timeline prepared.app`. Both used the same instrumented executable. The control deliberately parsed in the row body while the candidate used the prepared value. After expanding the same idle command in both fixtures, the 95th-percentile cost of obtaining presentation details was 0.510 ms for parsing and 0.000125 ms for reuse, across 25 evaluations in each fixture. During the full session, the candidate used prepared values for all 773 measured row evaluations. These timings cover row preparation only.
+- Native screenshots showed the same collapsed timeline, and disclosure exposed the same recorded command. The candidate accepted input during playback with the inspector open and closed, preserved the draft after reopening, and found the final command in saved search. Both fixture stores retained the same 500 records, including the last commands and final report. The inspector, Workspace activity and view suites passed.
+- Activity publication, retention trimming and draft capture still run on the main actor. The serial writer encodes and writes private snapshots on its utility queue. The earlier evidence of typing stalls also includes native layout and profiler-attachment outliers. Input delay and profiler stacks during a reproducible checkpoint hitch remain to be measured on the revised build.
+
+### Verified source snapshot publication (28 December 2026)
+
+- `./scripts/build.sh` compiled and signed the 17:05:00 UTC candidate from an isolated source snapshot. Its signed property list records source SHA-256 `67066fea7c260478a9cb7dd49b708fe904834b2ed0612e0d4b0c37e1f29c4294`. An earlier build detected a changed input after signing and refused to publish.
+- Disposable Python fixtures verified a signed build containing uncommitted inputs, drift during capture and compilation, rejection of staged-only drift and external Cargo inputs, and successful publication despite generated-output changes. The final stable fixture and the generated-output control shared source SHA-256 `81b536763a775947d9c16cd9aa19ad31323cfc6f90a18af61c959e6e04248967`. Compilation and signature failures preserved the prior candidate. The publication lock held the prior candidate in place until release, and an older signed build could not replace the newer candidate. The separate release staging path also passed strict recursive signature verification.
+- `./scripts/test.sh model build-install` passed. A disposable command-line harness exercised the existing update-review inspection against the published candidate and accepted its build date and signature. The native menu, restart and installation were not exercised.
+- The previous recorded 0.5.6 build 11 candidate dated 15:52:56 UTC passed strict recursive signature verification.
 
 ### Development report recovery (28 December 2026)
+
+A signed 0.5.4 build 9 candidate dated 15:16:23 UTC passed the build and strict recursive signature verification. At that point the installed application reported the 14:54:13 UTC build.
 
 A recovered terminal turn without an agent narrative now saves one explicit missing-report card, retaining the known task scope and delivery outcome. Confirming a distinct turn clears the previous current summary; if the new turn later supplies its report, recovery updates the existing card's identity and preserves earlier reports. A live routine pass without narrative also clears the previous pass's summary. The change adds no inference requests or replayed work.
 
@@ -27,6 +231,24 @@ The previous signed build was version 0.5.4 build 9 dated 2026-12-28 14:54:13 UT
 - Matched native scroll-only fixtures used 5,000 messages, 500 saved records and a paced stream of 920 mock commands. Each condition injected 144 wheel events, comparing Build and the conversation at idle and during activity. The 0.5.3 build 8 control dated 14:18:41 UTC applied six row snapshots during active Build gestures at each width. The revised fixture dated 14:20:51 UTC applied zero at both widths and caught up after release. Native screenshot comparisons showed both panes in their active state. Private fixture stores contained the last command and exactly 500 retained records after completion.
 - The 95th-percentile wheel delay through the next main-queue turn went from 14.97 to 14.75 milliseconds at normal width and from 15.36 to 11.01 at 850 points. Peak normal-width delay rose from 30.75 to 37.62 milliseconds, and idle and conversation timings varied. Separate process samples from active Build and conversation scrolling still showed AppKit layout when no timeline snapshots were applied. Broader responsiveness remains open.
 - The instrumented bundles ran from `scroll-baseline-{normal,compact}/Blueprint Scroll Fixture.app`, `scroll-revised-normal/Blueprint Scroll Fixture.app` and `scroll-final-revised-compact/Blueprint Scroll Fixture.app` under the run scratch directory. The native view and inspector suites passed. The uninstrumented signed candidate passed strict signature verification and isolated native startup. The December 23 build remained running at `/Applications/Blueprint.app`.
+
+### Scroll-only layout diagnosis (28 December 2026)
+
+- Twenty-four matched native captures covered Build scrolling and conversation scrolling with Build open and closed, at 1,260 and 850 points and with idle and active playback. During active conversation scrolling, 95th-percentile main-queue delay was 9.37–12.55 ms with Build open and 0.26–1.02 ms with it closed. Aggregate AppKit window layout was present in all configurations. Shared hosting layout remains unattributed.
+- The two largest Build delays were 51.97 and 56.30 ms at gesture onset. Both overlapped a snapshot publication just before scroll dispatch and the observed interacting phase. The measured Build layout inside those delays lasted 0.011 and 0.015 ms. Once interacting, Build published zero rows in all four active Build runs and resumed within 14.25–24.05 ms of returning to idle. Each active capture saved all 499 expected retained commands and the terminal summary.
+- The focused view, inspector and Workspace activity checks passed. The signed local candidate passed strict recursive signature verification. The isolated native captures used a separately signed fixture and a mock transport. [Measurement definitions and matrix](evidence/2026-12-28-scroll-layout/README.md)
+
+### Native scrolling and typing under Build activity (28 December 2026)
+
+- Fifty-six unsampled runs and ten separate process samples covered native conversation scrolling, Build scrolling and typing at 1,260 and 850 points. Active conversation and typing delays increased with Build open at both widths, including when the closed-Build controls used identical conversation viewports.
+- The largest active Build first-wheel delay was 42.76 milliseconds without nearby row publication. Matched conversation samples also showed AppKit window layout with Build closed. The traces did not isolate a cause that supported a runtime change. Display presentation remains unmeasured.
+- Every fixture passed input, scroll or draft, and saved state checks. The view, inspector and Workspace activity suites passed, and the signed candidate passed strict recursive signature verification without installation. [Measurement definitions and full matrix](evidence/2026-12-28-interaction-latency/README.md)
+
+### Native composer redraws at line wraps (28 December 2026)
+
+- Eight matched native timing trials verified 864 edits at a fixed 550.5-point text width. Every edit requested redraw once. Deleting across a soft wrap drew twice on 117 of 144 edits. All other edit groups drew once per edit. Height publications and editor view layouts occurred only at the wrap boundary. The placeholder drew only on deletion to empty.
+- The longest observed next-turn delay was 44.90 ms on insertion into an empty composer with Build active and its inspector open. It included 22.56 ms waiting for main-queue dispatch. A separate process sample reproduced that delay pattern and captured native text invalidation, drawing and SwiftUI layout in the same phase. It did not isolate a per-edit cause or establish the impact of narrowing redraw requests.
+- Draft, height, placeholder and activity assertions passed. The focused view, inspector and Workspace activity tests passed and the local candidate passed strict recursive signature verification. Instrumentation was confined to the disposable fixture. [Method, timing matrix and trace limits](evidence/2026-12-28-composer-redraws/README.md)
 
 ### Command-output redaction latency (28 December 2026)
 
@@ -353,3 +575,37 @@ The final warm `./scripts/test.sh` invocation passed every suite, including comp
 ### Build & Install local update acceptance, December 23
 
 The completed feature task had produced the signed 03:31:18 UTC candidate while the installed application still ran the earlier 03:15:32 UTC build. Computer Use opened the existing local update review and approved the candidate. The first attempt reported premature reopening and retained the previous installed bundle. A retry allowed the updater to finish without inspecting or launching Blueprint until it reopened itself. The installer log confirmed successful installation and a rollback copy. Strict signature verification passed for the installed application, and its executable, Rust relay and Build & Install helper matched the candidate byte for byte. Native accessibility confirmed Build & Install beside Open in Editor and the independent Build action. Clicking Build & Install opened the expected reviewed Blueprint task with the signed-candidate workflow; dismissing this test proposal restored the original waiting/approval counts.
+
+### Automatic recommendation approval, December 28
+
+The recommendation sheet now offers Approve and Approve all. Approved findings retain their original scope, saved evidence and notes as durable serial queue entries. At the front of the queue, the isolated planner prepares a single task, then the existing writer implements it with the original approval as its scope boundary. Planning failures retain the entry and pause the queue for explicit retry. Existing queue pauses and restart review remain in force.
+
+The focused recommendation fixture verified approving a batch during active development, duplicate rejection, failed planning retention, resume and successful linked delivery of both recommendations, without consuming the unsent draft or creating redundant review cards. The focused queue suite and complete regression suite passed, including all 15 Rust tests, transport, model, relay, native view, inspector, installation, temporary storage, Workspace lifecycle and WebKit checks. The signed local candidate at `dist/Blueprint.app` is version 0.5.5 build 10 and passed strict deep signature verification. Automatic recommendation planning and delivery were exercised with the deterministic managed-session fixture; live inference and installation were not exercised in this run.
+
+### Live automatic recommendation planning repair, December 28
+
+The installed 0.5.5 planner repeatedly returned prose explaining that the first recommendation was already queued, without submitting the required plan. Automatic planning now starts its own isolated session with specific developer instructions and a callback schema for filling the existing approved entry. Regular chat retains its manual review and duplicate-prevention instructions. The regression fixture checks the actual thread configuration and reproduces the refusal when those instructions are absent. Focused recommendation, queue and proposal suites passed.
+
+Blueprint 0.5.6 build 11 was built, signature-verified, installed through the local update review and relaunched. The installed executable matched the candidate. Native Computer Use confirmed all 11 waiting entries survived the update. After Resume queue, the previously blocked recommendation progressed from planning to preparing submission to Running now, with 10 entries remaining and the queue resumed.
+
+### Specification review during automatic recommendation planning, December 28
+
+Automatically prepared tasks now retain the workbook revision supplied to the isolated planner. If Blueprint observes a specification edit before the writer starts, the queue pauses for review of the prepared task.
+
+The deterministic Workspace fixture held the planner after it submitted a plan, added and refreshed a specification document, and then completed the turn. It verified that the queue retained the original scope revision, left the writer idle and required explicit review before both approved entries could complete. The focused recommendation, queue, proposal, delivery, model and Build & Install checks passed. The signed 18:08:27 UTC candidate was published for review without installation.
+
+The authorized live `scripts/smoke.py` run used the candidate's bundled helper and the managed ChatGPT session. All three turns completed. The isolated planner saved the specification and preview, and a discussion turn preserved the fixture byte for byte. The separate writer created `index.html` and preserved `existing.txt`. The recommendation revision race was verified by the deterministic fixture.
+
+### Specification review during queued writer setup, December 28
+
+Blueprint rereads the workbook before submitting a queued writer turn. An edit during session setup pauses the queue and leaves the entry waiting for review. An unsubmitted queue attempt is ineligible for general task retry, including after removal from the queue.
+
+The Workspace fixture held the writer's session response, changed the workbook on disk and released the response without refreshing the workspace manually. The request count stayed unchanged, the queue retained the same task with its submission marker cleared, and retry sent nothing. After explicit reapproval and resume, both recommendations completed. Focused recommendation, queue, delivery, Build & Install and model checks passed. This verifies the mock transport and persisted queue flow. Native window interaction and live managed inference were outside this check.
+
+### Primary-task retry attachments, December 28
+
+The disposable Workspace fixture reproduced retry accepting a replacement image at the approved path. Primary-task runs now retain approval-time reference fingerprints, including the queue's approved fingerprints for jobs it dispatches. Retry verifies those contents before opening a writer. The attachment review identifies changed, missing and previously unverified files, and explicit approval is bound to the previews shown. The retry also compares the submitted payload with that approval.
+
+The focused delivery and queue fixtures passed. They verified unchanged and attachment-free retries, no writer creation or turn submission for changed or missing references, no send on cancel or stale review, exact replacement bytes after explicit approval, and retention of queue fingerprints and original task provenance. Focused Build & Install retry and model/persistence checks also passed. The review flow was exercised through Workspace with the mock writer. Live managed-session and native interaction checks were outside this verification.
+
+The local candidate at `dist/Blueprint.app` is version 0.5.6 build 11, built at 16:52:32 UTC. It passed strict deep signature verification and is available for the local update review.

@@ -1,4 +1,50 @@
 import Foundation
+import os
+
+/// Emit content-free Build timing markers only during an explicitly enabled capture.
+@MainActor enum BuildTimingTrace {
+    /// Stable labels identify writes, evaluations and callbacks independently.
+    enum Marker: String {
+        case projectWrite = "source.projects.write"
+        case buildingWrite = "source.building.write"
+        case startingBuildWrite = "source.startingBuild.write"
+        case usageWrite = "source.developmentUsage.write"
+        case specialistsWrite = "source.specialists.write"
+        case progressWrite = "source.developmentProgress.write"
+        case activityCheckpoint = "source.activityCheckpoint"
+        case rowPublication = "source.activityRows.publish"
+        case followLatestWrite = "source.followLatest.write"
+        case inspectorBuildEvaluation = "evaluation.Inspector.build"
+        case buildBodyEvaluation = "evaluation.BuildInspector.body"
+        case activityFeedEvaluation = "evaluation.BuildInspector.activityFeed"
+        case activityFeedAppearance = "lifecycle.BuildInspector.activityFeed.appear"
+        case activityScrollRequested = "navigation.BuildInspector.activityScroll.request"
+        case activityScrollToLatest = "navigation.BuildInspector.activityScroll.latest"
+        case activityScrollToSummary = "navigation.BuildInspector.activityScroll.summary"
+        case savedCountEvaluation = "evaluation.BuildSavedActivityCount.body"
+        case scrollTracking = "phase.tracking"
+        case scrollInteracting = "phase.interacting"
+        case scrollDecelerating = "phase.decelerating"
+        case scrollAnimating = "phase.animating"
+        case scrollIdle = "phase.idle"
+    }
+
+    private static let signpostsEnabled = ProcessInfo.processInfo.environment["BLUEPRINT_TRACE_BUILD"] == "1"
+    private static let log = OSLog(subsystem: "local.blueprint.desktop", category: "BuildTiming")
+
+    /// A disposable fixture can collect the same markers on its own monotonic timeline.
+    static var capture: ((Marker, UInt64) -> Void)?
+
+    /// Timestamp inline without observing state, scheduling work or formatting project data.
+    static func mark(_ marker: Marker) {
+        if let capture {
+            capture(marker, DispatchTime.now().uptimeNanoseconds)
+        }
+        if signpostsEnabled {
+            os_signpost(.event, log: log, name: "Build timing", "%{public}@", marker.rawValue)
+        }
+    }
+}
 
 /// Latest reported specialist information for the current development run.
 struct SpecialistActivity: Identifiable, Equatable {
@@ -56,7 +102,7 @@ struct SpecialistActivity: Identifiable, Equatable {
 }
 
 /// Interpret the existing stored activity format without changing saved history or inventing details.
-struct BuildActivity {
+struct BuildActivity: Sendable {
     let raw: String
     let title: String
     let detail: String?
@@ -531,9 +577,17 @@ struct BuildActivityGroup: Identifiable, Equatable, Sendable {
 }
 
 /// Represent an inspection disclosure and its expanded events as separate windowed rows.
-enum BuildActivityDisplayRow: Identifiable {
-    enum ID: Hashable {
+enum BuildActivityDisplayRow: Equatable, Identifiable, Sendable {
+    enum ID: Hashable, Sendable {
         case inspection(Int), event(Int)
+
+        /// Translate saved offsets into the timeline's presentation coordinates.
+        func shifted(by base: Int) -> Self {
+            switch self {
+            case let .inspection(offset): return .inspection(base + offset)
+            case let .event(offset): return .event(base + offset)
+            }
+        }
     }
 
     case inspection(offset: Int, count: Int)
@@ -562,24 +616,60 @@ enum BuildActivityDisplayRow: Identifiable {
     }
 }
 
+/// Keep command disclosures tied to retained occurrences in the published project history.
+struct BuildActivityDisclosures {
+    private(set) var entries: Set<BuildActivityDisplayRow.ID> = []
+
+    /// Apply a row action only if that occurrence is still present in the displayed history.
+    mutating func setExpanded(_ expanded: Bool, for id: BuildActivityDisplayRow.ID, in feed: BuildActivityFeed) {
+        guard feed.eventOffset(for: id) != nil else { return }
+        if expanded { entries.insert(id) }
+        else { entries.remove(id) }
+    }
+
+    /// Drop evicted disclosures and clear them when the project history changes.
+    mutating func reconcile(from previous: BuildActivityFeed, to feed: BuildActivityFeed) {
+        guard previous.projectID == feed.projectID else {
+            entries.removeAll()
+            return
+        }
+        entries = entries.filter { feed.eventOffset(for: $0) != nil }
+    }
+}
+
 /// Incrementally project a single saved history into visible groups and failure navigation.
 struct BuildActivityFeed: Sendable {
+    /// Saved metadata identifies the records even when successive snapshots have identical text.
+    struct History: Sendable {
+        let projectID: UUID
+        let discardedCount: Int
+    }
+
     /// Offset-independent classifications survive retention shifts without reparsing command output.
     private struct Record: Sendable {
         let inspection: Bool
+        let activity: BuildActivity
         let evidence: BuildRunEvidence
 
         init(_ raw: String) {
             inspection = BuildActivityGroup.isInspection(raw)
+            activity = BuildActivity(raw)
             var evidence = BuildRunEvidence()
-            evidence.record(raw, offset: 0)
+            evidence.record(raw, offset: 0, parsed: activity)
             self.evidence = evidence
         }
     }
 
     private var source: [String] = []
     private var records: [String: Record] = [:]
+    private var rowActivities: [Int: BuildActivity] = [:]
     private var omittedSummaryOffset: Int?
+    private var presentationBase = 0
+    private(set) var projectID: UUID?
+    private var allRows: [BuildActivityDisplayRow] = []
+    private var compactRows: [BuildActivityDisplayRow] = []
+    private var earlierAllCount = 0
+    private var earlierCompactCount = 0
     private(set) var groups: [BuildActivityGroup] = []
     private(set) var lastFailureOffset: Int?
     private(set) var currentRunGroupIndex: Int = 0
@@ -591,33 +681,95 @@ struct BuildActivityFeed: Sendable {
     var currentGroups: ArraySlice<BuildActivityGroup> { groups.dropFirst(currentRunGroupIndex) }
     var earlierGroups: ArraySlice<BuildActivityGroup> { groups.prefix(currentRunGroupIndex) }
 
+    /// Retrieve presentation details prepared with the same snapshot as the row offsets.
+    func activity(at offset: Int) -> BuildActivity? { rowActivities[offset] }
+
+    /// Read prepared rows without rebuilding the saved timeline during view updates.
+    func displayRows(compact: Bool, includingEarlier: Bool, expanded: Set<Int>) -> ArraySlice<BuildActivityDisplayRow> {
+        if !compact { return allRows.dropFirst(includingEarlier ? 0 : earlierAllCount) }
+        if expanded.isEmpty { return compactRows.dropFirst(includingEarlier ? 0 : earlierCompactCount) }
+        return BuildActivityDisplayRow.rows(includingEarlier ? groups[...] : currentGroups,
+                                            compact: true, expanded: expanded)[...]
+    }
+
+    /// Count the rows in earlier runs for a jump to the most recent earlier record.
+    func earlierRowCount(compact: Bool, expanded: Set<Int>) -> Int {
+        if !compact { return earlierAllCount }
+        if expanded.isEmpty { return earlierCompactCount }
+        return BuildActivityDisplayRow.rows(earlierGroups, compact: true, expanded: expanded).count
+    }
+
+    /// Keep retained rows identified by their original position as the saved history drops its oldest records.
+    func presentationID(for id: BuildActivityDisplayRow.ID) -> BuildActivityDisplayRow.ID {
+        id.shifted(by: presentationBase)
+    }
+
+    /// Resolve an action from a rendered row against the currently displayed snapshot.
+    func eventOffset(for id: BuildActivityDisplayRow.ID) -> Int? {
+        guard case let .event(offset) = id.shifted(by: -presentationBase),
+              rowActivities[offset] != nil else { return nil }
+        return offset
+    }
+
+    /// Keep an open inspection group reachable when trimming changes its first member.
+    func retainedInspectionOffsets(_ expanded: Set<Int>, from previous: Self) -> Set<Int> {
+        guard !expanded.isEmpty, projectID == previous.projectID else { return [] }
+        let retainedMembers = Set(previous.groups.compactMap { group in
+            guard group.inspection, expanded.contains(group.id), let last = group.entries.last else { return nil as Int? }
+            return eventOffset(for: previous.presentationID(for: .event(last.offset)))
+        })
+        return Set(groups.compactMap { group in
+            guard group.inspection, group.entries.contains(where: { retainedMembers.contains($0.offset) }) else { return nil }
+            return group.id
+        })
+    }
+
     /// Rebuild when history was replaced or its omitted summary changed; report invalidated event offsets.
     @discardableResult mutating func refresh(_ events: [String], excludingSummary summary: String?) -> Bool {
         rebuild(events, excludingSummary: summary, shouldStop: { false }) ?? false
     }
 
     /// Prepare a complete, cancellable replacement from a value snapshot away from the main actor.
-    func projected(_ events: [String], excludingSummary summary: String?) async -> (feed: Self, offsetsChanged: Bool)? {
+    func projected(_ events: [String], excludingSummary summary: String?,
+                   history: History? = nil) async -> (feed: Self, offsetsChanged: Bool)? {
         guard !Task.isCancelled else { return nil }
         let worker = Task.detached(priority: .userInitiated) { () -> (feed: Self, offsetsChanged: Bool)? in
-            var feed = self
-            guard let offsetsChanged = feed.rebuild(events, excludingSummary: summary, shouldStop: { Task.isCancelled }),
+            let contextChanged = self.projectID != history?.projectID
+            var feed = contextChanged ? Self() : self
+            feed.projectID = history?.projectID
+            let offsetsChanged = feed.rebuild(events, excludingSummary: summary,
+                                              savedBase: history?.discardedCount, shouldStop: { Task.isCancelled })
+            guard offsetsChanged != nil || contextChanged,
                   !Task.isCancelled else { return nil }
-            return (feed, offsetsChanged)
+            return (feed, contextChanged || offsetsChanged == true)
         }
         return await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
     }
 
     /// Classify records and recompute offsets against one consistent saved history.
-    private mutating func rebuild(_ events: [String], excludingSummary summary: String?, shouldStop: () -> Bool) -> Bool? {
+    private mutating func rebuild(_ events: [String], excludingSummary summary: String?, savedBase: Int? = nil,
+                                  shouldStop: () -> Bool) -> Bool? {
         guard !shouldStop() else { return nil }
         let excluded = summary.flatMap { events.lastIndex(of: $0) }
-        guard events != source || excluded != omittedSummaryOffset else { return nil }
-        let existingOffsetsMatch = events.prefix(source.count).elementsEqual(source)
+        let baseChanged = savedBase.map { $0 != presentationBase } ?? false
+        guard baseChanged || events != source || excluded != omittedSummaryOffset else { return nil }
+        let existingOffsetsMatch = !baseChanged && events.prefix(source.count).elementsEqual(source)
         let appendOnly = excluded == omittedSummaryOffset && existingOffsetsMatch
+        if let savedBase {
+            presentationBase = savedBase
+        } else if !existingOffsetsMatch {
+            // Only reuse identities for an exact retained suffix. Give a replaced history a fresh range.
+            let firstRetained = events.first.flatMap { first in
+                source.indices.dropFirst(max(0, source.count - events.count)).first { index in
+                    source[index] == first && source[index...].elementsEqual(events.prefix(source.count - index))
+                }
+            }
+            presentationBase += firstRetained ?? source.count
+        }
         if !appendOnly {
             let retained = Set(events)
             records = records.filter { retained.contains($0.key) }
+            rowActivities.removeAll(keepingCapacity: true)
             groups = []
             lastFailureOffset = nil
             currentRunGroupIndex = 0
@@ -638,9 +790,18 @@ struct BuildActivityFeed: Sendable {
             guard index != excluded, Self.isVisible(event) else { continue }
             let record = records[event] ?? Record(event)
             records[event] = record
+            rowActivities[index] = record.activity
             BuildActivityGroup.append((index, event), inspection: record.inspection, to: &groups)
             if index >= evidenceStart, evidence.append(record.evidence, offset: index) { lastFailureOffset = index }
         }
+        guard !shouldStop() else { return nil }
+        allRows = BuildActivityDisplayRow.rows(earlierGroups, compact: false, expanded: [])
+        earlierAllCount = allRows.count
+        allRows.append(contentsOf: BuildActivityDisplayRow.rows(currentGroups, compact: false, expanded: []))
+        guard !shouldStop() else { return nil }
+        compactRows = BuildActivityDisplayRow.rows(earlierGroups, compact: true, expanded: [])
+        earlierCompactCount = compactRows.count
+        compactRows.append(contentsOf: BuildActivityDisplayRow.rows(currentGroups, compact: true, expanded: []))
         source = events
         omittedSummaryOffset = excluded
         return !existingOffsetsMatch
@@ -737,15 +898,15 @@ struct BuildRunEvidence: Sendable {
     }
 
     /// Count explicit file-change, command, recognized verification and failure records independently.
-    @discardableResult mutating func record(_ raw: String, offset: Int) -> Bool {
+    @discardableResult mutating func record(_ raw: String, offset: Int, parsed: BuildActivity? = nil) -> Bool {
         if raw == "Automatic improvement routines skipped for this request" { skippedAutomaticRoutines = true }
         if raw.hasPrefix("Improvement run requested · ") { routineOnly = true }
-        let failed = BuildActivity.isFailure(raw)
+        let failed = parsed.map { $0.result == "failed" || $0.result == "errored" } ?? BuildActivity.isFailure(raw)
         if failed { failedSteps += 1 }
         if raw.hasPrefix("File changes · completed\n") {
             changeRecords += 1
             lastChangeOffset = offset
-            let activity = BuildActivity(raw)
+            let activity = parsed ?? BuildActivity(raw)
             lastChangeDetail = activity.detail
             namedPaths.formUnion(activity.namedPaths)
         }

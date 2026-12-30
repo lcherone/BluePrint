@@ -266,6 +266,7 @@ struct MainView: View {
     @State private var requestMode = RequestMode.plan
     @State private var includeImprovementRoutines = false
     @State private var preferConversationGrowth = false
+    @State private var scrollingConversationProject: UUID?
 
     var body: some View {
         workspaceContent
@@ -351,6 +352,7 @@ struct MainView: View {
                     }
                     ConversationPane(inspector: $inspector, requestMode: $requestMode,
                                      includeImprovementRoutines: $includeImprovementRoutines,
+                                     scrollingConversationProject: $scrollingConversationProject,
                                      composerFocus: $composerFocused, onPreparePlanningStarter: preparePlanningStarter)
                         .id(ProjectPaneIdentity.conversation(ws.selected))
                         .frame(minWidth: 360, idealWidth: 620, maxWidth: .infinity, maxHeight: .infinity)
@@ -360,7 +362,7 @@ struct MainView: View {
                         IdeaWorkbookInspector(studio: studio)
                             .id(ws.selected).frame(minWidth: 280, idealWidth: 360, maxWidth: 750)
                     } else if inspector, ws.project != nil, !ws.isIdea {
-                        Inspector(onExploreDesignConcept: {
+                        Inspector(scrollingConversationProject: $scrollingConversationProject, onExploreDesignConcept: {
                             preparePlanningStarter(hasSpecification ?
                                 "Let's explore visual directions for the current specification. I'd like self-contained design concepts for " :
                                 "Let's explore visual directions for my idea. I'd like self-contained design concepts for ")
@@ -685,13 +687,18 @@ struct MainView: View {
 
 /// Surface improvement activity alongside chat without invalidating the conversation on each build event.
 private struct ImprovementRunOverview: View {
+    private enum RecommendationEntry { case count, featured }
+
     @Environment(Workspace.self) private var ws
+    @FocusState private var focusedRecommendationEntry: RecommendationEntry?
     let onDiscuss: (ImprovementWorkItem) -> Void
     let onOpenAgents: () -> Void
-    let onReviewPreparedTask: (UUID) -> Void
+    let onReviewTask: (RecommendationTaskDestination) -> Void
     @State private var showChecklist = false
     @State private var showSuggestions = false
-    @State private var preparedTaskToReview: UUID?
+    @State private var taskToReview: RecommendationTaskDestination?
+    @State private var recommendationToDiscuss: ImprovementWorkItem?
+    @State private var reviewingProjectID: UUID?
     @State private var featuredSuggestionID: UUID?
 
     var body: some View {
@@ -711,13 +718,13 @@ private struct ImprovementRunOverview: View {
                     Spacer(minLength: 4)
                     if hasSuggestionHistory {
                         Button {
-                            featuredSuggestionID = nil
-                            showSuggestions = true
+                            openRecommendationReview()
                         } label: {
                             Label(ImprovementWorkItem.recommendationCountLabel(suggestions.count), systemImage: "lightbulb")
                                 .font(.caption.weight(.medium))
                         }.buttonStyle(.bordered)
-                            .accessibilityLabel("Review suggested next steps, \(suggestions.count) new")
+                            .accessibilityLabel(ImprovementWorkItem.recommendationReviewLabel(suggestions.count))
+                            .focused($focusedRecommendationEntry, equals: .count)
                     }
                     Button {
                         showChecklist = true
@@ -758,8 +765,7 @@ private struct ImprovementRunOverview: View {
                 }
                 if let next = suggestions.first {
                     Button {
-                        featuredSuggestionID = next.id
-                        showSuggestions = true
+                        openRecommendationReview(featuring: next.id)
                     } label: {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Image(systemName: "lightbulb").foregroundStyle(BlueprintForm.focus)
@@ -772,6 +778,7 @@ private struct ImprovementRunOverview: View {
                     }.buttonStyle(.plain)
                         .help(next.suggestion?.reason ?? "Review the recommendation")
                         .accessibilityLabel("Suggested next step: \(next.title)")
+                        .focused($focusedRecommendationEntry, equals: .featured)
                 }
                 if active != nil {
                     if let timing = ws.routineTiming, timing.target > 0 {
@@ -804,20 +811,44 @@ private struct ImprovementRunOverview: View {
                 .sheet(isPresented: $showChecklist) {
                     ImprovementChecklistView(onDiscuss: onDiscuss).environment(ws)
                 }
-                .sheet(isPresented: $showSuggestions, onDismiss: reviewPreparedTask) {
-                    NextStepSuggestionsView(featuredSuggestionID: featuredSuggestionID, onDiscuss: onDiscuss, onReviewPreparedTask: { id in
-                        preparedTaskToReview = id
+                .sheet(isPresented: $showSuggestions, onDismiss: {
+                    finishRecommendationReview(visibleFeaturedID: suggestions.first?.id)
+                }) {
+                    NextStepSuggestionsView(featuredSuggestionID: featuredSuggestionID, onDiscuss: { item in
+                        recommendationToDiscuss = item
+                        showSuggestions = false
+                    }, onReviewTask: { destination in
+                        taskToReview = destination
                         showSuggestions = false
                     }).environment(ws)
                 }
         }
     }
 
-    /// Hand off to the existing queue once the recommendation sheet has closed.
-    private func reviewPreparedTask() {
-        guard let id = preparedTaskToReview else { return }
-        preparedTaskToReview = nil
-        onReviewPreparedTask(id)
+    /// Bind a recommendation review and its return destination to the current project.
+    private func openRecommendationReview(featuring id: UUID? = nil) {
+        reviewingProjectID = ws.selected
+        featuredSuggestionID = id
+        showSuggestions = true
+    }
+
+    /// Restore or transfer focus after the sheet releases the workspace window.
+    private func finishRecommendationReview(visibleFeaturedID: UUID?) {
+        let discussion = recommendationToDiscuss
+        let destination = taskToReview
+        let projectID = reviewingProjectID
+        let sourceID = featuredSuggestionID
+        recommendationToDiscuss = nil
+        taskToReview = nil
+        reviewingProjectID = nil
+        guard let projectID, ws.selected == projectID else { return }
+        if let discussion {
+            onDiscuss(discussion)
+        } else if let destination {
+            onReviewTask(destination)
+        } else {
+            focusedRecommendationEntry = sourceID != nil && sourceID == visibleFeaturedID ? .featured : .count
+        }
     }
 }
 
@@ -937,10 +968,13 @@ private struct DevelopmentQueueView: View {
     @State private var editing: QueuedDevelopmentTask?
     @State private var removing: QueuedDevelopmentTask?
     @State private var queueContentHeight: CGFloat?
+    @State private var visibleTaskID: UUID?
     let onReviewHistory: () -> Void
-    var preparedTaskID: UUID? = nil
+    var destination: RecommendationTaskDestination?
 
     var body: some View {
+        let preparedTaskID: UUID? = if case .prepared(let id) = destination { id } else { nil }
+        let approvedTaskID: UUID? = if case .approved(let id) = destination { id } else { nil }
         let tasks = ws.project?.developmentQueue ?? []
         let drafts = ws.project?.preparedTasks ?? []
         let selectedDraft = drafts.first { $0.id == preparedTaskID }
@@ -990,6 +1024,15 @@ private struct DevelopmentQueueView: View {
                                               if task.dispatching == true { removing = task }
                                               else { ws.removeQueuedTask(task.id) }
                                           })
+                                .overlay {
+                                    if approvedTaskID == task.id {
+                                        RoundedRectangle(cornerRadius: 10)
+                                            .strokeBorder(BlueprintForm.focus, lineWidth: 2)
+                                            .allowsHitTesting(false)
+                                            .accessibilityHidden(true)
+                                    }
+                                }
+                                .id(task.id)
                         }
                         if !otherDrafts.isEmpty {
                             if !tasks.isEmpty { Divider().padding(.vertical, 4) }
@@ -1001,7 +1044,12 @@ private struct DevelopmentQueueView: View {
                             ForEach(otherDrafts) { task in PreparedDevelopmentTaskCard(task: task, placement: .queue).id(task.id) }
                         }
                     }.padding(2)
+                        .scrollTargetLayout()
                         .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { queueContentHeight = $0 }
+                }
+                .scrollPosition(id: $visibleTaskID, anchor: .center)
+                .task(id: approvedTaskID) {
+                    if let approvedTaskID { visibleTaskID = approvedTaskID }
                 }
                 .frame(height: min(400, max(80, queueContentHeight ?? CGFloat(tasks.count * 106 + drafts.count * 185))))
             }
@@ -1225,6 +1273,7 @@ private struct QueuedTaskReviewSheet: View {
     @State private var title: String
     @State private var includeRoutines: Bool
     @State private var reviewError: String?
+    @State private var referenceReview: Workspace.DevelopmentReferenceReview?
     let task: QueuedDevelopmentTask
 
     init(task: QueuedDevelopmentTask) {
@@ -1270,22 +1319,27 @@ private struct QueuedTaskReviewSheet: View {
                 Text("No previously approved routine passes are available for this task.")
                     .font(.caption).foregroundStyle(BlueprintForm.secondaryText)
             }
-            if !task.images.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Reference images (\(task.images.count))").font(.callout.weight(.medium))
-                    ScrollView(.horizontal) {
-                        HStack(alignment: .top, spacing: 10) {
-                            ForEach(task.images, id: \.self) { file in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    BlueprintThumbnail(file: file, root: ws.project?.root, width: 110, height: 72)
-                                        .frame(width: 110, height: 72)
-                                    Text(Artifact(path: file, text: "", hash: nil).designImageName)
-                                        .font(.caption).foregroundStyle(BlueprintForm.secondaryText)
-                                        .lineLimit(1).truncationMode(.middle).help(URL(fileURLWithPath: file).lastPathComponent)
-                                }.frame(width: 110, alignment: .leading)
-                            }
+            if let referenceReview {
+                TaskReferenceReviewGallery(paths: referenceReview.references.map(\.path), width: 110, height: 108) { index, _ in
+                    let reference = referenceReview.references[index]
+                    Group {
+                        if let preview = reference.preview {
+                            Image(decorative: preview, scale: 1).resizable().scaledToFit()
+                        } else {
+                            Image(systemName: "photo.badge.exclamationmark").font(.title2)
+                                .foregroundStyle(BlueprintForm.warning)
                         }
-                    }.frame(height: 100)
+                    }.frame(width: 110, height: 72, alignment: reference.preview == nil ? .center : .leading)
+                    if let issue = reference.issue {
+                        Text(issue).font(.caption).foregroundStyle(BlueprintForm.warning)
+                            .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if referenceReview.hashes == nil {
+                    Button("Reload reference images") {
+                        self.referenceReview = ws.reviewQueuedTaskReferences(task.id)
+                        reviewError = nil
+                    }
                 }
             }
             Text("Approving confirms the revised scope against the current specification and references.")
@@ -1301,18 +1355,51 @@ private struct QueuedTaskReviewSheet: View {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("Approve changes") {
-                    if ws.editQueuedTask(task.id, brief: brief, includeRoutines: includeRoutines && passCount > 0, title: title) {
+                    if ws.editQueuedTask(task.id, brief: brief, includeRoutines: includeRoutines && passCount > 0,
+                                         title: title, reviewedReferenceHashes: referenceReview?.hashes) {
                         dismiss()
                     } else {
-                        let failure = ws.error ?? "This task could not be updated. Your edits remain here."
-                        reviewError = task.images.isEmpty ? failure :
-                            failure + " If a reference is missing, remove this entry and attach the intended images to a new task."
+                        reviewError = ws.error ?? "This task could not be updated. Your edits remain here."
+                        referenceReview = ws.reviewQueuedTaskReferences(task.id)
                     }
                 }.blueprintPrimaryAction()
-                    .disabled(brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title.trimmingCharacters(in: .whitespacesAndNewlines).count > 100)
+                    .disabled(brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                              title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                              title.trimmingCharacters(in: .whitespacesAndNewlines).count > 100 ||
+                              (!task.images.isEmpty && referenceReview?.hashes == nil))
             }
         }
         .padding(22).frame(width: 520)
+        .task { referenceReview = ws.reviewQueuedTaskReferences(task.id) }
+    }
+}
+
+/// Show the reference attachments in queued and retry approval sheets.
+struct TaskReferenceReviewGallery<Preview: View>: View {
+    let paths: [String]
+    let width: CGFloat
+    let height: CGFloat
+    @ViewBuilder var preview: (Int, String) -> Preview
+
+    var body: some View {
+        if !paths.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Reference images (\(paths.count))").font(.callout.weight(.medium))
+                ScrollView(.horizontal) {
+                    HStack(alignment: .top, spacing: 10) {
+                        ForEach(paths.indices, id: \.self) { index in
+                            let file = paths[index]
+                            VStack(alignment: .leading, spacing: 4) {
+                                preview(index, file)
+                                Text(Artifact(path: file, text: "", hash: nil).designImageName)
+                                    .font(.caption).foregroundStyle(BlueprintForm.secondaryText)
+                                    .lineLimit(1).truncationMode(.middle).help(URL(fileURLWithPath: file).lastPathComponent)
+                            }.frame(width: width, alignment: .leading)
+                        }
+                    }
+                }.frame(height: height + 28)
+            }
+        }
     }
 }
 
@@ -1322,6 +1409,7 @@ private struct ConversationPane: View {
     @Binding var inspector: Bool
     @Binding var requestMode: RequestMode
     @Binding var includeImprovementRoutines: Bool
+    @Binding var scrollingConversationProject: UUID?
     let composerFocus: Binding<Bool>
     let onPreparePlanningStarter: (String) -> Void
     @State private var followConversation = true
@@ -1329,7 +1417,10 @@ private struct ConversationPane: View {
     @State private var shiftingHistory = false
     // Let the lazy stack lay out its first rows before the appearance callback anchors the latest message.
     @State private var conversationPosition = ScrollPosition()
-    @State private var scrollingConversation = false
+    private var scrollingConversation: Bool {
+        guard let scrollingConversationProject else { return false }
+        return scrollingConversationProject == ws.selected
+    }
     @State private var latestScrollPending = false
     @State private var composerWidth: CGFloat = 360
     @State private var composerHeight: CGFloat = BlueprintComposerMetrics.minimumHeight
@@ -1342,7 +1433,7 @@ private struct ConversationPane: View {
     @State private var streamingMessageID = UUID()
     @State private var showIdeaImport = false
     @State private var showDevelopmentQueue = false
-    @State private var developmentQueueDraftID: UUID?
+    @State private var developmentQueueDestination: RecommendationTaskDestination?
     @State private var readingMessage: Message?
     @State private var readingQuery: String?
     @FocusState private var searchFocused: Bool
@@ -1371,7 +1462,7 @@ private struct ConversationPane: View {
                     }, onOpenAgents: {
                         inspector = true
                         ws.tab = "Build"
-                    }, onReviewPreparedTask: { openDevelopmentQueue(preparedTaskID: $0) })
+                    }, onReviewTask: { openDevelopmentQueue(at: $0) })
                 }
                 if showConversationSearch { conversationSearchBar(project) }
                 if project.isIdea && project.messages.isEmpty && !ws.planning && !ws.startingPlan && !ws.imageGenerating {
@@ -1413,7 +1504,8 @@ private struct ConversationPane: View {
                 } else {
                     Group {
                         let range = conversationWindow.range(total: project.messages.count)
-                        let retryRequests = retryRequests(in: project.messages, range: range)
+                        let compactRows = lightweightConversation
+                        let retryRequests = compactRows ? [:] : retryRequests(in: project.messages, range: range)
                         let preparedByReply = Dictionary(grouping: project.preparedTasks, by: \.replyMessageID)
                         VStack(spacing: 6) {
                             ScrollView {
@@ -1426,7 +1518,7 @@ private struct ConversationPane: View {
                                     }
                                     ForEach(project.messages[range]) { message in
                                         VStack(alignment: .leading, spacing: 10) {
-                                            if lightweightConversation {
+                                            if compactRows {
                                                 concurrentMessagePreview(message)
                                             } else {
                                                 messageRow(message, precedingRequest: retryRequests[message.id])
@@ -1454,7 +1546,7 @@ private struct ConversationPane: View {
                                         if ws.building || ws.startingBuild {
                                             LiveDevelopmentProgressCard(onHeightChange: {
                                                 if !ws.planning && !ws.startingPlan && !ws.imageGenerating { scrollToLatest() }
-                                            }).id(ws.developmentProgress.id)
+                                            }).id(ws.developmentProgressID)
                                         }
                                         if ws.planning || ws.startingPlan || ws.imageGenerating {
                                             streamingRow(onHeightChange: scrollToLatest).padding(.bottom, 10).id(streamingMessageID)
@@ -1486,7 +1578,7 @@ private struct ConversationPane: View {
                             .onChange(of: ws.startingPlan) { _, starting in
                                 if starting {
                                     followConversation = true
-                                    scrollingConversation = false
+                                    if scrollingConversationProject == project.id { scrollingConversationProject = nil }
                                     conversationWindow.latest()
                                     scrollToLatest()
                                 }
@@ -1494,7 +1586,7 @@ private struct ConversationPane: View {
                             .onChange(of: ws.planning || ws.startingPlan || ws.imageGenerating) { _, _ in
                                 if followConversation { scrollToLatest() }
                             }
-                            .onChange(of: lightweightConversation) { _, _ in
+                            .onChange(of: compactRows) { _, _ in
                                 if followConversation { scrollToLatest() }
                             }
                             .onScrollGeometryChange(for: ScrollGeometry.self) { $0 } action: { previous, current in
@@ -1518,7 +1610,17 @@ private struct ConversationPane: View {
                                         shiftHistory(older: false, project: project)
                                     }
                                 }
-                                scrollingConversation = phase == .tracking || phase == .interacting || phase == .decelerating
+                                let scrolling = phase == .tracking || phase == .interacting || phase == .decelerating
+                                if scrolling {
+                                    if ws.selected == project.id && scrollingConversationProject != project.id {
+                                        scrollingConversationProject = project.id
+                                    }
+                                } else if scrollingConversationProject == project.id {
+                                    scrollingConversationProject = nil
+                                }
+                            }
+                            .onDisappear {
+                                if scrollingConversationProject == project.id { scrollingConversationProject = nil }
                             }
                             .onChange(of: conversationSearchJump) { _, _ in
                                 if showConversationSearch, let target = conversationSearchTarget,
@@ -1614,7 +1716,7 @@ private struct ConversationPane: View {
             if ws.planning || ws.startingPlan || ws.imageGenerating {
                 conversationPosition.scrollTo(id: streamingMessageID, anchor: .bottom)
             } else if ws.building || ws.startingBuild {
-                conversationPosition.scrollTo(id: ws.developmentProgress.id, anchor: .bottom)
+                conversationPosition.scrollTo(id: ws.developmentProgressID, anchor: .bottom)
             } else if let last = ws.project?.messages.last?.id {
                 conversationPosition.scrollTo(id: last, anchor: .bottom)
             } else {
@@ -1626,10 +1728,10 @@ private struct ConversationPane: View {
     /// Resolve retry targets once per visible window, avoiding repeated full-history scans for failed rows.
     private func retryRequests(in history: [Message], range: Range<Int>) -> [UUID: Message] {
         let visible = history[range]
-        guard visible.contains(where: { $0.role == "assistant" && $0.status != nil && $0.status != "pending" }) else { return [:] }
-        var previousRequest = history[..<range.lowerBound].last { $0.role == "user" }
+        guard let firstRetry = visible.firstIndex(where: { $0.role == "assistant" && $0.status != nil && $0.status != "pending" }) else { return [:] }
+        var previousRequest = history[..<firstRetry].last { $0.role == "user" }
         var requests: [UUID: Message] = [:]
-        for message in visible {
+        for message in visible[firstRetry...] {
             if message.role == "user" {
                 previousRequest = message
             } else if message.role == "assistant", message.status != nil, message.status != "pending" {
@@ -1681,11 +1783,16 @@ private struct ConversationPane: View {
         composerFocus.wrappedValue = true
     }
 
-    /// Open the existing queue at the exact draft without approving it.
-    private func openDevelopmentQueue(preparedTaskID: UUID? = nil) {
-        if let preparedTaskID,
-           ws.project?.preparedTasks.contains(where: { $0.id == preparedTaskID }) != true { return }
-        developmentQueueDraftID = preparedTaskID
+    /// Open the existing queue at the matching task without changing its approval.
+    private func openDevelopmentQueue(at destination: RecommendationTaskDestination? = nil) {
+        switch destination {
+        case .prepared(let id):
+            guard ws.project?.preparedTasks.contains(where: { $0.id == id }) == true else { return }
+        case .approved(let id):
+            guard ws.project?.developmentQueue?.contains(where: { $0.id == id }) == true else { return }
+        case nil: break
+        }
+        developmentQueueDestination = destination
         ws.setBlockingDialog("developmentQueue", presented: true)
         showDevelopmentQueue = true
     }
@@ -1730,7 +1837,7 @@ private struct ConversationPane: View {
                         DevelopmentQueueView(onReviewHistory: {
                             ws.tab = "Build"
                             inspector = true
-                        }, preparedTaskID: developmentQueueDraftID).environment(ws)
+                        }, destination: developmentQueueDestination).environment(ws)
                     }
             }
             if ws.project?.messages.isEmpty == false {
@@ -2453,7 +2560,7 @@ struct ApprovalView: View {
     @State private var rememberComputerDecision = true
     @FocusState private var reviewFocused: Bool
     /// Follow the build inspector's interruption state while this modal is displayed.
-    private var stoppingBuild: Bool { ws.currentActivity == "Stopping…" }
+    private var stoppingBuild: Bool { ws.buildStopStatus == .stopping }
 
     /// Describe the actual request type without implying that permission has been granted.
     private var requestTitle: String {
@@ -2484,7 +2591,7 @@ struct ApprovalView: View {
 
     /// Keep an unconfirmed interruption visibly retryable while the request remains pending.
     private var stopNeedsRetry: Bool {
-        ws.currentActivity.hasPrefix("Could not stop.") || ws.currentActivity.hasPrefix("Stop requested.")
+        ws.buildStopStatus == .unconfirmed
     }
 
     /// Explain requested access before a user decides, retaining the exact server payload for inspection.

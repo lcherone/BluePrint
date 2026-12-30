@@ -120,6 +120,9 @@ func testSuggestedNextSteps() throws {
     precondition(ImprovementWorkItem.recommendationCountLabel(0) == "Next steps")
     precondition(ImprovementWorkItem.recommendationCountLabel(1) == "1 next step")
     precondition(ImprovementWorkItem.recommendationCountLabel(3) == "3 next steps")
+    precondition(ImprovementWorkItem.recommendationReviewLabel(0) == "Review next steps")
+    precondition(ImprovementWorkItem.recommendationReviewLabel(1) == "Review 1 next step")
+    precondition(ImprovementWorkItem.recommendationReviewLabel(3) == "Review 3 next steps")
     for status in ImprovementWorkItem.Status.allCases {
         var item = items[0]
         item.status = status
@@ -147,6 +150,22 @@ func testSuggestedNextSteps() throws {
     precondition(reviewed.count == 3 && reviewed[0].id == items[0].id)
     precondition(reviewed[0].status == .dismissed && reviewed[0].effectivePriority == .low)
     precondition(reviewed[0].suggestion?.sourceTurns == ["turn-one", "turn-two"])
+    let originalReport = Message(role: "development", text: "Original evidence", developmentTurnID: "turn-one")
+    let repeatedReport = Message(role: "development", text: "Reproduced again", developmentTurnID: "turn-two")
+    let adjacentReport = Message(role: "development", text: "Another finding", developmentTurnID: "turn-three")
+    let wrongRole = Message(role: "user", text: "User context", developmentTurnID: "turn-one")
+    precondition(reviewed[0].recommendationSourceReport(in: [originalReport, repeatedReport, wrongRole, adjacentReport])?.id == repeatedReport.id)
+    precondition(reviewed[0].recommendationSourceReport(in: [originalReport, wrongRole, adjacentReport])?.id == originalReport.id)
+    precondition(reviewed[0].recommendationSourceReport(in: [repeatedReport, wrongRole, adjacentReport])?.id == repeatedReport.id)
+    precondition(reviewed[0].recommendationSourceReport(in: [wrongRole, adjacentReport]) == nil)
+    let repeatedUnchanged = ImprovementWorkItem.mergeSuggestions(report, turn: "turn-two", into: items)
+    precondition(repeatedUnchanged[0].recommendationSourceReport(in: [originalReport, repeatedReport])?.id == originalReport.id)
+    let repeatedAfterReview = ImprovementWorkItem.mergeSuggestions(nextReport, turn: "turn-two", into: [items[0]].map {
+        var item = $0
+        item.status = .pending
+        return item
+    })
+    precondition(repeatedAfterReview[0].recommendationSourceReport(in: [originalReport, repeatedReport])?.id == originalReport.id)
     precondition(!reviewed[1].isRoutineEligible)
     reviewed[1].userNotes = "Preserve workbook compatibility."
     reviewed[1].detail = "Latest fixture outcome."
@@ -437,6 +456,10 @@ func testPlanningContextAndLinks() throws {
     precondition(ExplicitDevelopmentRequest.kind(longBrief) == nil)
     precondition(ExplicitDevelopmentRequest.kind("please build: \n\t") == .missingBrief)
     precondition(ExplicitDevelopmentRequest.parse(".build it.! ") == .specification)
+    precondition(ExplicitDevelopmentRequest.kind("\nPlease .IMPLEMENT THE CURRENT SPECIFICATION!!.\u{00A0}") == .specification)
+    precondition(ExplicitDevelopmentRequest.kind("Please .build it !") == nil)
+    precondition(ExplicitDevelopmentRequest.kind("Please !build it\u{0301}") == nil)
+    precondition(ExplicitDevelopmentRequest.kind("! Follow-up\n" + String(repeating: "Résumé 🚀\n", count: 4_000)) == nil)
     let first = Artifact(path: ".blueprint/spec.md", text: String(repeating: "A", count: 100_000), hash: "one")
     let second = Artifact(path: ".blueprint/other.md", text: String(repeating: "B", count: 100_000), hash: "two")
     let context = PlannerContext.specifications([first, second], budget: 100)
@@ -765,6 +788,15 @@ func testHistoryMerge() {
     precondition(!BuildHistory.retainLatestTurnIdentities(in: &retained))
     retained.confirmBuildTurn("next")
     precondition(retained.recordedBuildItems == ["next/item"])
+    var checkpoint = Project(name: "Checkpoint", root: "/sample")
+    let batch = (0..<6).map { (text: "Record \($0)", key: "turn/item-\($0)") }
+    BuildHistory.appendCheckpoint(Array(batch.prefix(2)), to: &checkpoint, limit: 2)
+    precondition(checkpoint.events == ["Record 0", "Record 1"] && checkpoint.buildHistoryTrimmed != true)
+    BuildHistory.appendCheckpoint([batch[2]], to: &checkpoint, limit: 2)
+    precondition(checkpoint.events == ["Record 1", "Record 2"] && checkpoint.buildHistoryTrimmed == true)
+    BuildHistory.appendCheckpoint(Array(batch.suffix(3)), to: &checkpoint, limit: 2)
+    precondition(checkpoint.events == ["Record 4", "Record 5"])
+    precondition(checkpoint.recordedBuildItems == batch.map(\.key))
     let directive = #"::browser-complete{title="Verified fixture"}"#
     precondition(ActivityText.agentNarrative(directive).isEmpty)
     precondition(ActivityText.agentNarrative("Verified.\n" + directive + "\nBlueprint task result: complete") == "Verified.\nBlueprint task result: complete")
@@ -1019,10 +1051,20 @@ func testImprovementRoutines() throws {
     var customV02 = previousV02
     customV02.teamProfile = TeamProfile(weights: [:], targetAgents: 3)
     precondition(customV02.upgradingBundledPrompt() == customV02)
+    let previousV03URL = Bundle.main.url(forResource: "PreviousProductImprovementV03", withExtension: "md")!
+    var previousV03 = previousV02
+    previousV03.prompt = try String(contentsOf: previousV03URL, encoding: .utf8)
+    let upgradedV03 = previousV03.upgradingBundledPrompt()
+    precondition(upgradedV03.prompt == standard.prompt && upgradedV03.minimumWorkingMinutes == 60)
+    precondition(upgradedV03.name == previousV03.name && upgradedV03.teamProfile == previousV03.teamProfile)
+    previousV03.prompt += "\nPreserve my custom instructions."
+    precondition(previousV03.upgradingBundledPrompt() == previousV03)
+    precondition(standard.prompt.contains("70% implementation"))
     var bundledPass = ImprovementPass(routine: upgradedV02, number: 2, total: 2)
     precondition(bundledPass.instruction(scope: "Only settings").contains(standard.prompt))
     let secondPass = bundledPass.instruction(scope: "Only settings", reuseBundledMission: true)
     precondition(!secondPass.contains(standard.prompt))
+    precondition(secondPass.contains(DevelopmentWorkPolicy.instructions))
     bundledPass.continuation = 1
     let followup = bundledPass.instruction(scope: "Only settings", reuseBundledMission: true)
     precondition(bundledPass.instruction(scope: "Only settings").contains(standard.prompt), "Restore the full mission after context compaction")
@@ -1111,14 +1153,14 @@ func testSustainedImprovementTiming() throws {
     precondition(routine.minimumSeconds == 0)
     let legacy = try JSONDecoder().decode(ImprovementRoutine.self, from: JSONEncoder().encode(routine))
     precondition(legacy.minimumSeconds == 0)
-    routine.minimumWorkingMinutes = 15
+    routine.minimumWorkingMinutes = 60
     let decoded = try JSONDecoder().decode(ImprovementRoutine.self, from: JSONEncoder().encode(routine))
-    precondition(decoded.minimumSeconds == 900)
+    precondition(decoded.minimumSeconds == 3600)
     let passes = ImprovementPass.queue([decoded], automatic: true)
     var timing = ImprovementTiming(routine: decoded)
     let start = SuspendingClock().now
     timing.resume(at: start)
-    precondition(timing.description(at: start.advanced(by: .milliseconds(500))).contains("0m 0s active / 15m 0s minimum · 15m 0s remaining"))
+    precondition(timing.description(at: start.advanced(by: .milliseconds(500))).contains("0m 0s active / 1h 0m 0s minimum · 1h 0m 0s remaining"))
     timing.pause(at: start.advanced(by: .seconds(100)))
     // An approval wait and the gap before the next pass do not count.
     precondition(timing.elapsed(at: start.advanced(by: .seconds(300))) == 100)
@@ -1133,10 +1175,18 @@ func testSustainedImprovementTiming() throws {
     precondition(continuation.continuation == 1 && continuation.routine.id == decoded.id)
     timing.prepareTurn(at: start.advanced(by: .seconds(600)))
     timing.resume(at: start.advanced(by: .seconds(600)))
-    timing.finishTurn(at: start.advanced(by: .seconds(1200)))
-    precondition(timing.elapsed(at: start.advanced(by: .seconds(1200))) == 900)
-    precondition(timing.continuation(after: continuation, at: start.advanced(by: .seconds(1200))) == nil)
-    precondition(timing.description(at: start.advanced(by: .seconds(1200))).contains("minimum reached"))
+    timing.finishTurn(at: start.advanced(by: .seconds(3899)))
+    let resumed = start.advanced(by: .seconds(4000))
+    precondition(timing.elapsed(at: resumed) == 3599)
+    let finalContinuation = timing.continuation(after: continuation, at: resumed)!
+    precondition(finalContinuation.continuation == 2 && finalContinuation.routine.id == decoded.id)
+    timing.prepareTurn(at: resumed)
+    timing.resume(at: resumed)
+    let finished = resumed.advanced(by: .seconds(1))
+    timing.finishTurn(at: finished)
+    precondition(timing.elapsed(at: finished) == 3600)
+    precondition(timing.continuation(after: finalContinuation, at: finished) == nil)
+    precondition(timing.description(at: finished).contains("minimum reached"))
     var stalled = ImprovementTiming(routine: decoded)
     var observed = ImprovementTurnEvidence()
     observed.record(["type": "commandExecution", "status": "completed", "command": "swift test", "exitCode": 0])
@@ -1211,6 +1261,35 @@ func testSustainedImprovementTiming() throws {
     precondition(repeated.stopReason(summary: repeatedReport, evidence: verified) == nil)
     precondition(repeated.stopReason(summary: "  VERIFIED   the unchanged checks.\nBlueprint routine result: progress", evidence: verified) == nil)
     precondition(repeated.stopReason(summary: repeatedReport, evidence: verified)?.contains("verification-only report repeated") == true)
+
+    let citationFooter = """
+
+    <oai-mem-citation>
+    <citation_entries>
+    MEMORY.md:1-2|note=[fixture]
+    </citation_entries>
+    <rollout_ids>
+    019c6e27-e55b-73d1-87d8-4e01f1f75043
+    </rollout_ids>
+    </oai-mem-citation>
+    """
+    let citedReport = repeatedReport + "\n" + citationFooter
+    precondition(ImprovementTiming.marker(in: citedReport) == "progress")
+    precondition(verified.description(summary: citedReport).hasSuffix("agent reported progress"))
+    precondition(ImprovementTiming.marker(in: citedReport + "\nAdditional report text") == nil)
+    precondition(ImprovementTiming.marker(in: citedReport.replacingOccurrences(of: "</rollout_ids>\n", with: "")) == nil)
+    var citationOnly = ImprovementTiming(routine: bundled)
+    let noFindingReport = "Blueprint routine result: progress\n" + citationFooter
+    precondition(citationOnly.stopReason(summary: noFindingReport, evidence: verified) == nil)
+    precondition(citationOnly.stopReason(summary: noFindingReport, evidence: verified)?.contains("lacked observable") == true)
+    var citedTiming = ImprovementTiming(routine: bundled)
+    precondition(citedTiming.stopReason(summary: citedReport, evidence: verified) == nil)
+    precondition(citedTiming.stopReason(summary: repeatedReport, evidence: verified) == nil)
+    let changedCitation = citedReport.replacingOccurrences(of: "MEMORY.md:1-2", with: "MEMORY.md:3-4")
+    precondition(citedTiming.stopReason(summary: changedCitation, evidence: verified)?.contains("verification-only report repeated") == true)
+    precondition(citedTiming.stopReason(summary: "No remaining fixes.\nBlueprint routine result: exhausted\n" + citationFooter,
+                                       evidence: verified)?.contains("exhausted") == true)
+
     var distinct = ImprovementTiming(routine: bundled)
     for finding in ["Verified the first interaction.", "Identified a second reproducible issue.", "Verified a different build path."] {
         precondition(distinct.stopReason(summary: finding + "\nBlueprint routine result: progress", evidence: verified) == nil)
@@ -1236,6 +1315,7 @@ print("Sustained improvement duration checks passed")
 func testTeamPromptGenerator() throws {
     var profile = TeamProfile()
     precondition(profile.active.count == TeamDiscipline.allCases.count)
+    precondition(profile.prompt.contains(DevelopmentWorkPolicy.instructions))
     precondition(profile.shares.values.reduce(0, +) == 100)
     for preset in TeamPreset.allCases {
         profile.weights = preset.weights

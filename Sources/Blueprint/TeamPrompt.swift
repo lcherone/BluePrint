@@ -1,5 +1,12 @@
 import Foundation
 
+/// Shared effort and verification guidance for development handoffs and improvement routines.
+enum DevelopmentWorkPolicy {
+    static let instructions = """
+    Implementation-first verification policy: For implementation tasks, aim for roughly 70% of effort on delivering changes, 10% on discovery, 15% on verification and 5% on reporting. These are flexible targets, not quotas or limits on necessary checks. Follow explicit user requests and repository requirements; increase verification for security, data integrity, shared contracts and other high-risk changes. Prefer existing tests and add new ones when requested, required or needed to cover a real regression. Batch related changes before rebuilding or exercising the product. Run the smallest checks that establish the affected behavior, and reserve broader regression runs for cross-cutting integration or release milestones. Reuse passing evidence while the relevant code and environment remain unchanged. Assign one owner for shared checks; specialists should share their results and avoid duplicate verification. After sufficient checks pass, move to the next implementation task. During timed routines, spend the remaining time on meaningful changes; repeated passing checks, screenshots and reports alone are not new implementation progress. Explicit review, research and testing tasks may devote their effort to their requested outcome.
+    """
+}
+
 /// Disciplines available to a project's improvement team, with distinct implementation responsibilities.
 enum TeamDiscipline: String, CaseIterable, Codable, Identifiable {
     case reliability, architecture, performance, security, functionality, testing
@@ -32,7 +39,7 @@ enum TeamDiscipline: String, CaseIterable, Codable, Identifiable {
         case .performance: return "Measure real bottlenecks, latency, memory, startup and rendering performance. Implement focused optimizations with comparable before/after measurements."
         case .security: return "Review trust boundaries, authorization, input handling, data protection and dependency risks. Reproduce and fix defensive findings in safe local fixtures; verify the repaired boundaries."
         case .functionality: return "Discover missing or incomplete user journeys and implement useful, coherent functionality aligned with the product's approved purpose. Prefer complete workflows over speculative features."
-        case .testing: return "Inspect existing test coverage, write targeted regression and integration checks, exercise edge cases and run the appropriate project verification commands. Fix real failures and report actual evidence."
+        case .testing: return "Own shared verification when delegated. Reuse existing tests, add targeted coverage only for required or demonstrated gaps, and fix real failures. Share results so other specialists avoid duplicate checks."
         case .experience: return "Use the actual running application as a first-time and experienced user. Exercise onboarding, navigation, forms, settings, interruption and recovery; implement improvements that remove friction and clarify feedback."
         case .visualDesign: return "Inspect real screenshots across relevant screen sizes and states. Refine hierarchy, typography, spacing, alignment, contrast, layouts, components and visual cohesion. Rebuild and compare authentic before/after screenshots."
         case .accessibility: return "Exercise keyboard navigation, focus, accessible names, readable contrast, assistive technologies and reduced-motion behavior where supported. Implement fixes and verify actual accessibility behavior."
@@ -120,7 +127,7 @@ enum TeamWorkflow: String, Codable, CaseIterable, Identifiable {
             - Review and verification: independently inspect completed changes against their acceptance criteria. Exercise the affected application workflow, inspect real screenshots where applicable and validate regressions. Return specific failed checks and evidence to the implementation owner for correction.
             - Coordination and integration: maintain the queue and shared project knowledge, resolve overlapping ownership and dependencies, integrate verified work in dependency order as it finishes, and keep the final product runnable.
 
-            Keep the roles overlapping where authorized capacity permits. Reserve useful review capacity as work completes, rotate roles when there are fewer agents than roles, and execute sequentially when necessary. The concurrent specialist limit, enabled disciplines, relative effort, permissions and user-authorized time remain the same across all roles. Do not invent work, duplicate investigations or spawn extra workers merely to fill a role.
+            Keep the roles overlapping where authorized capacity permits. Allocate review capacity according to outstanding risk, return available reviewers to implementation when checks pass, rotate roles when there are fewer agents than roles, and execute sequentially when necessary. The concurrent specialist limit, enabled disciplines, relative effort, permissions and user-authorized time remain the same across all roles. Do not invent work, duplicate investigations or spawn extra workers merely to fill a role.
 
             Track each work item through discovered, assigned, implemented, verified and integrated states, or mark it blocked with a concrete reason. An item is complete when its acceptance criteria and relevant checks pass and its result has been integrated into the authorized project state. Reopen an item for a demonstrated regression. Continue discovering independently while verification and integration are in progress. Before the pass ends, finish pending verification, resolve integration and summarize concrete delivered improvements, measured or observed results and outstanding blockers.
             """
@@ -193,9 +200,11 @@ struct TeamProfile: Codable, Equatable {
 
         ## 3. Implement, test and refine continuously
 
-        For each coherent task, reproduce or establish the problem, implement the smallest valuable improvement, rebuild or reload where applicable, and exercise realistic workflows using safe local fixtures. Run targeted automated checks; run broader verification for high-impact changes. Investigate failures, fix regressions and rerun relevant checks. For UI or UX changes, capture actual before/after screenshots, inspect the result, exercise navigation and interactions, and refine meaningful deficiencies. Use supported browser or native computer interaction tools where available. Report actual evidence, distinguish attempted checks from verified results and disclose unavailable capabilities.
+        For each coherent task, establish the problem and implement the smallest valuable improvement. Batch related changes, rebuild or reload where applicable, and exercise affected workflows using safe local fixtures. Investigate failures and rerun relevant checks after fixes. For material visual changes, compare representative actual screenshots and refine meaningful deficiencies. Use supported browser or native computer interaction tools where available. Report actual evidence, distinguish attempted checks from verified results and disclose unavailable capabilities.
 
         Review code, behavior, usability, visual consistency, accessibility and copy where relevant to the change. Keep the README and relevant documentation accurate. Avoid cosmetic churn, speculative rewrites and excessive verification cycles. If a task is blocked, continue useful independent tasks within enabled areas.
+
+        \(DevelopmentWorkPolicy.instructions)
 
         ## 4. Integrate and repeat
 

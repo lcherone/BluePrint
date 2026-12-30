@@ -30,6 +30,8 @@ extension Workspace {
         if building, project?.developmentTaskRun?.workItemID == id { return .running }
         if let task = project?.developmentQueue?.first(where: { $0.workItemID == id }) {
             if planningRecommendationTaskID == task.id { return .planning }
+            if queuedTaskNeedsReview(task) { return .needsReview }
+            if project?.developmentQueuePaused == true { return .paused }
             if task.needsRecommendationPlan == true { return .queuedForPlanning }
             return .waiting
         }
@@ -49,9 +51,17 @@ private enum RecommendationDevelopmentState: String {
     case queuedForPlanning = "Queued for planning"
     case planning = "Planning"
     case waiting = "Ready to implement"
+    case paused = "Queue paused"
+    case needsReview = "Task review required"
     case running = "Implementing"
 
     var reservesWork: Bool { self != .prepared }
+}
+
+/// Choose which existing task the recommendation review reveals in the development queue.
+enum RecommendationTaskDestination {
+    case prepared(UUID)
+    case approved(UUID)
 }
 
 /// Compact, shared empty state for the narrow project inspector.
@@ -140,8 +150,54 @@ struct BlueprintHandoffCopyButton: View {
     }
 }
 
+/// Ask for explicit approval of the attachment previews before retrying the prior task.
+private struct RetryReferenceReviewSheet: View {
+    @Environment(Workspace.self) private var ws
+    let review: Workspace.RetryReferenceReview
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            Text("Review retry attachments").font(.title2.weight(.semibold))
+            Text("Verify the current images before retrying the original task.")
+                .font(.callout).foregroundStyle(BlueprintForm.secondaryText)
+            TaskReferenceReviewGallery(paths: review.references.map(\.path), width: 220, height: 174) { index, _ in
+                let reference = review.references[index]
+                Group {
+                    if let preview = reference.preview {
+                        Image(decorative: preview, scale: 1).resizable().scaledToFit()
+                    } else {
+                        Image(systemName: "photo.badge.exclamationmark").font(.title2)
+                            .foregroundStyle(BlueprintForm.warning)
+                    }
+                }.frame(width: 220, height: 150)
+                if let issue = reference.issue {
+                    Text(issue).font(.caption).foregroundStyle(BlueprintForm.warning)
+                }
+            }
+            if review.hashes == nil {
+                Text("Restore the unavailable images, then close this review and try again.")
+                    .font(.callout).foregroundStyle(BlueprintForm.secondaryText)
+            }
+            PendingApprovalNotice()
+            HStack {
+                Button("Cancel") { ws.cancelRetryReferenceReview() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Approve attachments and retry") {
+                    Task { await ws.retryDevelopmentTask(approvingReview: review.id) }
+                }.blueprintPrimaryAction().disabled(ws.busy || review.hashes == nil)
+            }
+        }.padding(22).frame(width: 520)
+    }
+}
+
 /// Present real development state, routine progress and chronological activity.
 struct BuildInspector: View {
+    /// Pair a saved navigation offset with the identity used by SwiftUI across retention updates.
+    private struct PresentedActivityRow: Identifiable {
+        let id: BuildActivityDisplayRow.ID
+        let row: BuildActivityDisplayRow
+    }
+
     @Environment(Workspace.self) private var ws
     let project: Project
     let onConfigure: () -> Void
@@ -156,6 +212,7 @@ struct BuildInspector: View {
     @State private var showTemporaryStorage = false
     @State private var showImprovementChecklist = false
     @State private var readingReport: Message?
+    @Binding var scrollingConversationProject: UUID?
     @Binding var feedProjection: BuildActivityFeed
     @State private var activityRefreshTask: Task<Void, Never>?
     @State private var activityRefreshPending = false
@@ -164,12 +221,12 @@ struct BuildInspector: View {
     @State private var showEarlierActivity = false
     @State private var activityWindow = ConversationWindow()
     @State private var expandedInspectionGroups: Set<Int> = []
-    @State private var expandedActivityEntries: Set<Int> = []
+    @State private var activityDisclosures = BuildActivityDisclosures()
     @State private var showActivitySearch = false
     @State private var specialistSearch = ""
     @State private var showAgents = true
     @State private var activityMode: ActivityMode = .updates
-    @State private var compactHeight = false
+    let compactHeight: Bool
     private var automaticPlan: BuildAutomaticPlan { BuildAutomaticPlan(project.routines) }
 
     /// Important updates remain visible in both modes; inspection details can be restored with one control.
@@ -180,11 +237,12 @@ struct BuildInspector: View {
 
     private var developmentActive: Bool { ws.startingBuild || ws.building }
 
+    private var activityScrolling: Bool { userScrolling || scrollingConversationProject == project.id }
+
+    private var activityRefreshPaused: Bool { concurrentPlan || activityScrolling || showActivitySearch }
+
     private var completionReport: BuildCompletionReport? { developmentActive ? nil : BuildCompletionReport(project) }
-    private var hasRetryableTask: Bool {
-        project.taskOutcome.map { $0 != .complete } == true
-            && (project.developmentTaskRun != nil || project.legacyRetryBrief != nil)
-    }
+    private var hasRetryableTask: Bool { project.canRetryDevelopmentTask }
     private var retryIsScoped: Bool {
         project.developmentTaskRun?.brief != nil || project.legacyRetryBrief != nil
     }
@@ -198,25 +256,25 @@ struct BuildInspector: View {
     }
     private var hasFinalSummary: Bool { !developmentActive && BuildCompletionReport.isAvailable(for: project) }
 
-    private var stopPending: Bool { ws.currentActivity == "Stopping…" }
+    private var stopPending: Bool { ws.buildStopStatus == .stopping }
 
     private var stopNeedsRetry: Bool {
-        ws.currentActivity.hasPrefix("Could not stop.") || ws.currentActivity.hasPrefix("Stop requested.")
+        ws.buildStopStatus == .unconfirmed
     }
 
     /// Apply rows and offset-sensitive navigation together on the main actor.
     private func applyActivityProjection(_ projection: (feed: BuildActivityFeed, offsetsChanged: Bool)) {
-        feedProjection = projection.feed
+        BuildTimingTrace.mark(.rowPublication)
         if projection.offsetsChanged {
-            // Retention or reconciliation can assign existing row offsets to completely different records.
-            expandedInspectionGroups.removeAll()
-            expandedActivityEntries.removeAll()
+            expandedInspectionGroups = projection.feed.retainedInspectionOffsets(expandedInspectionGroups, from: feedProjection)
         }
+        activityDisclosures.reconcile(from: feedProjection, to: projection.feed)
+        feedProjection = projection.feed
     }
 
     /// Keep one projection in flight, then catch up with the newest saved activity if it changed during the work.
     private func scheduleActivityRefresh(immediate: Bool = false) {
-        guard !concurrentPlan, !userScrolling else { return }
+        guard !activityRefreshPaused else { return }
         activityRefreshPending = true
         guard activityRefreshTask == nil else { return }
         activityRefreshTask = Task { @MainActor in
@@ -227,12 +285,14 @@ struct BuildInspector: View {
                     do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
                 }
                 guard !Task.isCancelled else { return }
-                guard !concurrentPlan, let current = ws.project, current.id == project.id else { break }
+                guard !activityRefreshPaused, let current = ws.project, current.id == project.id else { break }
                 activityRefreshPending = false
                 let runStart = ws.buildStarted
-                let projection = await feedProjection.projected(current.events, excludingSummary: ws.building ? nil : current.buildSummary)
+                let history = BuildActivityFeed.History(projectID: current.id, discardedCount: current.buildHistoryDiscardedCount ?? 0)
+                let projection = await feedProjection.projected(current.events, excludingSummary: ws.building ? nil : current.buildSummary,
+                                                                history: history)
                 guard !Task.isCancelled else { return }
-                guard !concurrentPlan, ws.selected == current.id else { break }
+                guard !activityRefreshPaused, ws.selected == current.id else { break }
                 if ws.buildStarted == runStart {
                     if let projection { applyActivityProjection(projection) }
                     let startedNewRun = pendingRunStart != nil && pendingRunStart == runStart
@@ -253,7 +313,9 @@ struct BuildInspector: View {
 
     /// Navigate after the refreshed activity rows have entered SwiftUI's view tree.
     private func requestActivityScroll() {
-        if !showActivitySearch && followLatest && !userScrolling { activityScrollRequest += 1 }
+        guard !showActivitySearch, followLatest, !userScrolling else { return }
+        BuildTimingTrace.mark(.activityScrollRequested)
+        activityScrollRequest += 1
     }
 
     /// Discard pending presentation work when the inspector or activity context changes.
@@ -305,12 +367,11 @@ struct BuildInspector: View {
     }
 
     var body: some View {
+        let _ = BuildTimingTrace.mark(.buildBodyEvaluation)
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: compactHeight ? 7 : 12) {
                 header
-                if let usage = ws.developmentUsage {
-                    BuildTokenUsage(usage: usage)
-                }
+                LiveBuildTokenUsage()
                 let waitingCount = (project.developmentQueue ?? []).filter { $0.dispatching != true }.count
                 if waitingCount > 0 {
                     let paused = project.developmentQueuePaused == true
@@ -327,21 +388,10 @@ struct BuildInspector: View {
                             .font(.caption).buttonStyle(.borderless).fixedSize()
                     }
                 }
-                if !showActivitySearch, !ws.specialists.isEmpty {
-                    DisclosureGroup(isExpanded: $showAgents) {
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 8) {
-                                ForEach(ws.specialists.sorted { $0.active && !$1.active }) { agent in
-                                    SpecialistActivityCard(agent: agent, runActive: developmentActive) {
-                                        specialistSearch = agent.id
-                                        showActivitySearch = true
-                                    }
-                                }
-                            }.padding(.vertical, 4)
-                        }.frame(maxHeight: compactHeight ? 115 : 210)
-                    } label: {
-                        Label(developmentActive ? "Agents · \(ws.specialists.filter(\.active).count) active" : "Agents · \(ws.specialists.count) observed", systemImage: "person.2")
-                            .font(.caption.weight(.medium))
+                if !showActivitySearch {
+                    BuildSpecialists(expanded: $showAgents, runActive: developmentActive, compactHeight: compactHeight) { id in
+                        specialistSearch = id
+                        showActivitySearch = true
                     }
                 }
                 if !showActivitySearch {
@@ -365,8 +415,7 @@ struct BuildInspector: View {
             }.padding(12)
             Divider()
             if showActivitySearch {
-                BuildActivitySearchView(events: project.events, excludingSummary: ws.building ? nil : project.buildSummary,
-                                        projectRoot: project.root, initialQuery: specialistSearch, onClose: {
+                BuildActivitySearchView(projectRoot: project.root, initialQuery: specialistSearch, onClose: {
                     specialistSearch = ""
                     showActivitySearch = false
                     activityWindow.latest()
@@ -383,11 +432,14 @@ struct BuildInspector: View {
             Divider()
             footer.padding(.horizontal, 14).padding(.vertical, 10)
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .onGeometryChange(for: Bool.self) { $0.size.height < 620 } action: { compact in
-                DispatchQueue.main.async { compactHeight = compact }
+            .onReceive(ws.activityCheckpoints) { id in
+                if id == project.id { scheduleActivityRefresh() }
             }
             .onChange(of: project.events) { _, _ in
-                // The search snapshot stays fixed, while the header continues to describe the live run.
+                // Restoring or trimming saved history can also change the regular project snapshot.
+                scheduleActivityRefresh()
+            }
+            .onChange(of: project.buildHistoryDiscardedCount) { _, _ in
                 scheduleActivityRefresh()
             }
             .onChange(of: project.buildSummary) { _, _ in
@@ -404,10 +456,15 @@ struct BuildInspector: View {
                 scheduleActivityRefresh(immediate: true)
             }
             .onChange(of: concurrentPlan) { _, paused in
-                cancelActivityRefresh()
                 if !paused {
                     activityWindow.latest()
                     followLatest = true
+                }
+            }
+            .onChange(of: activityRefreshPaused) { _, paused in
+                if paused {
+                    cancelActivityRefresh()
+                } else {
                     scheduleActivityRefresh(immediate: true)
                 }
             }
@@ -421,6 +478,14 @@ struct BuildInspector: View {
             .sheet(item: $readingReport) { message in
                 FullMessageReader(message: message, query: nil, renderedText: Project.presentableDevelopmentReport(message.text),
                                   onOpenURL: ws.openArtifactLink, onDone: { readingReport = nil }).environment(ws)
+            }
+            .sheet(isPresented: Binding(get: { ws.retryReferenceReview != nil }, set: { presented in
+                if !presented { ws.cancelRetryReferenceReview() }
+            })) {
+                if let review = ws.retryReferenceReview {
+                    RetryReferenceReviewSheet(review: review)
+                        .blueprintBlockingDialog("retry-reference-review").environment(ws)
+                }
             }
             .alert("Start a new development session?", isPresented: $confirmSessionReset) {
                 Button("Cancel", role: .cancel) {}
@@ -444,30 +509,7 @@ struct BuildInspector: View {
                 }
             }
             if developmentActive {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(ws.currentActivity.isEmpty ? "Preparing development session…" : ws.currentActivity)
-                        .font(.callout).foregroundStyle(BlueprintForm.secondaryText).lineLimit(compactHeight ? 2 : 3).fixedSize(horizontal: false, vertical: true)
-                        .help(ws.currentActivity)
-                    Spacer(minLength: 2)
-                    if ws.building, let start = ws.buildStarted {
-                        VStack(alignment: .trailing, spacing: 2) {
-                            if let frozen = ws.stalledSessionElapsed {
-                                Text("Recovery paused").font(.caption2)
-                                Text(ImprovementTiming.format(frozen)).font(.caption.monospacedDigit())
-                            } else if compactHeight {
-                                Text("Elapsed \(Text(start, style: .timer))")
-                                    .font(.caption2.monospacedDigit()).fixedSize()
-                            } else {
-                                Text("Session elapsed").font(.caption2)
-                                Text(start, style: .timer).font(.caption.monospacedDigit())
-                            }
-                        }.foregroundStyle(BlueprintForm.secondaryText)
-                            .help(ws.stalledSessionElapsed == nil ? "Session elapsed" : "Elapsed session time before Computer Use recovery")
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel("Elapsed session time")
-                            .accessibilityValue(ws.stalledSessionElapsed.map { Text(ImprovementTiming.format($0) + " · recovery paused") } ?? Text(start, style: .timer))
-                    }
-                }
+                BuildLiveStatus(compactHeight: compactHeight)
             }
             if project.buildRevision != nil || project.pendingBuildRevision != nil {
                 let pending = project.pendingBuildRevision
@@ -853,8 +895,10 @@ struct BuildInspector: View {
     }
 
     private var activityFeed: some View {
-        let rows = activityRows(showEarlierActivity ? feedProjection.groups[...] : feedProjection.currentGroups)
+        BuildTimingTrace.mark(.activityFeedEvaluation)
+        let rows = activityRows(includingEarlier: showEarlierActivity)
         let range = activityWindow.range(total: rows.count)
+        let displayedRange = (range.lowerBound + rows.startIndex)..<(range.upperBound + rows.startIndex)
         let atLatest = range.upperBound == rows.count
         return ScrollViewReader { proxy in
             VStack(spacing: 0) {
@@ -882,7 +926,7 @@ struct BuildInspector: View {
                     }
                 }.padding(.horizontal, 14).padding(.vertical, 8)
                 Divider()
-                if project.buildHistoryTrimmed == true {
+                if ws.project?.buildHistoryTrimmed == true {
                     Text("Showing retained activity. Older records were removed.")
                         .font(.caption2).foregroundStyle(BlueprintForm.secondaryText)
                         .padding(.horizontal, 14).padding(.top, 6)
@@ -895,7 +939,7 @@ struct BuildInspector: View {
                                 shiftActivity(older: true, rows: rows, proxy: proxy)
                             }.buttonStyle(.bordered).frame(maxWidth: .infinity).padding(.vertical, 8)
                         }
-                        ForEach(rows[range]) { row in
+                        ForEach(rows[displayedRange].map { PresentedActivityRow(id: feedProjection.presentationID(for: $0.id), row: $0) }) { row in
                             activityRow(row).id(row.id)
                         }
                         if !atLatest {
@@ -917,17 +961,7 @@ struct BuildInspector: View {
                                     .background(BlueprintForm.focus.opacity(0.055), in: RoundedRectangle(cornerRadius: BlueprintForm.radius))
                                     .padding(.top, 10).id("intermediate-summary")
                             }
-                            if !ws.buildStream.isEmpty {
-                                VStack(alignment: .leading, spacing: 7) {
-                                    HStack {
-                                        Label("Agent response", systemImage: "text.bubble").font(.caption.weight(.semibold)).foregroundStyle(BlueprintForm.focus)
-                                        Spacer()
-                                        BlueprintCopyButton(title: "Copy live preview", text: ws.buildStream, iconOnly: true)
-                                            .buttonStyle(.borderless)
-                                    }
-                                    Text(ws.buildStream).font(.callout).lineSpacing(3)
-                                }.padding(.vertical, 9)
-                            }
+                            LiveBuildAgentResponse()
                             if ws.hasCommandOutput {
                                 DisclosureGroup("Live command output", isExpanded: $liveOutputExpanded) {
                                     if liveOutputExpanded { LiveBuildCommandOutput() }
@@ -943,21 +977,25 @@ struct BuildInspector: View {
                 .defaultScrollAnchor(followLatest && !userScrolling && !hasFinalSummary && !concurrentPlan ? .bottom : nil, for: .sizeChanges)
                 .onScrollGeometryChange(for: ScrollGeometry.self) { $0 } action: { previous, current in
                     let next = atLatest && BlueprintScrollFollow.update(from: previous, to: current, following: followLatest, userScrolling: userScrolling)
-                    if next != followLatest { followLatest = next }
+                    if next != followLatest {
+                        BuildTimingTrace.mark(.followLatestWrite)
+                        followLatest = next
+                    }
                 }
                 .onScrollPhaseChange { _, phase, context in
+                    switch phase {
+                    case .tracking: BuildTimingTrace.mark(.scrollTracking)
+                    case .interacting: BuildTimingTrace.mark(.scrollInteracting)
+                    case .decelerating: BuildTimingTrace.mark(.scrollDecelerating)
+                    case .animating: BuildTimingTrace.mark(.scrollAnimating)
+                    case .idle: BuildTimingTrace.mark(.scrollIdle)
+                    @unknown default: break
+                    }
                     if userScrolling && phase == .idle {
                         followLatest = atLatest && BlueprintScrollFollow.nearEnd(context.geometry)
                     }
                     let scrolling = phase == .tracking || phase == .interacting || phase == .decelerating
-                    guard userScrolling != scrolling else { return }
                     userScrolling = scrolling
-                    if scrolling {
-                        // Keep the displayed rows steady through the gesture and its momentum.
-                        cancelActivityRefresh()
-                    } else {
-                        scheduleActivityRefresh(immediate: true)
-                    }
                 }
                 .onChange(of: followLatest) { _, value in
                     if value { activityWindow.latest() }
@@ -972,13 +1010,19 @@ struct BuildInspector: View {
                     requestActivityScroll()
                 }
                 .onAppear {
+                    BuildTimingTrace.mark(.activityFeedAppearance)
                     scheduleActivityRefresh(immediate: true)
                 }
                 .onDisappear { userScrolling = false }
                 .onChange(of: activityScrollRequest) { _, _ in
                     guard followLatest && !userScrolling else { return }
-                    if hasFinalSummary { proxy.scrollTo("summary", anchor: .top) }
-                    else { proxy.scrollTo("latest", anchor: .bottom) }
+                    if hasFinalSummary {
+                        BuildTimingTrace.mark(.activityScrollToSummary)
+                        proxy.scrollTo("summary", anchor: .top)
+                    } else {
+                        BuildTimingTrace.mark(.activityScrollToLatest)
+                        proxy.scrollTo("latest", anchor: .bottom)
+                    }
                 }
                 .onChange(of: ws.hasCommandOutput) { _, available in
                     if !available { liveOutputExpanded = false }
@@ -1000,8 +1044,7 @@ struct BuildInspector: View {
             Text("The timeline resumes when your planning or image request finishes. You can still search saved activity.")
                 .font(.callout).foregroundStyle(BlueprintForm.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("\(project.events.count) saved activity records")
-                .font(.caption.weight(.medium)).foregroundStyle(BlueprintForm.secondaryText)
+            BuildSavedActivityCount()
             if feedProjection.hasRunBoundary {
                 let evidence = feedProjection.evidence
                 Text("Last timeline counts: \(evidence.changeRecords) file-change events, \(evidence.completedCommands) completed commands, \(evidence.failedSteps) failures")
@@ -1111,7 +1154,7 @@ struct BuildInspector: View {
 
     /// Keep earlier evidence clearly labeled until a new run adds its own boundary.
     private var evidenceScopeTitle: String {
-        guard feedProjection.hasRunBoundary else { return project.buildHistoryTrimmed == true ? "Retained activity" : "Recorded activity" }
+        guard feedProjection.hasRunBoundary else { return ws.project?.buildHistoryTrimmed == true ? "Retained activity" : "Recorded activity" }
         return ws.startingBuild && !ws.building ? "Last recorded run" : "Recorded in this run"
     }
 
@@ -1147,10 +1190,11 @@ struct BuildInspector: View {
                    let group = groups.first(where: { $0.inspection && $0.entries.contains(where: { $0.offset == offset }) }) {
                     expandedInspectionGroups.insert(group.id)
                 }
-                let rows = activityRows(groups)
-                let target = BuildActivityDisplayRow.ID.event(offset)
-                if let index = rows.firstIndex(where: { $0.id == target }) {
-                    activityWindow.reveal(index, total: rows.count)
+                let rows = activityRows(includingEarlier: showEarlierActivity)
+                let savedTarget = BuildActivityDisplayRow.ID.event(offset)
+                if let index = rows.firstIndex(where: { $0.id == savedTarget }) {
+                    let target = feedProjection.presentationID(for: savedTarget)
+                    activityWindow.reveal(index - rows.startIndex, total: rows.count)
                     activityWindow.freeze(total: rows.count)
                     DispatchQueue.main.async { proxy.scrollTo(target, anchor: .center) }
                 }
@@ -1173,10 +1217,10 @@ struct BuildInspector: View {
     }
 
     /// Move through bounded pages while keeping a shared activity row in view.
-    private func shiftActivity(older: Bool, rows: [BuildActivityDisplayRow], proxy: ScrollViewProxy) {
+    private func shiftActivity(older: Bool, rows: ArraySlice<BuildActivityDisplayRow>, proxy: ScrollViewProxy) {
         guard let index = activityWindow.slide(older: older, total: rows.count) else { return }
         followLatest = false
-        let target = rows[index].id
+        let target = feedProjection.presentationID(for: rows[rows.startIndex + index].id)
         DispatchQueue.main.async { proxy.scrollTo(target, anchor: older ? .top : .bottom) }
     }
 
@@ -1185,14 +1229,15 @@ struct BuildInspector: View {
         showEarlierActivity.toggle()
         activityWindow.latest()
         if showEarlierActivity {
-            let rows = activityRows(feedProjection.groups[...])
-            let earlierCount = activityRows(feedProjection.earlierGroups).count
+            let rows = activityRows(includingEarlier: true)
+            let earlierCount = feedProjection.earlierRowCount(compact: activityMode == .updates,
+                                                             expanded: expandedInspectionGroups)
             if earlierCount > 0 {
                 let index = earlierCount - 1
                 followLatest = false
                 activityWindow.reveal(index, total: rows.count)
                 activityWindow.freeze(total: rows.count)
-                let target = rows[index].id
+                let target = feedProjection.presentationID(for: rows[index].id)
                 DispatchQueue.main.async { proxy.scrollTo(target, anchor: .center) }
             }
         } else {
@@ -1202,14 +1247,15 @@ struct BuildInspector: View {
     }
 
     /// Keep inspection summaries grouped, but expose expanded events to the outer lazy stack individually.
-    private func activityRows(_ groups: ArraySlice<BuildActivityGroup>) -> [BuildActivityDisplayRow] {
-        BuildActivityDisplayRow.rows(groups, compact: activityMode == .updates, expanded: expandedInspectionGroups)
+    private func activityRows(includingEarlier: Bool) -> ArraySlice<BuildActivityDisplayRow> {
+        feedProjection.displayRows(compact: activityMode == .updates, includingEarlier: includingEarlier,
+                                   expanded: expandedInspectionGroups)
     }
 
     /// Preserve exact event navigation and individual disclosure state across activity modes.
-    @ViewBuilder private func activityRow(_ row: BuildActivityDisplayRow) -> some View {
+    @ViewBuilder private func activityRow(_ presented: PresentedActivityRow) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            switch row {
+            switch presented.row {
             case let .inspection(offset, count):
                 let expanded = expandedInspectionGroups.contains(offset)
                 Button {
@@ -1225,9 +1271,11 @@ struct BuildInspector: View {
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityValue(expanded ? "Expanded" : "Collapsed").padding(.vertical, 9)
             case let .event(offset, raw):
-                BuildActivityRow(raw: raw, projectRoot: project.root, expanded: expandedActivityEntries.contains(offset), selectable: !developmentActive, onToggle: { open in
-                    if open { expandedActivityEntries.insert(offset); followLatest = false }
-                    else { expandedActivityEntries.remove(offset) }
+                BuildActivityRow(raw: raw, preparedActivity: feedProjection.activity(at: offset),
+                                 projectRoot: project.root, expanded: activityDisclosures.entries.contains(presented.id), selectable: !developmentActive, onToggle: { open in
+                    guard feedProjection.projectID == project.id, feedProjection.eventOffset(for: presented.id) != nil else { return }
+                    activityDisclosures.setExpanded(open, for: presented.id, in: feedProjection)
+                    if open { followLatest = false }
                 }, onOpenURL: ws.openArtifactLink).equatable()
             }
             Divider().padding(.leading, 32)
@@ -1309,7 +1357,80 @@ struct BuildInspector: View {
     }
 }
 
-/// Search a refreshable snapshot locally without competing with the live activity reader.
+/// Update the live label and elapsed time without making the timeline observe each activity change.
+private struct BuildLiveStatus: View {
+    @Environment(Workspace.self) private var ws
+    let compactHeight: Bool
+
+    var body: some View {
+        let activity = ws.currentActivity
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(activity.isEmpty ? "Preparing development session…" : activity)
+                .font(.callout).foregroundStyle(BlueprintForm.secondaryText).lineLimit(compactHeight ? 2 : 3).fixedSize(horizontal: false, vertical: true)
+                .help(activity)
+            Spacer(minLength: 2)
+            if ws.building, let start = ws.buildStarted {
+                let frozen = ws.stalledSessionElapsed
+                VStack(alignment: .trailing, spacing: 2) {
+                    if let frozen {
+                        Text("Recovery paused").font(.caption2)
+                        Text(ImprovementTiming.format(frozen)).font(.caption.monospacedDigit())
+                    } else if compactHeight {
+                        Text("Elapsed \(Text(start, style: .timer))")
+                            .font(.caption2.monospacedDigit()).fixedSize()
+                    } else {
+                        Text("Session elapsed").font(.caption2)
+                        Text(start, style: .timer).font(.caption.monospacedDigit())
+                    }
+                }.foregroundStyle(BlueprintForm.secondaryText)
+                    .help(frozen == nil ? "Session elapsed" : "Elapsed session time before Computer Use recovery")
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Elapsed session time")
+                    .accessibilityValue(frozen.map { Text(ImprovementTiming.format($0) + " · recovery paused") } ?? Text(start, style: .timer))
+            }
+        }
+    }
+}
+
+/// Observe token reports without rebuilding the timeline or resetting the usage disclosure.
+private struct LiveBuildTokenUsage: View {
+    @Environment(Workspace.self) private var ws
+
+    var body: some View {
+        if let usage = ws.developmentUsage {
+            BuildTokenUsage(usage: usage)
+        }
+    }
+}
+
+/// Scope specialist updates to their own section while preserving expansion through activity search.
+private struct BuildSpecialists: View {
+    @Environment(Workspace.self) private var ws
+    @Binding var expanded: Bool
+    let runActive: Bool
+    let compactHeight: Bool
+    let onSearch: (String) -> Void
+
+    var body: some View {
+        let agents = ws.specialists
+        if !agents.isEmpty {
+            DisclosureGroup(isExpanded: $expanded) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(agents.sorted { $0.active && !$1.active }) { agent in
+                            SpecialistActivityCard(agent: agent, runActive: runActive) { onSearch(agent.id) }
+                        }
+                    }.padding(.vertical, 4)
+                }.frame(maxHeight: compactHeight ? 115 : 210)
+            } label: {
+                Label(runActive ? "Agents · \(agents.filter(\.active).count) active" : "Agents · \(agents.count) observed",
+                      systemImage: "person.2")
+                    .font(.caption.weight(.medium))
+            }
+        }
+    }
+}
+
 /// Show the latest attributed objective, lifecycle and reported specialist message.
 private struct SpecialistActivityCard: View {
     let agent: SpecialistActivity
@@ -1348,9 +1469,19 @@ private struct SpecialistActivityCard: View {
     }
 }
 
+/// Keep checkpoint invalidations for the paused timeline count local to the label.
+private struct BuildSavedActivityCount: View {
+    @Environment(Workspace.self) private var ws
+
+    var body: some View {
+        let _ = BuildTimingTrace.mark(.savedCountEvaluation)
+        Text("\(ws.activityProject?.events.count ?? 0) saved activity records")
+            .font(.caption.weight(.medium)).foregroundStyle(BlueprintForm.secondaryText)
+    }
+}
+
 private struct BuildActivitySearchView: View {
-    let events: [String]
-    let excludingSummary: String?
+    @Environment(Workspace.self) private var ws
     let projectRoot: String
     var initialQuery = ""
     let onClose: () -> Void
@@ -1366,6 +1497,9 @@ private struct BuildActivitySearchView: View {
     @State private var expandedEntries: Set<Int> = []
     @State private var resultPage = 0
     @FocusState private var queryFocused: Bool
+
+    private var events: [String] { ws.activityProject?.events ?? [] }
+    private var excludingSummary: String? { ws.building ? nil : ws.project?.buildSummary }
 
     private struct SearchKey: Equatable {
         let query: String
@@ -1551,6 +1685,31 @@ private struct BuildActivitySearchView: View {
     }
 }
 
+/// Observe the live agent response without rebuilding saved activity rows on each text update.
+private struct LiveBuildAgentResponse: View {
+    @Environment(Workspace.self) private var ws
+
+    var body: some View {
+        let response = ws.buildStream
+        if !response.isEmpty {
+            let preview = MarkdownBlocks.activePreview(response, streaming: true)
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Label("Agent response", systemImage: "text.bubble").font(.caption.weight(.semibold)).foregroundStyle(BlueprintForm.focus)
+                    Spacer()
+                    BlueprintCopyButton(title: "Copy live agent response", text: response, iconOnly: true)
+                        .buttonStyle(.borderless)
+                }
+                if preview.truncated {
+                    Text("Earlier text is omitted from this live preview.")
+                        .font(.caption).foregroundStyle(BlueprintForm.secondaryText)
+                }
+                Text(preview.text).font(.callout).lineSpacing(3)
+            }.padding(.vertical, 9)
+        }
+    }
+}
+
 /// Observe the streaming preview only inside the expanded output disclosure.
 private struct LiveBuildCommandOutput: View {
     @Environment(Workspace.self) private var ws
@@ -1572,6 +1731,7 @@ private struct LiveBuildCommandOutput: View {
 /// Keep diagnostic output collapsed and bounded, including long commands and source listings.
 private struct BuildActivityRow: View, Equatable {
     let raw: String
+    var preparedActivity: BuildActivity? = nil
     let projectRoot: String
     let expanded: Bool
     var selectable = true
@@ -1599,7 +1759,7 @@ private struct BuildActivityRow: View, Equatable {
     }
 
     var body: some View {
-        let activity = BuildActivity(raw)
+        let activity = preparedActivity ?? BuildActivity(raw)
         let outcome = outcome(for: activity)
         return VStack(alignment: .leading, spacing: 8) {
             Button {
@@ -1886,12 +2046,23 @@ struct NextStepSuggestionsView: View {
     @Environment(Workspace.self) private var ws
     @Environment(\.dismiss) private var dismiss
     @State private var filter = "Suggested"
+    @State private var recommendationToReveal: UUID?
+    @FocusState private var filterFocused: Bool
+    @FocusState private var focusedNoteButton: UUID?
+    @FocusState private var focusedReportButton: UUID?
+    @FocusState private var noteEditorFocused: Bool
     @State private var noteItem: ImprovementWorkItem?
+    @State private var noteReturnTarget: UUID?
     @State private var noteText = ""
     @State private var sourceReport: Message?
+    @State private var reportReturnTarget: UUID?
+    @State private var preparedTaskToDiscard: PreparedDevelopmentTask?
+    @State private var confirmingPreparedTaskDiscard = false
     let featuredSuggestionID: UUID?
     let onDiscuss: (ImprovementWorkItem) -> Void
-    let onReviewPreparedTask: (UUID) -> Void
+    let onReviewTask: (RecommendationTaskDestination) -> Void
+
+    private let filters = ["Suggested", "Checklist", "Dismissed", "All"]
 
     private var allItems: [ImprovementWorkItem] {
         (ws.project?.improvementWorkItems ?? []).filter { $0.suggestion != nil }
@@ -1909,7 +2080,7 @@ struct NextStepSuggestionsView: View {
     private var hasDraft: Bool { !ws.composerPresentation.isEmpty || !ws.attachments.isEmpty }
     private var decisionsUnavailable: Bool { ws.preparingToQuit || ws.projectPersistenceError != nil }
     private var approvableSuggestions: [ImprovementWorkItem] {
-        ImprovementWorkItem.recommendations(allItems).filter { !ws.isRecommendationReserved($0.id) }
+        ImprovementWorkItem.recommendations(allItems).filter(ws.canQueueRecommendationForAutomaticPlanning)
     }
 
     private var taskReviewUnavailable: Bool {
@@ -1918,6 +2089,7 @@ struct NextStepSuggestionsView: View {
 
     var body: some View {
         let visibleItems = items
+        let approvableIDs = approvableSuggestions.map(\.id)
         return VStack(alignment: .leading, spacing: 13) {
             HStack {
                 Text("Suggested next steps").font(.title2.weight(.semibold))
@@ -1926,21 +2098,31 @@ struct NextStepSuggestionsView: View {
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             HStack {
-                Text("Approve findings to plan and implement them automatically.")
+                Text("Approve new suggestions for automatic planning and implementation.")
                     .font(.callout).foregroundStyle(.secondary)
                 Spacer()
-                Button("Approve all") {
-                    ws.approveSuggestions(approvableSuggestions.map(\.id))
+                Button(approvableIDs.isEmpty ? "Approve all" : "Approve all (\(approvableIDs.count))") {
+                    ws.approveSuggestions(approvableIDs)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!ws.canApproveRecommendations || approvableSuggestions.isEmpty)
+                .fixedSize()
+                .disabled(!ws.canApproveRecommendations || approvableIDs.isEmpty)
+                .help("Approve the new suggestions without a prepared or approved task, regardless of the selected filter")
             }
-            Text("Discuss, save to the checklist or prepare a task for manual review at any time.")
+            Text("Saved drafts stay in manual review. Approved work stays in the queue.")
                 .font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Picker("Recommendation status", selection: $filter) {
-                ForEach(["Suggested", "Checklist", "Dismissed", "All"], id: \.self) { Text($0).tag($0) }
+                ForEach(filters, id: \.self) { Text($0).tag($0) }
             }.pickerStyle(.segmented).labelsHidden()
+                .focusable(interactions: .edit)
+                .focused($filterFocused)
+                .onKeyPress(keys: [.leftArrow, .rightArrow]) { press in
+                    guard let selected = filters.firstIndex(of: filter) else { return .ignored }
+                    let next = selected + (press.key == .leftArrow ? -1 : 1)
+                    if filters.indices.contains(next) { filter = filters[next] }
+                    return .handled
+                }
             if ws.projectPersistenceError != nil {
                 Label("Recommendation changes are unavailable until private state is saved successfully.", systemImage: "exclamationmark.triangle")
                     .font(.caption).foregroundStyle(BlueprintForm.warning)
@@ -1951,29 +2133,42 @@ struct NextStepSuggestionsView: View {
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if visibleItems.isEmpty {
-                ContentUnavailableView(filter == "Suggested" ? "No new recommendations" : "No matching recommendations",
-                                       systemImage: "lightbulb", description: Text(allItems.isEmpty ? "Relevant findings will appear here as development continues." : "Choose another filter to review recorded recommendations."))
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(visibleItems) { item in
-                            if let suggestion = item.suggestion {
-                                row(item, suggestion: suggestion)
-                                if item.id != visibleItems.last?.id { Divider() }
-                            }
+            ScrollViewReader { scroll in
+                Group {
+                    if visibleItems.isEmpty {
+                        ContentUnavailableView(filter == "Suggested" ? "No new recommendations" : "No matching recommendations",
+                                               systemImage: "lightbulb", description: Text(allItems.isEmpty ? "Relevant findings will appear here as development continues." : "Choose another filter to review recorded recommendations."))
+                    } else {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 6) {
+                                ForEach(visibleItems) { item in
+                                    if let suggestion = item.suggestion {
+                                        row(item, suggestion: suggestion).id(item.id)
+                                        if item.id != visibleItems.last?.id { Divider() }
+                                    }
+                                }
+                            }.frame(maxWidth: .infinity, alignment: .leading)
                         }
-                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .onChange(of: recommendationToReveal) { _, id in
+                    guard let id else { return }
+                    scroll.scrollTo(id, anchor: .top)
+                    recommendationToReveal = nil
                 }
             }
         }.padding(20).frame(minWidth: 520, minHeight: 440, idealHeight: 540)
+            .defaultFocus($filterFocused, true)
             .blueprintBlockingDialog("recommendation-review")
             .onAppear {
-                if ImprovementWorkItem.recommendations(allItems).isEmpty {
+                if !allItems.isEmpty, ImprovementWorkItem.recommendations(allItems).isEmpty {
                     filter = allItems.contains(where: \.isChecklistItem) ? "Checklist" : "Dismissed"
                 }
             }
-            .sheet(item: $noteItem) { item in
+            .sheet(item: $noteItem, onDismiss: {
+                focusedNoteButton = noteReturnTarget
+                noteReturnTarget = nil
+            }) { item in
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Your follow-up").font(.title2.weight(.semibold))
                     Text(item.title).font(.callout.weight(.medium))
@@ -1981,7 +2176,8 @@ struct NextStepSuggestionsView: View {
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     TextEditor(text: $noteText).font(.body).frame(minHeight: 130)
                         .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(BlueprintForm.border).allowsHitTesting(false) }
-                        .accessibilityLabel("Follow-up note")
+                        .accessibilityLabel("Follow-up note for \(item.title)")
+                        .focused($noteEditorFocused)
                     HStack {
                         if noteText.count > 4000 { Text("Use up to 4,000 characters.").font(.caption).foregroundStyle(BlueprintForm.warning) }
                         Spacer()
@@ -1991,13 +2187,36 @@ struct NextStepSuggestionsView: View {
                         }.blueprintPrimaryAction().disabled(decisionsUnavailable || noteText.count > 4000).keyboardShortcut(.defaultAction)
                     }
                 }.padding(20).frame(minWidth: 420)
+                    .defaultFocus($noteEditorFocused, true)
                     .blueprintBlockingDialog("recommendation-note")
             }
-            .sheet(item: $sourceReport) { report in
+            .sheet(item: $sourceReport, onDismiss: {
+                focusedReportButton = reportReturnTarget
+                reportReturnTarget = nil
+            }) { report in
                 FullMessageReader(message: report, query: nil, onOpenURL: ws.openArtifactLink,
                                   onDone: { sourceReport = nil })
                     .blueprintBlockingDialog("recommendation-source")
             }
+            .confirmationDialog("Dismiss recommendation and discard its task draft?",
+                                isPresented: $confirmingPreparedTaskDiscard, titleVisibility: .visible,
+                                presenting: preparedTaskToDiscard) { draft in
+                Button("Discard draft and dismiss", role: .destructive) {
+                    if let id = draft.workItemID, ws.setSuggestionDismissed(id, dismissed: true, discardingPreparedTask: draft.id) {
+                        filterFocused = true
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { draft in
+                Text("The saved task draft for ‘\(draft.displayTitle)’ will be removed. The recommendation and its evidence will stay in Dismissed.")
+            }
+    }
+
+    /// Keep the acted-on row in view when it moves to a different filter.
+    private func reveal(_ item: ImprovementWorkItem, in destination: String) {
+        filter = destination
+        recommendationToReveal = item.id
+        filterFocused = true
     }
 
     /// Explain when follow-up notes are captured by a separately reviewed development task.
@@ -2005,7 +2224,7 @@ struct NextStepSuggestionsView: View {
         switch ws.recommendationDevelopmentStatus(item.id) {
         case .prepared:
             return "This note is saved with the recommendation. Dismiss the prepared task draft and prepare it again to include the new note in its reviewed scope."
-        case .queuedForPlanning, .planning, .waiting, .running:
+        case .queuedForPlanning, .planning, .waiting, .paused, .needsReview, .running:
             return "This note is saved for future discussion or tasks. The approved development task keeps its reviewed scope."
         case nil:
             return "Keep any context or priorities you want the next authorized task to consider."
@@ -2057,65 +2276,93 @@ struct NextStepSuggestionsView: View {
             HStack(spacing: 5) {
                 Text("Agent-reported").fontWeight(.medium)
                 Text(suggestion.firstReportedAt, format: .dateTime.month().day())
-                Text("· \(item.status == .pending ? "In checklist" : item.status.rawValue.capitalized)")
+                if developmentStatus == nil {
+                    Text("· \(item.status == .pending ? "In checklist" : item.status.rawValue.capitalized)")
+                }
                 Spacer()
                 Button(item.userNotes == nil ? "Add note" : "Edit note") {
                     noteText = item.userNotes ?? ""
+                    noteReturnTarget = item.id
                     noteItem = item
                 }.buttonStyle(.borderless).font(.caption).foregroundStyle(BlueprintForm.focus).disabled(decisionsUnavailable)
+                    .focused($focusedNoteButton, equals: item.id)
                     .accessibilityLabel((item.userNotes == nil ? "Add note for " : "Edit note for ") + item.title)
             }.font(.caption2).foregroundStyle(.secondary)
                 .help("Source development turns: " + suggestion.sourceTurns.joined(separator: ", "))
-            if let source = ws.project?.messages.last(where: { message in
-                message.developmentTurnID.map { suggestion.sourceTurns.contains($0) } == true
-            }) {
-                Button { sourceReport = source } label: {
+            if let source = item.recommendationSourceReport(in: ws.project?.messages ?? []) {
+                Button {
+                    reportReturnTarget = item.id
+                    sourceReport = source
+                } label: {
                     Label("View source report", systemImage: "doc.text")
                 }.buttonStyle(.borderless).font(.caption.weight(.medium)).foregroundStyle(BlueprintForm.focus)
+                    .focused($focusedReportButton, equals: item.id)
                     .accessibilityLabel("View source report for \(item.title)")
             }
             HStack(spacing: 14) {
                 if item.status == .dismissed {
                     Button("Reopen") {
-                        if ws.setSuggestionDismissed(item.id, dismissed: false) { filter = "Suggested" }
+                        if ws.setSuggestionDismissed(item.id, dismissed: false) {
+                            reveal(item, in: "Suggested")
+                        }
                     }.disabled(decisionsUnavailable || ws.startingBuild)
                         .accessibilityLabel("Reopen \(item.title)")
                 } else {
-                    Button("Discuss") { dismiss(); onDiscuss(item) }.disabled(hasDraft)
+                    Button("Discuss") { onDiscuss(item) }.disabled(hasDraft)
                         .accessibilityLabel("Discuss \(item.title)")
                         .help("Continue discussing this recommendation in the main conversation")
                     if item.status == .completed {
-                        Button("Reopen") { ws.setSuggestionDismissed(item.id, dismissed: false) }
+                        Button("Reopen") {
+                            if ws.setSuggestionDismissed(item.id, dismissed: false) {
+                                reveal(item, in: "Checklist")
+                            }
+                        }
                             .disabled(decisionsUnavailable || ws.startingBuild)
                             .accessibilityLabel("Reopen \(item.title)")
                     }
                     if item.status == .suggested {
-                        Button("Add to checklist") { if ws.queueSuggestion(item.id) { filter = "Checklist" } }
+                        Button("Add to checklist") {
+                            if ws.queueSuggestion(item.id) {
+                                reveal(item, in: "Checklist")
+                            }
+                        }
                             .disabled(decisionsUnavailable || developmentReserved)
                             .accessibilityLabel("Add \(item.title) to checklist")
                             .help("Add this finding to the improvement checklist; items requiring task review still require approval")
                     }
                     if [.suggested, .pending, .blocked].contains(item.status) {
-                        Button(item.status == .blocked ? "Retry" : "Approve") {
-                            ws.approveSuggestions([item.id])
+                        if ws.canQueueRecommendationForAutomaticPlanning(item) {
+                            Button(item.status == .blocked ? "Retry" : "Approve") {
+                                ws.approveSuggestions([item.id])
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!ws.canApproveRecommendations)
+                            .accessibilityLabel("\(item.status == .blocked ? "Retry" : "Approve") \(item.title) for automatic planning and implementation")
+                            .help("Plan and implement this recommendation through the serial development queue")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!ws.canApproveRecommendations || developmentReserved)
-                        .accessibilityLabel("Approve \(item.title) for automatic planning and implementation")
-                        .help("Plan and implement this recommendation through the serial development queue")
                         if developmentStatus == .prepared,
                            let task = ws.project?.preparedTasks.first(where: { $0.workItemID == item.id }) {
-                            Button("Review prepared task") { onReviewPreparedTask(task.id) }
+                            Button("Review prepared task") { onReviewTask(.prepared(task.id)) }
                                 .accessibilityLabel("Review prepared task: \(item.title)")
                                 .help("Open this draft in the development queue for review")
-                        } else {
+                        } else if let task = ws.project?.developmentQueue?.first(where: { $0.workItemID == item.id }) {
+                            Button("View in queue") { onReviewTask(.approved(task.id)) }
+                                .accessibilityLabel("View queued task: \(item.title)")
+                        } else if developmentStatus == nil {
                             Button("Prepare task") { if ws.prepareSuggestion(item.id) { dismiss() } }
-                                .disabled(taskReviewUnavailable || developmentStatus != nil)
+                                .disabled(taskReviewUnavailable)
                                 .accessibilityLabel("Prepare task for \(item.title)")
                                 .help("Prepare a task card in chat for explicit Run or Queue task approval")
                         }
                         Spacer(minLength: 0)
-                        Button("Dismiss") { ws.setSuggestionDismissed(item.id, dismissed: true) }
+                        Button("Dismiss") {
+                            if let draft = ws.project?.preparedTasks.first(where: { $0.workItemID == item.id }) {
+                                preparedTaskToDiscard = draft
+                                confirmingPreparedTaskDiscard = true
+                            } else if ws.setSuggestionDismissed(item.id, dismissed: true) {
+                                filterFocused = true
+                            }
+                        }
                             .foregroundStyle(.secondary).disabled(decisionsUnavailable || ws.startingBuild || developmentReserved)
                             .accessibilityLabel("Dismiss \(item.title)")
                             .help(developmentStatus == .prepared ? "Dismiss this recommendation and remove its unapproved task draft." : "Keep this recommendation in dismissed history.")

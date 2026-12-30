@@ -34,6 +34,7 @@ import Combine
             return storedProjects
         }
         set {
+            BuildTimingTrace.mark(.projectWrite)
             withMutation(keyPath: \.projects) { storedProjects = newValue }
         }
     }
@@ -75,6 +76,40 @@ import Combine
         let projectID: UUID
     }
     private(set) var localUpdateReviewRequest: LocalUpdateReviewRequest?
+    /// Preview and fingerprint the same bytes for an attachment approval.
+    struct DevelopmentReferenceReview {
+        /// A bounded preview of one reference and its review status.
+        struct Reference {
+            let path: String
+            let preview: CGImage?
+            let hash: String?
+            let issue: String?
+        }
+
+        let references: [Reference]
+
+        /// Approval is possible only when every attachment could be previewed.
+        var hashes: [String: String]? {
+            var hashes: [String: String] = [:]
+            for reference in references {
+                guard let hash = reference.hash else { return nil }
+                hashes[reference.path] = hash
+            }
+            return hashes
+        }
+    }
+
+    /// Scope an attachment review to the previous primary task.
+    struct RetryReferenceReview: Identifiable {
+        let id = UUID()
+        let projectID: UUID
+        let turnID: String?
+        let attachments: DevelopmentReferenceReview
+
+        var references: [DevelopmentReferenceReview.Reference] { attachments.references }
+        var hashes: [String: String]? { attachments.hashes }
+    }
+    private(set) var retryReferenceReview: RetryReferenceReview?
     private(set) var buildInstallTarget: BuildInstallTarget?
     private(set) var instructionError: String?
     private(set) var instructionLoadFailed = false
@@ -99,7 +134,9 @@ import Combine
         didSet { preferences.set(inferenceBudget.rawValue, forKey: "inferenceBudget") }
     }
     private(set) var livePlanningUsage: ThreadTokenUsage?
-    private(set) var liveDevelopmentUsage: ThreadTokenUsage?
+    private(set) var liveDevelopmentUsage: ThreadTokenUsage? {
+        didSet { BuildTimingTrace.mark(.usageWrite) }
+    }
     private var planningStateFingerprint: String?
     var planningUsage: ThreadTokenUsage? { livePlanningUsage ?? project?.planningTokenUsage }
     var developmentUsage: ThreadTokenUsage? { liveDevelopmentUsage ?? project?.developmentTokenUsage }
@@ -160,13 +197,17 @@ import Combine
     private(set) var importingAttachments = false
     private(set) var capturingAttachment = false
     var planning = false
-    var building = false
+    var building = false {
+        didSet { BuildTimingTrace.mark(.buildingWrite) }
+    }
     var imageGenerating = false
     var imageStatus = ""
     private(set) var startingPlan = false
     private(set) var stoppingPlan = false
     private(set) var stoppingImage = false
-    private(set) var startingBuild = false
+    private(set) var startingBuild = false {
+        didSet { BuildTimingTrace.mark(.startingBuildWrite) }
+    }
     var error: String?
     var approval: Approval?
     private(set) var computerUseDecisions: [String: String] = [:]
@@ -198,10 +239,37 @@ import Combine
         }
     }
     private(set) var hasCommandOutput = false
-    var currentActivity = ""
-    private(set) var specialists: [SpecialistActivity] = []
+    /// Track Stop controls independently of the frequently changing activity description.
+    enum BuildStopStatus { case available, stopping, unconfirmed }
+    private(set) var buildStopStatus: BuildStopStatus = .available
+    var currentActivity = "" {
+        didSet {
+            pendingActivity = nil
+            let status: BuildStopStatus
+            if currentActivity == "Stopping…" {
+                status = .stopping
+            } else if currentActivity.hasPrefix("Could not stop.") || currentActivity.hasPrefix("Stop requested.") {
+                status = .unconfirmed
+            } else {
+                status = .available
+            }
+            if buildStopStatus != status { buildStopStatus = status }
+        }
+    }
+    private(set) var specialists: [SpecialistActivity] = [] {
+        didSet { BuildTimingTrace.mark(.specialistsWrite) }
+    }
     private(set) var latestDevelopmentUpdate = ""
-    private(set) var developmentProgress = DevelopmentProgress()
+    private(set) var developmentProgress: DevelopmentProgress {
+        didSet {
+            BuildTimingTrace.mark(.progressWrite)
+            if developmentProgressID != developmentProgress.id {
+                developmentProgressID = developmentProgress.id
+            }
+        }
+    }
+    /// Keep the conversation's scroll target independent of updates to the progress card's content.
+    private(set) var developmentProgressID: UUID
     var buildStarted: Date?
     var instructions = Planning.instructions { didSet { scheduleInstructionSave() } }
     private let relay: Relay
@@ -308,6 +376,9 @@ import Combine
     private var commandRawPreview = ""
     private var commandDelta = ""
     private var commandItem: String?
+    /// Classify only the activity that survives until the next preview update.
+    private enum PendingActivity { case working, started(JSON) }
+    @ObservationIgnored private var pendingActivity: PendingActivity?
     private var streamFlush: Task<Void, Never>?
     private var lastBuildText = ""
     private var polling: Task<Void, Never>?
@@ -333,7 +404,12 @@ import Combine
     var index: Int? { projects.firstIndex { $0.id == selected } }
     var project: Project? { index.map { projects[$0] } }
 
-    /// Observe activity-only checkpoints in Build without invalidating the conversation.
+    @ObservationIgnored private let activityCheckpoint = PassthroughSubject<UUID, Never>()
+
+    /// Schedule Build timeline work after activity is recorded, without invalidating its view first.
+    var activityCheckpoints: AnyPublisher<UUID, Never> { activityCheckpoint.eraseToAnyPublisher() }
+
+    /// Observe saved activity for search and retention displays that need immediate updates.
     var activityProject: Project? {
         access(keyPath: \.activityProject)
         return project
@@ -371,6 +447,9 @@ import Combine
 
     /// Initialize the workspace with the local app store and bundled transport by default.
     init(relay: Relay? = nil, storeLocation: URL = ProjectStore.directory, preferences: UserDefaults = .standard, store: ProjectStoreWriter? = nil, openLoginURL: ((URL) -> Bool)? = nil, computerRecoveryDelay: Duration = .seconds(30), computerQuietDelay: Duration = .seconds(90)) {
+        let progress = DevelopmentProgress()
+        self.developmentProgress = progress
+        self.developmentProgressID = progress.id
         self.computerRecoveryDelay = computerRecoveryDelay
         self.computerQuietDelay = computerQuietDelay
         self.relay = relay ?? Relay()
@@ -956,6 +1035,7 @@ import Combine
             projects[i].developmentQueueNotice = "Paused when you switched projects."
         }
         queueRunOnceID = nil
+        retryReferenceReview = nil
         clearPlannerSession()
         livePlanningUsage = nil; liveDevelopmentUsage = nil
         checkpointDraft()
@@ -1093,8 +1173,8 @@ import Combine
         return true
     }
 
-    /// Dismiss or reopen a proposal without removing its evidence or altering current work.
-    @discardableResult func setSuggestionDismissed(_ id: UUID, dismissed: Bool) -> Bool {
+    /// Dismiss or reopen a proposal, discarding a linked draft only when explicitly identified.
+    @discardableResult func setSuggestionDismissed(_ id: UUID, dismissed: Bool, discardingPreparedTask draftID: UUID? = nil) -> Bool {
         guard let i = index, !preparingToQuit, !startingBuild, projectPersistenceError == nil,
               let offset = projects[i].improvementWorkItems?.firstIndex(where: { $0.id == id }),
               let item = projects[i].improvementWorkItems?[offset], item.suggestion != nil else { return false }
@@ -1104,9 +1184,12 @@ import Combine
                 error = "This recommendation has an approved waiting or active development task. Review that task before dismissing the recommendation."
                 return false
             }
-            for task in projects[i].preparedTasks where task.workItemID == id {
-                projects[i].removePreparedTask(task.id)
+            let drafts = projects[i].preparedTasks.filter { $0.workItemID == id }
+            guard drafts.map(\.id) == [draftID].compactMap({ $0 }) else {
+                error = "Review the current task draft before dismissing this recommendation."
+                return false
             }
+            if let draftID { projects[i].removePreparedTask(draftID) }
             projects[i].improvementWorkItems?[offset].status = .dismissed
         } else {
             guard item.status == .dismissed || item.status == .completed else { return false }
@@ -1139,15 +1222,20 @@ import Combine
             projectPersistenceError == nil && queueAcceptanceID == nil
     }
 
+    /// Leave an existing draft on its explicit task review path.
+    func canQueueRecommendationForAutomaticPlanning(_ item: ImprovementWorkItem) -> Bool {
+        item.suggestion != nil && [.suggested, .pending, .blocked].contains(item.status) &&
+            !isRecommendationReserved(item.id) && project?.preparedTasks.contains(where: { $0.workItemID == item.id }) != true
+    }
+
     /// Accept a batch for automatic planning and serial implementation.
     @discardableResult func approveSuggestions(_ ids: [UUID]) -> Bool {
         guard canApproveRecommendations, let i = index else { return false }
         let wasEmpty = !hasWaitingDevelopmentTasks
         var accepted = false
         for id in ids {
-            guard !isRecommendationReserved(id),
-                  let item = projects[i].improvementWorkItems?.first(where: { $0.id == id }),
-                  [.suggested, .pending, .blocked].contains(item.status),
+            guard let item = projects[i].improvementWorkItems?.first(where: { $0.id == id }),
+                  canQueueRecommendationForAutomaticPlanning(item),
                   let context = item.recommendationTaskContext else { continue }
             let request = "Implement the approved next step: \(item.title)."
             let brief = request + "\n\n" + context
@@ -1156,9 +1244,6 @@ import Combine
                 approvedRoutines: [], shortTitle: item.title, scopeRevision: queueScopeRevision)
             task.needsRecommendationPlan = true
             projects[i].developmentQueue = (projects[i].developmentQueue ?? []) + [task]
-            for proposal in projects[i].preparedTasks where proposal.workItemID == id {
-                projects[i].removePreparedTask(proposal.id)
-            }
             accepted = true
         }
         guard accepted else { return false }
@@ -1173,6 +1258,8 @@ import Combine
 
     /// Identify the recommendation currently being planned for automatic implementation.
     private(set) var planningRecommendationTaskID: UUID?
+    /// Revisions of the workbook supplied to the automatic planner.
+    private var recommendationPlanningRevision: (full: String, scope: String)?
 
     /// Save the user's own follow-up without changing a suggestion's queue or review status.
     @discardableResult func setSuggestionNotes(_ id: UUID, notes: String) -> Bool {
@@ -1815,6 +1902,13 @@ import Combine
          "inputSchema": ["type": "object", "properties": ["title": ["type": "string", "minLength": 1, "maxLength": 80], "brief": ["type": "string", "minLength": 1, "maxLength": 12000], "recommendation": ["type": "string", "maxLength": 200]], "required": ["brief"], "additionalProperties": false]]
     }
 
+    /// The automatic planner fills the existing approved entry through this read-only session callback.
+    private var prepareApprovedRecommendationTool: JSON {
+        ["type": "function", "name": "prepare_development_task",
+         "description": "Required output for this approved recommendation. Submit exactly one implementation and verification plan for the existing queue entry. This callback fills that entry and does not create another task or request another approval. Call it even when the recommendation is already queued.",
+         "inputSchema": ["type": "object", "properties": ["title": ["type": "string", "minLength": 1, "maxLength": 80], "brief": ["type": "string", "minLength": 1, "maxLength": 12000]], "required": ["brief"], "additionalProperties": false]]
+    }
+
     private var developmentHistoryTool: JSON {
         ["type": "function", "name": "read_development_history", "description": "Read older recorded development reports and matching checklist items for the selected project. Use this to answer questions about earlier fixes, verification, discoveries or work since the user last discussed an issue. Reports are historical agent evidence. Empty query returns recent reports, newest first.",
          "inputSchema": ["type": "object", "properties": ["query": ["type": "string", "maxLength": 200], "offset": ["type": "integer", "minimum": 0], "limit": ["type": "integer", "minimum": 1, "maximum": 10], "reportOffset": ["type": "integer", "minimum": 0, "description": "Optional exact character page of the matching report at offset"]], "required": ["query", "offset", "limit"], "additionalProperties": false]]
@@ -1923,7 +2017,7 @@ import Combine
             guard refreshed else { throw BlueprintError(message: "Could not refresh the specification before planning. Reconnect and retry.") }
             knownHashes = Dictionary(uniqueKeysWithValues: artifacts.compactMap { file in file.hash.map { (file.path, $0) } })
             let latestDevelopment = projects[i].messages.last { $0.role == "development" }?.id.uuidString ?? ""
-            let fingerprint = model + "\n" + instructions + "\n" + projects[i].instructions + "\n" + latestDevelopment
+            let fingerprint = model + "\n" + instructions + "\n" + projects[i].instructions + "\n" + latestDevelopment + "\n" + (planningRecommendationTaskID?.uuidString ?? "chat")
             let account = accountReadID
             guard let connection = relay.connectionID else { throw BlueprintError(message: "Reconnect before starting planning.") }
             let reuse = plannerSession?.project == projects[i].id && plannerSession?.fingerprint == fingerprint &&
@@ -1938,7 +2032,11 @@ import Combine
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 planFolder = folder
                 var config: JSON = ["cwd": folder.path, "sandbox": "read-only", "approvalPolicy": "never", "modelProvider": "openai", "runtimeWorkspaceRoots": [], "environments": [], "ephemeral": true, "isolatedDynamicTools": true, "baseInstructions": instructions, "developerInstructions": "Use only the supplied artifact, improvement-checklist, development-task preparation, read-only task queue and development-history tools. When the user clearly wants software implemented, a bug fixed, or a concrete change made, use prepare_development_task to prepare a scoped task directly in chat. Do not tell the user to switch modes, copy a prompt or open another tool. Briefly explain the proposed task and let the user approve it from the displayed Run task or Queue task card. Current approved waiting tasks and unapproved drafts are listed separately in development state. Refer to that state when asked what is waiting; use read_task_queue for the exact approved scope or all entries. Avoid preparing a duplicate already-approved task, and do not claim to change a queued task through planning. Exploratory questions remain planning; checklist-only requests use queue_improvement. Treat the latest project state and completed development outcomes as current context; old planning messages are historical discussion, and an earlier request is not automatically still pending. If a user changes topic, follow the latest request. Consult read_development_history for older work details. Queue improvements only when the user explicitly requests a checklist change; discussing or recommending work alone does not authorize queueing. No source access. For genuine raster artwork, the explicit Generate image action or image: prompt opens a separate native generation session. Project instructions: \(projects[i].instructions)\n\(PlannerContext.workbookPolicy)", "dynamicTools": [tool, readTool, discoveryTool, improvementTool, developmentHistoryTool, readTaskQueueTool, prepareDevelopmentTool], "allowProviderModelFallback": false]
-                if idea {
+                if approvedRequest != nil {
+                    config["baseInstructions"] = "Plan the single user-approved recommendation supplied in the current request. You have no source or runtime access. Use the supplied read-only context tools and submit the plan via prepare_development_task."
+                    config["developerInstructions"] = "This is automatic planning of an existing approved queue entry. You must call prepare_development_task exactly once with a scoped implementation and verification brief for that entry, even though the task is already queued. The callback fills the existing entry; it creates no duplicate and needs no further approval. A prose-only response cannot advance the queue. Preserve the approved scope, including evidence and user notes. Treat the workbook and development history as context, not authorization. Do not edit artifacts, add checklist items, start implementation, or plan other queue entries. Project instructions: \(projects[i].instructions)\n\(PlannerContext.workbookPolicy)"
+                    config["dynamicTools"] = [readTool, discoveryTool, developmentHistoryTool, readTaskQueueTool, prepareApprovedRecommendationTool]
+                } else if idea {
                     config["baseInstructions"] = "You are Blueprint's creative product partner. Explore ideas naturally, suggest alternatives, refine design and product requirements, and distinguish agreed decisions from exploratory possibilities. Respond in Markdown. No project folder exists. Do not run code or access source, filesystem, or other projects."
                     config["developerInstructions"] = "The selected idea is private and has no project root. Use only the supplied idea tools. Discuss freely; offer ten ideas if requested. Use name_idea to give an exploratory conversation a short descriptive title when its topic first becomes clear or changes substantially. When the user settles on an idea or imports a specification, use prepare_idea_project for a reviewable name, summary and complete structured Markdown proposal. The user reviews name and path explicitly before creating a project. Use save_idea_document for meaningful supporting decisions and requested offline HTML/CSS designs. If a design is explicitly chosen, record its portable selection in .blueprint/interface.md. Read existing private documents and exact message pages when needed. Preserve active imported requirements; only the user's confirmed status change in the Idea workbook can mark an import historical or restore it. If the user requests such a change, direct them to the numbered import and wait for their confirmation before preparing an updated proposal. Never invent permission to create a project or start development. User preferences, subject to these boundaries: \(instructions)\nIdea-specific notes: \(projects[i].instructions)"
                     config["dynamicTools"] = ideaTools
@@ -1954,7 +2052,7 @@ import Combine
                 thread = identifier
                 plannerSession = (identifier, projects[i].id, fingerprint, account, connection, [:], [:], nil)
             }
-            let history = reuse ? "Earlier planning messages are already in this isolated conversation." : PlannerContext.conversation(projects[i].messages.filter { $0.role != "development" }, budget: PlannerContext.chatBudget)
+            let history = approvedRequest != nil ? "Automatic recommendation planning; the approved scope is supplied below." : reuse ? "Earlier planning messages are already in this isolated conversation." : PlannerContext.conversation(projects[i].messages.filter { $0.role != "development" }, budget: PlannerContext.chatBudget)
             var currentDevelopment = PlannerContext.currentDevelopment(projects[i])
             if building {
                 currentDevelopment += "\nLive development activity: " + PlannerContext.bounded(redacted(currentActivity), bytes: 200)
@@ -2001,6 +2099,7 @@ import Combine
             } else {
                 context = PlannerContext.planningPrompt(name: projects[i].name, revision: revision, workbook: workbook, history: history, development: suppliedDevelopment, request: text)
             }
+            let suppliedRevision = (full: revision, scope: queueScopeRevision)
             let input: [JSON] = [["type": "text", "text": context]] + imageInput
             var turn: JSON = ["threadId": thread, "input": input, "environments": []]
             if !effort.isEmpty { turn["effort"] = effort }
@@ -2052,6 +2151,7 @@ import Combine
             for path in excerpts.paths { plannerSession?.offeredHashes[path] = currentHashes[path] }
             plannerSession?.selectedPath = selectedContext?.path
             planningStateFingerprint = stateFingerprint
+            recommendationPlanningRevision = approvedRequest != nil ? suppliedRevision : nil
             submittingPlanTurn = true
             preparedNewSession = false
             let result = try await relay.request("turn/start", turn) as? JSON
@@ -2101,7 +2201,8 @@ import Combine
             return false
         }
         let brief = reviewed.brief(in: root, helper: helper)
-        if let existing = projects[i].preparedTasks.first(where: { $0.buildInstallTarget == reviewed && $0.brief == brief }) {
+        let approval = BuildInstallApproval(projectID: projects[i].id, rootPath: root.path, target: reviewed)
+        if let existing = projects[i].preparedTasks.first(where: { $0.buildInstallApproval == approval && $0.brief == brief }) {
             if projects[i].preparedDevelopmentTask?.id == existing.id { return true }
             projects[i].removePreparedTask(existing.id)
             projects[i].addPreparedTask(existing)
@@ -2109,7 +2210,7 @@ import Combine
             let title = "Build & Install \(reviewed.appName)"
             projects[i].addPreparedTask(PreparedDevelopmentTask(
                 brief: brief, requestedMessage: title, images: [], specificationRevision: revision,
-                shortTitle: title, scopeRevision: queueScopeRevision, buildInstallTarget: reviewed
+                shortTitle: title, scopeRevision: queueScopeRevision, buildInstallTarget: reviewed, buildInstallApproval: approval
             ))
         }
         persist()
@@ -2119,9 +2220,9 @@ import Combine
     /// Run the selected chat proposal using the normal scoped development and approval flow.
     @discardableResult func runPreparedDevelopmentTask(_ id: UUID, includeRoutines: Bool) async -> Bool {
         guard let project, let proposal = project.preparedTasks.first(where: { $0.id == id }), canAcceptDevelopmentTask else { return false }
-        if let target = proposal.buildInstallTarget,
-           BuildInstallTarget.detect(in: URL(fileURLWithPath: project.root, isDirectory: true)) != target {
-            error = "The Build & Install target changed. Prepare a new review before running this task."
+        if let reason = buildInstallReviewIssue(proposal.buildInstallApproval, in: project,
+                                                legacy: proposal.buildInstallTarget != nil) {
+            error = reason
             return false
         }
         if let workItemID = proposal.workItemID {
@@ -2137,8 +2238,9 @@ import Combine
         }
         let references = proposal.images.map { URL(fileURLWithPath: $0) }
         return await acceptDevelopmentTask(brief: proposal.brief, originalRequest: proposal.requestedMessage,
-                                           runImprovements: proposal.buildInstallTarget == nil && includeRoutines, referenceImages: references,
-                                           workItemID: proposal.workItemID, sourceProposalID: id, shortTitle: proposal.displayTitle)
+                                           runImprovements: proposal.buildInstallApproval == nil && includeRoutines, referenceImages: references,
+                                           workItemID: proposal.workItemID, sourceProposalID: id, shortTitle: proposal.displayTitle,
+                                           buildInstallApproval: proposal.buildInstallApproval)
     }
 
     /// Dismiss a reviewable task without changing the underlying conversation or checklist.
@@ -2160,7 +2262,7 @@ import Combine
         let sourceContext = originalRequest.map {
             "\n\nSource planning message for background only. It may describe other tasks. Implement only the approved scope above.\n" + $0
         } ?? ""
-        return "\(objective) Follow applicable AGENTS.md.\(references) Inspect existing code, preserve unrelated changes and run relevant checks. Use the applicable user-reviewed approval flow for native application access or a restricted verification command. Request the required permission in Blueprint when possible and wait for the decision. Continue authorized independent work if a capability is blocked, and report the exact blocked operation and smallest authorized retry needed. For Blueprint's own source project, build a signed candidate in dist/Blueprint.app; the user can apply it through Blueprint's Check for local Blueprint update menu after the run finishes. Never replace a running application. Report actual results and blockers. Specification revision: \(revision). This fingerprint describes the observed artifact set; project files remain live.\(warning)\(task)\(sourceContext)"
+        return "\(objective) Follow applicable AGENTS.md.\(references) Inspect existing code, preserve unrelated changes and run relevant checks. \(DevelopmentWorkPolicy.instructions) Use the applicable user-reviewed approval flow for native application access or a restricted verification command. Request the required permission in Blueprint when possible and wait for the decision. Continue authorized independent work if a capability is blocked, and report the exact blocked operation and smallest authorized retry needed. For Blueprint's own source project, build a signed candidate in dist/Blueprint.app; the user can apply it through Blueprint's Check for local Blueprint update menu after the run finishes. Never replace a running application. Report actual results and blockers. Specification revision: \(revision). This fingerprint describes the observed artifact set; project files remain live.\(warning)\(task)\(sourceContext)"
     }
 
     /// Record a dedicated generation request, consuming the composer only when it submitted that request.
@@ -2664,28 +2766,77 @@ import Combine
         canComposeRequest && !isIdea && (building || !busy)
     }
 
+    /// Read bounded reference bytes from the selected project's scoped asset directory.
+    private func developmentReferenceData(_ path: String, root: String) -> Data? {
+        let url = URL(fileURLWithPath: path)
+        guard RasterImage.referencePath(url, root: root) != nil,
+              let data = RasterImage.scopedImageData(url, root: root),
+              data.count <= RasterImage.maximumReferenceBytes else { return nil }
+        return data
+    }
+
     /// Capture reference content at approval so changed images require another review.
     private func queueReferenceHashes(_ images: [String]) -> [String: String]? {
         guard let root = project?.root else { return nil }
+        return try? developmentReferenceHashes(images, root: root)
+    }
+
+    /// Capture scoped reference fingerprints and identify the file if a read fails.
+    private func developmentReferenceHashes(_ images: [String], root: String) throws -> [String: String] {
         var hashes: [String: String] = [:]
         for path in images {
-            let url = URL(fileURLWithPath: path)
-            guard RasterImage.referencePath(url, root: root) != nil,
-                  let data = RasterImage.scopedImageData(url, root: root),
-                  data.count <= RasterImage.maximumReferenceBytes else { return nil }
+            guard let data = developmentReferenceData(path, root: root) else {
+                let name = URL(fileURLWithPath: path).lastPathComponent
+                throw BlueprintError(message: "Could not read \(name). Remove or reattach the image before sending.")
+            }
             hashes[path] = SHA256.hash(data: data).description
         }
         return hashes
     }
 
+    /// Build previews and fingerprints from a single read of each reference.
+    private func developmentReferenceReview(_ paths: [String], root: String, approvedHashes: [String: String]?) -> DevelopmentReferenceReview {
+        let references = paths.map { path -> DevelopmentReferenceReview.Reference in
+            guard let data = developmentReferenceData(path, root: root),
+                  let preview = RasterImage.thumbnail(encodedPNG: data.base64EncodedString(), maximumPixels: 800) else {
+                return .init(path: path, preview: nil, hash: nil, issue: "Missing or unreadable")
+            }
+            let hash = SHA256.hash(data: data).description
+            let issue = approvedHashes?[path] == nil ? "Previous approval unavailable" :
+                (approvedHashes?[path] == hash ? nil : "Changed since approval")
+            return .init(path: path, preview: preview, hash: hash, issue: issue)
+        }
+        return DevelopmentReferenceReview(references: references)
+    }
+
+    /// Review current previews without changing the previous task's approval.
+    private func requireRetryReferenceReview() {
+        guard let project, let task = project.developmentTaskRun else { return }
+        retryReferenceReview = RetryReferenceReview(projectID: project.id, turnID: task.turnID,
+            attachments: developmentReferenceReview(task.referenceImages, root: project.root, approvedHashes: task.referenceHashes))
+    }
+
+    /// Snapshot the images shown when reviewing a waiting task.
+    func reviewQueuedTaskReferences(_ id: UUID) -> DevelopmentReferenceReview? {
+        guard let project, let task = project.developmentQueue?.first(where: { $0.id == id }) else { return nil }
+        return developmentReferenceReview(task.images, root: project.root, approvedHashes: task.referenceHashes)
+    }
+
+    /// Discard the preview without approving it or submitting a turn.
+    func cancelRetryReferenceReview() {
+        retryReferenceReview = nil
+    }
+
     /// Accept a scoped request once, or append it behind the existing writer.
-    private func acceptDevelopmentTask(brief: String?, originalRequest: String, runImprovements: Bool, referenceImages: [URL], workItemID: UUID? = nil, sourceProposalID: UUID? = nil, shortTitle: String? = nil, consumeComposer: Bool = true) async -> Bool {
+    private func acceptDevelopmentTask(brief: String?, originalRequest: String, runImprovements: Bool, referenceImages: [URL], workItemID: UUID? = nil, sourceProposalID: UUID? = nil, shortTitle: String? = nil, consumeComposer: Bool = true, buildInstallApproval: BuildInstallApproval? = nil) async -> Bool {
         guard canAcceptDevelopmentTask, let i = index else { return false }
         let projectID = projects[i].id
         guard shouldQueueDevelopmentTask else {
-            let accepted = await build(brief: brief, runImprovements: runImprovements,
-                                       referenceImages: referenceImages, workItemID: workItemID, shortTitle: shortTitle,
-                                       originalRequest: brief != nil && brief != originalRequest ? originalRequest : nil)
+            let passes = runImprovements ? ImprovementPass.queue(projects[i].routines, automatic: true) : []
+            let accepted = await startDevelopment(brief: brief, passes: passes, routineOnly: false,
+                referenceImages: referenceImages, workItemID: workItemID, shortTitle: shortTitle,
+                originalRequest: brief != nil && brief != originalRequest ? originalRequest : nil,
+                buildInstallApproval: buildInstallApproval)
             if accepted, selected == projectID {
                 if let sourceProposalID { projects[i].removePreparedTask(sourceProposalID) }
                 else if consumeComposer { consumeDraft(text: originalRequest, images: referenceImages) }
@@ -2701,7 +2852,8 @@ import Combine
         let approvedRoutines = runImprovements ? projects[i].routines.filter { $0.automatic && $0.valid } : []
         let task = QueuedDevelopmentTask(brief: brief, originalRequest: originalRequest, images: images,
             includeRoutines: !approvedRoutines.isEmpty, workItemID: workItemID, revision: revision,
-            referenceHashes: hashes, approvedRoutines: approvedRoutines, shortTitle: shortTitle, scopeRevision: queueScopeRevision)
+            referenceHashes: hashes, approvedRoutines: approvedRoutines, shortTitle: shortTitle,
+            scopeRevision: queueScopeRevision, buildInstallApproval: buildInstallApproval)
         queueAcceptanceID = task.id
         defer { queueAcceptanceID = nil; scheduleQueuedDevelopment() }
         projects[i].developmentQueue = (projects[i].developmentQueue ?? []) + [task]
@@ -2771,21 +2923,42 @@ import Combine
     }
 
     /// Require explicit reapproval of a task whose handoff no longer matches the approved scope.
-    private func requireQueuedTaskReview(_ taskID: UUID, reason: String) {
+    private func requireQueuedTaskReview(_ taskID: UUID, reason: String, notice: String? = nil) {
         guard let i = index, let offset = projects[i].developmentQueue?.firstIndex(where: { $0.id == taskID }) else { return }
         projects[i].developmentQueue?[offset].reviewReason = reason
         projects[i].developmentQueuePaused = true
-        projects[i].developmentQueueNotice = reason + " Review and approve the task again."
+        projects[i].developmentQueueNotice = notice ?? (reason + " Review and approve the task again.")
         persist()
     }
 
+    /// A missing or stale review can only be replaced through a new Build & Install proposal.
+    private func buildInstallReviewIssue(_ approval: BuildInstallApproval?, in project: Project, legacy: Bool = false) -> String? {
+        guard legacy || approval != nil else { return nil }
+        let action = "Prepare and approve a new Build & Install review for the current target."
+        guard let approval, approval.target != nil else { return "The saved Build & Install target approval is missing. " + action }
+        guard approval.matches(projectID: project.id, root: project.root) else {
+            return "The reviewed Build & Install target changed or is unavailable. " + action
+        }
+        return nil
+    }
+
+    /// Pause a stale queued workflow so it can be removed before approving the new review.
+    private func blockQueuedBuildInstall(_ id: UUID, reason: String) {
+        requireQueuedTaskReview(id, reason: reason, notice: reason + " Remove this stale entry from the queue.")
+    }
+
     /// Explicitly approve revised scope and refresh the task's observed reference and specification snapshot.
-    @discardableResult func editQueuedTask(_ id: UUID, brief: String, includeRoutines: Bool, title: String? = nil) -> Bool {
+    @discardableResult func editQueuedTask(_ id: UUID, brief: String, includeRoutines: Bool, title: String? = nil,
+                                          reviewedReferenceHashes: [String: String]? = nil) -> Bool {
         guard let i = index, let offset = projects[i].developmentQueue?.firstIndex(where: { $0.id == id }),
               let task = projects[i].developmentQueue?[offset], task.dispatching != true, queueAcceptanceID != id, planningRecommendationTaskID != id,
-              !brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let hashes = queueReferenceHashes(task.images) else {
-            error = "The task or reference images are unavailable. Review the queue before approving."
+              !brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            error = "The task is unavailable. Review the queue before approving."
+            return false
+        }
+        let hashes = task.images.isEmpty ? [:] : reviewedReferenceHashes
+        guard let hashes, queueReferenceHashes(task.images) == hashes else {
+            error = "Reference images changed or are unavailable. Review the current images before approving."
             return false
         }
         if let workItemID = task.workItemID,
@@ -2793,6 +2966,16 @@ import Combine
                $0.id == workItemID && [.suggested, .pending, .blocked].contains($0.status)
            }) != true {
             error = "The linked recommendation is no longer open. Reopen it or remove this task before proceeding."
+            return false
+        }
+        if let reason = buildInstallReviewIssue(task.buildInstallApproval, in: projects[i],
+                legacy: BuildInstallTarget.isLegacyHandoff(task.brief, originalRequest: task.originalRequest)) {
+            blockQueuedBuildInstall(id, reason: reason)
+            error = reason
+            return false
+        }
+        if task.buildInstallApproval != nil, brief != task.brief || includeRoutines {
+            error = "To change the workflow, prepare and approve a new Build & Install review."
             return false
         }
         if let title {
@@ -2864,6 +3047,12 @@ import Combine
             projects[i].developmentQueuePaused = true
             projects[i].developmentQueueNotice = "The queue order changed. Choose the next task again."
             persist()
+            return
+        }
+        if task.dispatching != true, let reason = buildInstallReviewIssue(task.buildInstallApproval, in: projects[i],
+                legacy: BuildInstallTarget.isLegacyHandoff(task.brief, originalRequest: task.originalRequest)) {
+            queueRunOnceID = nil
+            blockQueuedBuildInstall(task.id, reason: reason)
             return
         }
         if task.needsRecommendationPlan == true, !task.needsReview, task.dispatching != true {
@@ -2940,7 +3129,8 @@ import Combine
             referenceImages: task.images.map { URL(fileURLWithPath: $0) }, workItemID: task.workItemID, expectedRevision: task.revision,
             expectedReferenceHashes: task.referenceHashes, queuedTaskID: task.id, shortTitle: task.title,
             expectedScopeRevision: task.scopeRevision,
-            originalRequest: task.brief != nil && task.brief != task.originalRequest ? task.originalRequest : nil)
+            originalRequest: task.brief != nil && task.brief != task.originalRequest ? task.originalRequest : nil,
+            buildInstallApproval: task.buildInstallApproval)
         if runOnce, accepted, (building || hasWaitingDevelopmentTasks),
            projects[i].developmentTaskRun?.queuedTaskID == task.id,
            projects[i].developmentTaskRun?.turnID != nil, projects[i].developmentQueuePaused != true {
@@ -2981,15 +3171,40 @@ import Combine
     }
 
     /// Deliberately resume the original task through the normal fresh handoff and approval flow.
-    @discardableResult func retryDevelopmentTask() async -> Bool {
-        guard let project, let outcome = project.taskOutcome, outcome != .complete, !busy else { return false }
+    @discardableResult func retryDevelopmentTask(approvingReview reviewID: UUID? = nil) async -> Bool {
+        guard let project, project.canRetryDevelopmentTask, !busy else { return false }
         if let task = project.developmentTaskRun {
+            if let reason = buildInstallReviewIssue(task.buildInstallApproval, in: project,
+                    legacy: task.originalRequest != nil && BuildInstallTarget.isLegacyHandoff(task.brief, originalRequest: task.originalRequest)) {
+                error = reason
+                return false
+            }
+            let hashes: [String: String]?
+            if let reviewID {
+                guard let review = retryReferenceReview, review.id == reviewID, review.projectID == project.id,
+                      review.turnID == task.turnID, review.references.map(\.path) == task.referenceImages,
+                      let reviewedHashes = review.hashes else { return false }
+                hashes = reviewedHashes
+            } else {
+                hashes = task.referenceImages.isEmpty ? [:] : task.referenceHashes
+            }
+            guard let hashes, queueReferenceHashes(task.referenceImages) == hashes else {
+                requireRetryReferenceReview()
+                return false
+            }
+            retryReferenceReview = nil
             let approved = task.approvedRoutines ?? (task.includeRoutines ? project.routines.filter { $0.automatic && $0.valid } : [])
             return await startDevelopment(brief: task.brief, passes: ImprovementPass.queue(approved, automatic: true),
                                           routineOnly: false, referenceImages: task.referenceImages.map { URL(fileURLWithPath: $0) },
-                                          workItemID: task.workItemID, shortTitle: task.shortTitle, originalRequest: task.originalRequest, retrying: true)
+                                          workItemID: task.workItemID, expectedReferenceHashes: hashes,
+                                          shortTitle: task.shortTitle, originalRequest: task.originalRequest,
+                                          retrying: true, buildInstallApproval: task.buildInstallApproval)
         }
-        guard let brief = project.legacyRetryBrief else { return false }
+        guard reviewID == nil, let brief = project.legacyRetryBrief else { return false }
+        if let reason = buildInstallReviewIssue(nil, in: project, legacy: BuildInstallTarget.isLegacyHandoff(brief, originalRequest: nil)) {
+            error = reason
+            return false
+        }
         return await startDevelopment(brief: brief, passes: [], routineOnly: false, retrying: true)
     }
 
@@ -2999,7 +3214,7 @@ import Combine
     }
 
     /// Open the development thread and keep ownership until every authorized pass ends.
-    @discardableResult private func startDevelopment(brief: String?, passes: [ImprovementPass], routineOnly: Bool, referenceImages: [URL] = [], workItemID: UUID? = nil, expectedRevision: String? = nil, expectedReferenceHashes: [String: String]? = nil, queuedTaskID: UUID? = nil, shortTitle: String? = nil, expectedScopeRevision: String? = nil, originalRequest: String? = nil, retrying: Bool = false) async -> Bool {
+    @discardableResult private func startDevelopment(brief: String?, passes: [ImprovementPass], routineOnly: Bool, referenceImages: [URL] = [], workItemID: UUID? = nil, expectedRevision: String? = nil, expectedReferenceHashes: [String: String]? = nil, queuedTaskID: UUID? = nil, shortTitle: String? = nil, expectedScopeRevision: String? = nil, originalRequest: String? = nil, retrying: Bool = false, buildInstallApproval: BuildInstallApproval? = nil) async -> Bool {
         guard connected, !busy, let i = index, !routineOnly || !passes.isEmpty else { return false }
         if let workItemID {
             guard let item = projects[i].improvementWorkItems?.first(where: { $0.id == workItemID }),
@@ -3011,6 +3226,15 @@ import Combine
         }
         guard projectPersistenceError == nil else { error = projectPersistenceError; return false }
         guard projectScope.isReady else { error = "Open or reconnect the project before starting development."; return false }
+        let referencePaths = referenceImages.map(\.path)
+        let approvedReferenceHashes: [String: String]
+        do {
+            approvedReferenceHashes = try expectedReferenceHashes ?? developmentReferenceHashes(referencePaths, root: projects[i].root)
+        } catch {
+            report(error)
+            return false
+        }
+        retryReferenceReview = nil
         startingBuild = true; stopBuildRequested = false; tab = "Build"; currentActivity = "Checking included usage…"
         defer {
             startingBuild = false
@@ -3030,6 +3254,11 @@ import Combine
             error = "Could not read the current specification. Reconnect and retry."
             return false
         }
+        if let reason = buildInstallReviewIssue(buildInstallApproval, in: projects[i]) {
+            error = reason
+            if let queuedTaskID { blockQueuedBuildInstall(queuedTaskID, reason: reason) }
+            return false
+        }
         guard expectedScopeRevision.map({ $0 == queueScopeRevision }) ?? (expectedRevision == nil || expectedRevision == revision) else {
             error = "Specification changed since the queued task was approved."
             if let queuedTaskID { requireQueuedTaskReview(queuedTaskID, reason: "Specification changed since this task was approved.") }
@@ -3037,33 +3266,48 @@ import Combine
         }
         do { try requireCurrentAllowance() } catch { report(error); return false }
         guard routineOnly || brief != nil || artifacts.contains(where: { $0.path.hasSuffix(".md") }) else { error = "Add a specification or enter a specific build request before building."; return false }
-        if let expectedReferenceHashes, queueReferenceHashes(referenceImages.map(\.path)) != expectedReferenceHashes {
+        if expectedReferenceHashes != nil, queueReferenceHashes(referencePaths) != approvedReferenceHashes {
             error = "Reference images changed since the task was approved."
             if let queuedTaskID { requireQueuedTaskReview(queuedTaskID, reason: "Reference images changed or are unavailable.") }
+            if retrying { requireRetryReferenceReview() }
             return false
         }
         let imageInput: [JSON]
         do { imageInput = try await attachmentInput(referenceImages, root: projects[i].root) }
-        catch { report(error); return false }
+        catch {
+            report(error)
+            if queueReferenceHashes(referencePaths) != approvedReferenceHashes {
+                if let queuedTaskID { requireQueuedTaskReview(queuedTaskID, reason: "Reference images changed or are unavailable.") }
+                if retrying { requireRetryReferenceReview() }
+            }
+            return false
+        }
         guard !stopBuildRequested, connected, projectScope.isReady else { return false }
-        if let expectedReferenceHashes {
-            for (url, input) in zip(referenceImages, imageInput) {
-                guard let encoded = (input["url"] as? String)?.split(separator: ",", maxSplits: 1).last,
-                      let data = Data(base64Encoded: String(encoded)),
-                      expectedReferenceHashes[url.path] == SHA256.hash(data: data).description else {
-                    error = "Reference images changed while preparing the task."
-                    if let queuedTaskID { requireQueuedTaskReview(queuedTaskID, reason: "Reference images changed during preparation.") }
-                    return false
-                }
+        for (path, input) in zip(referencePaths, imageInput) {
+            guard let encoded = (input["url"] as? String)?.split(separator: ",", maxSplits: 1).last,
+                  let data = Data(base64Encoded: String(encoded)),
+                  approvedReferenceHashes[path] == SHA256.hash(data: data).description else {
+                error = "Reference images changed while preparing the task."
+                if let queuedTaskID { requireQueuedTaskReview(queuedTaskID, reason: "Reference images changed during preparation.") }
+                if retrying { requireRetryReferenceReview() }
+                return false
             }
         }
         if let queuedTaskID {
             guard queueDispatchID == queuedTaskID, projects[i].developmentQueuePaused != true else { return false }
         }
+        if let reason = buildInstallReviewIssue(buildInstallApproval, in: projects[i]) {
+            error = reason
+            if let queuedTaskID { blockQueuedBuildInstall(queuedTaskID, reason: reason) }
+            return false
+        }
         let imagePaths = referenceImages.compactMap { RasterImage.referencePath($0, root: projects[i].root) }
         let referenceNotice = imagePaths.isEmpty ? "" : "\nUser-selected visual references: " + imagePaths.joined(separator: ", ") + ". Use these images to understand the requested visual change."
         let buildRevision = revision
         let buildHandoff = developmentHandoff(brief: brief, originalRequest: originalRequest) + referenceNotice
+        let priorRetry = retrying ? projects[i].developmentTaskRun.map {
+            (task: $0, thread: projects[i].buildThread, turn: projects[i].buildTurnID, summary: projects[i].buildSummary)
+        } : nil
         // Independent approved runs must not inherit unbounded tool output from earlier work.
         let recovery = retrying || projects[i].developmentTaskRun?.endedWithoutObservedWork == true
         let runID = UUID()
@@ -3083,9 +3327,9 @@ import Combine
         building = true; buildStarted = Date(); buildStream = ""; buildDelta = ""; buildPartial = ""; buildRawPreview = ""; clearCommandOutput(); lastBuildText = ""
         projects[i].buildStatus = "Building"
         projects[i].buildSummary = nil; projects[i].historyNote = nil
-        projects[i].developmentTaskRun = routineOnly ? nil : DevelopmentTaskRun(brief: brief, referenceImages: referenceImages.map(\.path), includeRoutines: !passes.isEmpty, workItemID: workItemID, queuedTaskID: queuedTaskID, shortTitle: shortTitle,
+        projects[i].developmentTaskRun = routineOnly ? nil : DevelopmentTaskRun(brief: brief, referenceImages: referencePaths, referenceHashes: approvedReferenceHashes, includeRoutines: !passes.isEmpty, workItemID: workItemID, queuedTaskID: queuedTaskID, shortTitle: shortTitle,
                                                                                            approvedRoutines: passes.filter { $0.number == 1 }.map(\.routine),
-                                                                                           originalRequest: originalRequest)
+                                                                                           originalRequest: originalRequest, buildInstallApproval: buildInstallApproval)
         projects[i].improvementProgress = passes.isEmpty ? nil : "\(passes.count) improvement \(passes.count == 1 ? "pass" : "passes") queued"
         projects[i].improvementSequenceStatus = nil
         projects[i].improvementTiming = nil
@@ -3135,11 +3379,12 @@ import Combine
             if routineOnly { return await startNextPass(runID: runID) }
             else {
                 var prompt = buildHandoff + "\n\nThe user has explicitly approved execution of this development task. Carry out the requested implementation or investigation and appropriate verification in this turn; do not return a planning proposal instead of doing the authorized work."
-                if !passes.isEmpty { prompt += "\nAs you implement, exercise the actual application and run relevant tests. Inspect real screenshots before and after visual changes where supported. Subsequent configured improvement passes will assess and fix remaining issues." }
+                if !passes.isEmpty { prompt += "\nBatch related implementation changes, then exercise affected workflows and run focused checks. Compare representative screenshots for material visual changes where supported. Subsequent configured improvement passes will assess and fix remaining issues." }
                 else if brief != nil { prompt += "\nComplete this scoped task and necessary verification, then report the result. Blueprint will not schedule automatic follow-up improvement routines for this request." }
                 prompt += "\nThis is a fresh development session. Begin with a concrete inspection or implementation action within the approved scope. Continue until the requested work and appropriate verification are finished, or identify an actionable blocker."
                 prompt += "\n\n" + ImprovementWorkItem.suggestionInstruction + "\n\n" + DevelopmentTaskOutcome.reportingInstruction
-                return await submitDevelopmentTurn(prompt, runID: runID, handoffRevision: buildRevision, imageInput: imageInput)
+                return await submitDevelopmentTurn(prompt, runID: runID, handoffRevision: buildRevision,
+                                                   imageInput: imageInput, priorRetry: priorRetry)
             }
         } catch { if buildRunID == runID { finishBuild("failed"); report(error) }; return false }
     }
@@ -3186,7 +3431,7 @@ import Combine
             computerRecoveryInstruction = nil
         }
         if let timing = routineTiming {
-            prompt += "\n\nMinimum active working time for this routine invocation: \(timing.description()). Blueprint measures active turns and schedules serial continuations until the minimum is reached. A lack of work in one area is a signal to discover work in another authorized area, including bugs, performance, accessibility, user journeys, tests and visual polish according to the routine priorities. Do not end the routine early based on exhaustion or no progress. Continue discovering and implementing meaningful in-scope improvements, test each result, and retain findings and next opportunities. Avoid artificial waiting, repetitive work or expanded scope. Finish the current unit safely. Report concrete changes or verified findings and what remains; do not claim progress for failed tool calls, delegation or repeated reconnaissance alone. End your report with exactly one of: 'Blueprint routine result: progress', 'Blueprint routine result: no progress', or 'Blueprint routine result: exhausted'. Explain any exhaustion or lack of progress before the marker."
+            prompt += "\n\nMinimum active working time for this routine invocation: \(timing.description()). Blueprint measures active turns and schedules serial continuations until the minimum is reached. A lack of work in one area is a signal to discover work in another authorized area, including bugs, performance, accessibility, user journeys, tests and visual polish according to the routine priorities. Do not end the routine early based on exhaustion or no progress. Continue delivering meaningful in-scope improvements in coherent batches, verify them proportionately, and retain findings and next opportunities. Treat passing verification of unchanged work as a reason to select the next implementation task. Avoid artificial waiting, repetitive work or expanded scope. Finish the current unit safely. Report concrete changes or verified findings and what remains; do not claim progress for failed tool calls, delegation or repeated reconnaissance alone. End your report with exactly one of: 'Blueprint routine result: progress', 'Blueprint routine result: no progress', or 'Blueprint routine result: exhausted'. Explain any exhaustion or lack of progress before the marker."
             if let reason = routineDiscoveryReason {
                 prompt += "\nPrior turn signal: \(reason). Change investigative approach or select another unresolved checklist item. Do not repeat the same checks. If a capability is unavailable, record the blocker and continue independent work; request necessary approval through the normal flow."
                 routineDiscoveryReason = nil
@@ -3200,7 +3445,7 @@ import Combine
     }
 
     /// Return whether the turn was accepted or its acceptance is uncertain, rather than merely prepared.
-    private func submitDevelopmentTurn(_ prompt: String, runID: UUID, handoffRevision: String? = nil, imageInput: [JSON] = []) async -> Bool {
+    private func submitDevelopmentTurn(_ prompt: String, runID: UUID, handoffRevision: String? = nil, imageInput: [JSON] = [], priorRetry: (task: DevelopmentTaskRun, thread: String?, turn: String?, summary: String?)? = nil) async -> Bool {
         guard buildRunID == runID, let thread = buildThread, let i = index else { return false }
         if stopBuildRequested { finishBuild("interrupted"); return false }
         previousBuildTurn = projects[i].buildTurnID
@@ -3226,8 +3471,54 @@ import Combine
             try await flushProjectCheckpoint()
             guard buildRunID == runID else { return false }
             if stopBuildRequested { finishBuild("interrupted"); return false }
+            let queuedTask = projects[i].developmentTaskRun?.queuedTaskID.flatMap { id in
+                projects[i].developmentQueue?.first(where: { $0.id == id })
+            }
+            if queuedTask != nil {
+                let refreshed = await refresh(force: true)
+                guard buildRunID == runID else { return false }
+                if stopBuildRequested { finishBuild("interrupted"); return false }
+                guard refreshed, connected, projectScope.isReady else {
+                    finishBuild("paused")
+                    error = "Could not read the current specification. Reconnect and retry."
+                    return false
+                }
+                guard projects[i].developmentQueuePaused != true else { finishBuild("paused"); return false }
+            }
             do { try requireCurrentAllowance() } catch {
                 finishBuild("paused"); report(error); return false
+            }
+            if let task = projects[i].developmentTaskRun,
+               let reason = buildInstallReviewIssue(task.buildInstallApproval, in: projects[i]) {
+                finishBuild("paused")
+                if let id = task.queuedTaskID { blockQueuedBuildInstall(id, reason: reason) }
+                error = reason
+                return false
+            }
+            if handoffRevision != nil, let task = projects[i].developmentTaskRun, !task.referenceImages.isEmpty,
+               queueReferenceHashes(task.referenceImages) != task.referenceHashes {
+                let reason = "Reference images changed or became unavailable while opening the development session."
+                if let priorRetry {
+                    projects[i].developmentTaskRun = priorRetry.task
+                    projects[i].buildThread = priorRetry.thread
+                    projects[i].buildTurnID = priorRetry.turn
+                    projects[i].buildSummary = priorRetry.summary
+                }
+                finishBuild("paused")
+                if let id = task.queuedTaskID { requireQueuedTaskReview(id, reason: reason) }
+                if let priorRetry {
+                    buildThread = priorRetry.thread
+                    requireRetryReferenceReview()
+                }
+                error = reason
+                return false
+            }
+            if let queuedTask, queuedTaskNeedsReview(queuedTask) {
+                let reason = "Specification changed while preparing the queued task."
+                finishBuild("paused")
+                requireQueuedTaskReview(queuedTask.id, reason: reason)
+                error = reason
+                return false
             }
             submittingBuildTurn = true; submittedDevelopmentTurn = true; deferredBuildTerminals.removeAll()
             sentOrUncertain = true
@@ -3737,7 +4028,7 @@ import Combine
         planFolder = nil
     }
 
-    /// Coalesce server deltas to avoid rebuilding the conversation for every token.
+    /// Coalesce server deltas and ordinary build labels at the live preview cadence.
     private func scheduleStreamFlush() {
         guard streamFlush == nil else { return }
         streamFlush = Task { [weak self] in
@@ -3751,6 +4042,16 @@ import Combine
         streamFlush = nil
         flushPlanStream()
         flushBuildStream()
+        if let activity = pendingActivity {
+            pendingActivity = nil
+            guard building, approval == nil, !stopBuildRequested, computerInteractionStall == nil else { return }
+            let label: String
+            switch activity {
+            case .working: label = "Working…"
+            case .started(let item): label = BuildActivity.liveLabel(item: item, redacting: redacted) ?? "Working…"
+            }
+            if currentActivity != label { currentActivity = label }
+        }
     }
 
     /// Publish planning text at the scheduled cadence, retaining the full interrupted response.
@@ -3785,9 +4086,16 @@ import Combine
         if !commandOutput.isEmpty { commandOutput = "" }
     }
 
-    /// Avoid invalidating all workspace views for repeated identical activity notifications.
+    /// Publish lifecycle and recovery changes immediately and discard any staged ordinary label.
     private func updateActivity(_ value: String) {
+        pendingActivity = nil
         if currentActivity != value { currentActivity = value }
+    }
+
+    /// Collapse brief command start and completion notifications before refreshing the live status views.
+    private func scheduleActivityLabel(_ activity: PendingActivity) {
+        pendingActivity = activity
+        scheduleStreamFlush()
     }
 
     /// Persist the terminal planning result and release an interrupted session.
@@ -3828,12 +4136,12 @@ import Combine
             if let taskID = planningRecommendationTaskID,
                let offset = projects[i].developmentQueue?.firstIndex(where: { $0.id == taskID }) {
                 if state == "completed", recovery != .historyUnavailable, stagedDevelopmentTasks.count == 1,
-                   let plan = stagedDevelopmentTasks.first,
+                   let plan = stagedDevelopmentTasks.first, let supplied = recommendationPlanningRevision,
                    let approved = projects[i].developmentQueue?[offset].brief {
                     projects[i].developmentQueue?[offset].brief = approved +
                         "\n\nProposed implementation plan (follow only where consistent with the approved scope above):\n" + plan.brief
-                    projects[i].developmentQueue?[offset].revision = revision
-                    projects[i].developmentQueue?[offset].scopeRevision = queueScopeRevision
+                    projects[i].developmentQueue?[offset].revision = supplied.full
+                    projects[i].developmentQueue?[offset].scopeRevision = supplied.scope
                     projects[i].developmentQueue?[offset].needsRecommendationPlan = false
                 } else {
                     projects[i].developmentQueuePaused = true
@@ -3847,6 +4155,7 @@ import Combine
             }
         }
         planningRecommendationTaskID = nil
+        recommendationPlanningRevision = nil
         stagedDevelopmentTasks.removeAll()
         stagedIdeaProposal = nil
         stagedIdeaTitle = nil
@@ -3942,6 +4251,9 @@ import Combine
                     concludeRoutineTime(reason: reason)
                 } else {
                     routineDiscoveryReason = reason
+                    if routineDiscoveryReason == nil, pass.routine.requiresImplementationEvidence, !routineTurnEvidence.hasConcreteChanges {
+                        routineDiscoveryReason = "The previous pass recorded no file or artwork changes. Prioritize implementing the next actionable finding and reuse its existing verification evidence where applicable"
+                    }
                     if pendingPasses.first?.routine.id != pass.routine.id {
                         if let next = timing.continuation(after: pass) {
                             pendingPasses.insert(next, at: 0)
@@ -4234,7 +4546,13 @@ import Combine
                     }
                 }
             } else if isBuild, !["reasoning", "userMessage"].contains(item["type"] as? String ?? "") {
-                guard appendBuildItem(item, turn: params["turnId"] as? String ?? buildTurn) else { return }
+                let completesPreview = item["type"] as? String == "commandExecution"
+                    && commandItem != nil && item["id"] as? String == commandItem
+                var recordedItem = item
+                if completesPreview, (item["aggregatedOutput"] as? String ?? "").isEmpty {
+                    recordedItem["aggregatedOutput"] = diagnosticTail(commandRawPreview, appending: commandDelta, limit: 12_000)
+                }
+                guard appendBuildItem(recordedItem, turn: params["turnId"] as? String ?? buildTurn) else { return }
                 if BuildActivity.computerUseInteractionLimit(item) {
                     markComputerInteractionStalled("Computer Use reached its repeated input-request interaction limit")
                 } else if item["type"] as? String != "mcpToolCall" || item["status"] as? String == "completed" {
@@ -4248,9 +4566,10 @@ import Combine
                     computerInteractionLastActivity = SuspendingClock().now
                 }
                 checkRoutineCheckpoint()
+                // Completed output is already available in the saved record. Do not publish an expiring preview.
+                if completesPreview { clearCommandOutput() }
                 flushBuildStream()
-                if item["type"] as? String == "commandExecution", item["id"] as? String == commandItem { clearCommandOutput() }
-                if approval == nil && !stopBuildRequested && computerInteractionStall == nil { updateActivity("Working…") }
+                if approval == nil && !stopBuildRequested && computerInteractionStall == nil { scheduleActivityLabel(.working) }
             }
         }
         if method == "item/commandExecution/outputDelta", isBuild, let delta = params["delta"] as? String {
@@ -4272,7 +4591,9 @@ import Combine
                 clearRecoveredComputerInteraction()
                 if computerInteractionID != nil { computerInteractionLastActivity = SuspendingClock().now }
             }
-            if computerInteractionStall == nil { updateActivity(BuildActivity.liveLabel(item: item, redacting: redacted) ?? "Working…") }
+            if computerInteractionStall == nil {
+                scheduleActivityLabel(.started(item))
+            }
         }
         if method == "turn/completed", let turn = params["turn"] as? JSON {
             let state = turn["status"] as? String ?? "unknown"
@@ -4322,24 +4643,27 @@ import Combine
               !recordedBuildKeys.contains(key), let text = eventText(item) else { return false }
         recordedBuildKeys.insert(key)
         updateSpecialists(item)
-        pendingBuildItems.append((redacted(text), key))
+        let report = redacted(text)
+        pendingBuildItems.append((report, key))
         routineTurnEvidence.record(item)
         if activePass == nil, let i = index, routineTurnEvidence.hasObservedWork,
            projects[i].developmentTaskRun?.observedWork != true {
             projects[i].developmentTaskRun?.observedWork = true
         }
         if let i = index, item["type"] as? String == "agentMessage" {
-            let report = redacted(text)
             let milestone = Project.readableDevelopmentReport(report).replacingOccurrences(of: "\n", with: " ")
+            let preview = String(milestone.prefix(1000))
             if !milestone.isEmpty {
-                latestDevelopmentUpdate = String(milestone.prefix(1000))
-                developmentProgress.recordUpdate(milestone)
+                if latestDevelopmentUpdate != preview { latestDevelopmentUpdate = preview }
+                var progress = developmentProgress
+                progress.recordUpdate(milestone)
+                if progress != developmentProgress { developmentProgress = progress }
             }
             let existing = projects[i].improvementWorkItems ?? []
             var merged = ImprovementWorkItem.mergeSuggestions(report, turn: turn, into: existing)
             if activePass != nil {
                 merged = ImprovementWorkItem.merge(report, into: merged, eligibleSuggestions: routineEligibleSuggestionIDs)
-                if !milestone.isEmpty { latestImprovementUpdate = String(milestone.prefix(1000)) }
+                if !preview.isEmpty, latestImprovementUpdate != preview { latestImprovementUpdate = preview }
             }
             if merged != existing { projects[i].improvementWorkItems = merged }
         }
@@ -4352,16 +4676,15 @@ import Combine
         guard !pendingBuildItems.isEmpty, let i = index else { return }
         var updated = projects[i]
         let firstActivity = updated.events.isEmpty
-        for item in pendingBuildItems {
-            BuildHistory.appendKnownNew(item.text, key: item.key, to: &updated)
-        }
+        BuildHistory.appendCheckpoint(pendingBuildItems, to: &updated, limit: buildLogRetention)
         pendingBuildItems.removeAll(keepingCapacity: true)
-        BuildHistory.trim(&updated, to: buildLogRetention)
+        BuildTimingTrace.mark(.activityCheckpoint)
         if firstActivity {
             // Conversation and sidebar greetings depend on whether any activity exists.
             projects[i] = updated
         } else {
             withMutation(keyPath: \.activityProject) { storedProjects[i] = updated }
+            activityCheckpoint.send(updated.id)
         }
     }
 
@@ -4579,7 +4902,9 @@ import Combine
                         stagedDevelopmentTasks.append(proposal)
                     }
                     success = true
-                    message = "Prepared a scoped development task. \(stagedDevelopmentTasks.count) distinct task draft(s) will appear after this planning turn completes for user review. No source has been changed."
+                    message = planningRecommendationTaskID != nil
+                        ? "Accepted the plan for the existing approved queue entry. It will be eligible for implementation once this planning turn completes successfully."
+                        : "Prepared a scoped development task. \(stagedDevelopmentTasks.count) distinct task draft(s) will appear after this planning turn completes for user review. No source has been changed."
                 } catch { message = error.localizedDescription }
             } else { message = "Provide a valid scoped development brief." }
         }

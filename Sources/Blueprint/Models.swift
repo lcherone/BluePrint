@@ -148,6 +148,13 @@ enum ExplicitDevelopmentRequest: Equatable {
 
     enum Kind { case specification, scoped, missingBrief }
 
+    private static let specificationPhrases: Set<String> = [
+        "build this project", "build the project", "implement the latest specification",
+        "build it", "start building", "implement this project", "implement the current specification",
+        "implement the spec", "implement this", "start implementation", "build this now"
+    ]
+    private static let maximumPhraseLength = specificationPhrases.map { $0.unicodeScalars.count }.max() ?? 0
+
     /// Classify a live draft without allocating or lowercasing the potentially large implementation brief.
     static func kind(_ text: String) -> Kind? {
         let whitespace = CharacterSet.whitespacesAndNewlines
@@ -160,10 +167,19 @@ enum ExplicitDevelopmentRequest: Equatable {
             return body.contains(where: { !whitespace.contains($0) }) ? .scoped : .missingBrief
         }
         guard normalized.hasPrefix("build ") || normalized.hasPrefix("implement ") || normalized.hasPrefix("start ") || normalized.hasPrefix(".") || normalized.hasPrefix("!") else { return nil }
-        let trimmed = text.trimmingCharacters(in: whitespace).lowercased()
-        let phrase = trimmed.hasPrefix("please ") ? String(trimmed.dropFirst(7)) : trimmed
-        let phrases = ["build this project", "build the project", "implement the latest specification", "build it", "start building", "implement this project", "implement the current specification", "implement the spec", "implement this", "start implementation", "build this now"]
-        return phrases.contains(phrase.trimmingCharacters(in: CharacterSet(charactersIn: ".!"))) ? .specification : nil
+        let phrase = head.hasPrefix("please ") ? leading.dropFirst(7) : leading
+        let punctuation = CharacterSet(charactersIn: ".!")
+        let body = phrase.drop(while: punctuation.contains)
+        var end = body.endIndex
+        // Trim in the established order so a space before punctuation still breaks a command.
+        while end != body.startIndex, whitespace.contains(body[body.index(before: end)]) {
+            body.formIndex(before: &end)
+        }
+        while end != body.startIndex, punctuation.contains(body[body.index(before: end)]) {
+            body.formIndex(before: &end)
+        }
+        guard body.index(body.startIndex, offsetBy: maximumPhraseLength + 1, limitedBy: end) == nil else { return nil }
+        return specificationPhrases.contains(String(body[..<end]).lowercased()) ? .specification : nil
     }
 
     /// Materialize the original-cased brief only when submitting the request.
@@ -213,6 +229,7 @@ struct ImprovementWorkItem: Codable, Identifiable, Equatable {
         var reason: String
         var proposedAction: String?
         var sourceTurns: [String]
+        var evidenceTurn: String?
         var firstReportedAt: Date
         var resolvedTaskTurn: String?
     }
@@ -231,6 +248,26 @@ struct ImprovementWorkItem: Codable, Identifiable, Equatable {
 
     /// Closed recommendations retain readable priority without an editable control.
     var canEditRecommendationPriority: Bool { status != .completed && status != .dismissed }
+
+    /// Speak the visible count and indicate that opening it reviews saved recommendations.
+    static func recommendationReviewLabel(_ count: Int) -> String {
+        count == 0 ? "Review next steps" : "Review \(recommendationCountLabel(count))"
+    }
+
+    /// Find the report behind the displayed evidence, retaining useful history if that report was removed.
+    func recommendationSourceReport(in messages: [Message]) -> Message? {
+        guard let suggestion, let firstTurn = suggestion.sourceTurns.first else { return nil }
+        let evidenceTurn = suggestion.evidenceTurn ?? firstTurn
+        var originalReport: Message?
+        var latestReport: Message?
+        for message in messages.reversed() where message.role == "development" {
+            guard let turn = message.developmentTurnID else { continue }
+            if turn == evidenceTurn { return message }
+            if originalReport == nil, turn == firstTurn { originalReport = message }
+            if latestReport == nil, suggestion.sourceTurns.contains(turn) { latestReport = message }
+        }
+        return originalReport ?? latestReport
+    }
 
     /// The overview retains its review entry point when no new recommendations remain.
     static func recommendationCountLabel(_ count: Int) -> String {
@@ -387,8 +424,10 @@ struct ImprovementWorkItem: Codable, Identifiable, Equatable {
         var records: [SuggestionRecord] = []
         var fence: (marker: Character, length: Int)?
         for (offset, line) in report.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if let marker = trimmed.first, marker == "`" || marker == "~" {
+            let fenceStart = line.unicodeScalars.first { !CharacterSet.whitespaces.contains($0) }
+            if fenceStart == "`" || fenceStart == "~" {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                let marker: Character = fenceStart == "`" ? "`" : "~"
                 let length = trimmed.prefix(while: { $0 == marker }).count
                 if length >= 3 {
                     if let open = fence {
@@ -442,6 +481,9 @@ struct ImprovementWorkItem: Codable, Identifiable, Equatable {
                 // Keep the original source plus recent provenance instead of growing without bound.
                 if suggestion.sourceTurns.count > 10 { suggestion.sourceTurns.remove(at: 1) }
                 if items[index].status == .suggested || items[index].status == .dismissed {
+                    if suggestion.reason != record.reason || suggestion.proposedAction != record.action {
+                        suggestion.evidenceTurn = turn
+                    }
                     suggestion.reason = record.reason
                     suggestion.proposedAction = record.action
                     items[index].detail = record.action
@@ -576,6 +618,7 @@ struct PreparedDevelopmentTask: Codable, Identifiable, Equatable {
     var shortTitle: String?
     var scopeRevision: String?
     var buildInstallTarget: BuildInstallTarget?
+    var buildInstallApproval: BuildInstallApproval?
 
     var displayTitle: String { QueuedDevelopmentTask.title(for: brief, preferred: shortTitle) }
 }
@@ -904,6 +947,8 @@ enum DevelopmentTaskOutcome: String, Codable {
 struct DevelopmentTaskRun: Codable {
     let brief: String?
     let referenceImages: [String]
+    /// Absent on older runs whose approved reference contents cannot be verified.
+    var referenceHashes: [String: String]?
     let includeRoutines: Bool
     var turnID: String?
     var outcome: DevelopmentTaskOutcome?
@@ -914,6 +959,7 @@ struct DevelopmentTaskRun: Codable {
     var approvedRoutines: [ImprovementRoutine]?
     /// Original planning message retained separately from the task's authorized scope.
     var originalRequest: String?
+    var buildInstallApproval: BuildInstallApproval?
 
     var displayTitle: String { QueuedDevelopmentTask.title(for: brief, preferred: shortTitle) }
 
@@ -948,6 +994,7 @@ struct QueuedDevelopmentTask: Codable, Identifiable, Equatable {
     var scopeRevision: String?
     /// Approved recommendation awaiting a scoped plan against the current project.
     var needsRecommendationPlan: Bool?
+    var buildInstallApproval: BuildInstallApproval?
     var needsReview: Bool { reviewReason != nil }
 
     /// Show a readable task name without exposing its full instructions in a list row.
@@ -997,6 +1044,8 @@ struct Project: Codable, Identifiable {
     var historyNote: String?
     var newProject: Bool?
     var events: [String] = []
+    /// Number of records removed from the front of this saved activity history.
+    var buildHistoryDiscardedCount: Int?
     var buildHistoryTrimmed: Bool?
     var artifactChanges: [ArtifactChange]?
     var recordedBuildItems: [String]?
@@ -1118,6 +1167,16 @@ struct Project: Codable, Identifiable {
         if buildStatus == "Completed" { return taskOutcome?.label ?? "Sequence finished" }
         if buildStatus == "Paused", let outcome = taskOutcome, outcome != .complete { return outcome.label }
         return buildStatus
+    }
+
+    /// A task still in the queue must resume through its saved approval and dispatch checks.
+    var canRetryDevelopmentTask: Bool {
+        guard let taskOutcome, taskOutcome != .complete else { return false }
+        if let run = developmentTaskRun {
+            guard let queuedID = run.queuedTaskID else { return true }
+            return run.turnID != nil && developmentQueue?.contains { $0.id == queuedID } != true
+        }
+        return legacyRetryBrief != nil
     }
 
     /// Recover a scoped request from older retained activity when its original attachments are unnecessary.
@@ -1344,7 +1403,7 @@ struct ImprovementRoutine: Codable, Identifiable, Equatable {
 
     static let standard: ImprovementRoutine = {
         let source = Bundle.main.url(forResource: "ProductImprovement", withExtension: "md")
-        let prompt = source.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? "Inspect the running application, exercise realistic user journeys and capture before/after screenshots for visual changes. Fix meaningful UI, UX, engineering, branding and documentation issues; rebuild, test and verify each improvement. Delegate independent work when available. Record actual evidence and blockers."
+        let prompt = source.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? "Inspect the running application, exercise realistic user journeys and capture before/after screenshots for visual changes. Fix meaningful UI, UX, engineering, branding and documentation issues; batch related changes and verify with focused checks. Delegate independent work when available. Record actual evidence and blockers."
         let priorities: [TeamDiscipline: Int] = [
             .experience: 5, .visualDesign: 5, .functionality: 3, .branding: 3,
             .reliability: 2, .architecture: 2, .performance: 2, .security: 2, .testing: 2,
@@ -1360,7 +1419,8 @@ struct ImprovementRoutine: Codable, Identifiable, Equatable {
         let digest = SHA256.hash(data: Data(prompt.utf8)).map { String(format: "%02x", $0) }.joined()
         let originalDefault = digest == "05898bb5af62addd17f5fa5e47d77ec22ebde604ff5cd38e7f011ffef1184b3a" && teamProfile == nil
         let previousDefault = ["45e9e9b0c669d55b0683a1fcf15d2fec65d5a28614046af77dd37891e743604f",
-                               "845347a702ded19c71f2b0a67083144f9ef6f78c656c1375b41b42f67e1b79ff"].contains(digest) &&
+                               "845347a702ded19c71f2b0a67083144f9ef6f78c656c1375b41b42f67e1b79ff",
+                               "92b6e0acfe9c28a29357404108cd735e288d9fe2812349db92c22c7bb5f6b084"].contains(digest) &&
             (teamProfile == nil || teamProfile == Self.standard.teamProfile)
         guard originalDefault || previousDefault else { return self }
         var updated = self
@@ -1412,9 +1472,11 @@ struct ImprovementPass: Equatable {
         return """
         Blueprint improvement routine: \(title).
         Authorized scope: \(scope)
-        Work in the selected project only. Follow repository instructions, preserve existing user changes and confirmed requirements. Start with the most important unresolved issue from previous results and the project specification. Implement an improvement and verify its user-visible or functional outcome before expanding the investigation. Use independent agents only when useful work can run concurrently without overlapping edits; their assignments should produce changes, reproducible findings, or verification. Avoid repeating full-codebase audits and re-running already-passing checks without a relevant change. Commit or push only when separately authorized for this run. Use safe local fixtures. Do not expand permissions, deploy, or take destructive actions without the user's approval. Use actual browser or native application interaction and comparison screenshots where supported; report unavailable capabilities honestly. For applications, build the changed application when appropriate and report exactly which artifact was built and exercised. Never install over a running user application or assume a build is installed. Run risk-appropriate tests, fix issues directly and verify the final result. Complete this pass in the current turn; Blueprint schedules subsequent passes. End with concrete changes or findings, verification, and the remaining worthwhile tasks. For timed routines, continue to discover new worthwhile work until the configured minimum is reached. For untimed routines, finish the current configured pass when its useful work is complete.
+        Work in the selected project only. Follow repository instructions, preserve existing user changes and confirmed requirements. Start with the most important unresolved issue from previous results and the project specification. Implement a coherent batch of improvements once sufficient evidence exists. Use independent agents only when useful work can run concurrently without overlapping edits; their assignments should produce changes, reproducible findings, or verification. Avoid repeating full-codebase audits and re-running already-passing checks without a relevant change. Commit or push only when separately authorized for this run. Use safe local fixtures. Do not expand permissions, deploy, or take destructive actions without the user's approval. Use actual browser or native application interaction and comparison screenshots where supported; report unavailable capabilities honestly. For applications, build the changed application when appropriate and report exactly which artifact was built and exercised. Never install over a running user application or assume a build is installed. Apply the implementation-first verification policy below, fix issues directly and verify the final result. Complete this pass in the current turn; Blueprint schedules subsequent passes. End with concrete changes or findings, verification, and the remaining worthwhile tasks. For timed routines, continue to discover new worthwhile work until the configured minimum is reached. For untimed routines, finish the current configured pass when its useful work is complete.
 
         \(instructions)
+
+        \(DevelopmentWorkPolicy.instructions)
         """
     }
 }
@@ -1592,9 +1654,27 @@ struct ImprovementTiming {
         return Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
     }
 
-    /// Interpret only an explicit terminal marker on the last nonblank report line.
+    /// Interpret only an explicit terminal marker, allowing a trailing runtime citation footer.
     static func marker(in summary: String) -> String? {
-        let marker = summary.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\n").last?
+        marker(on: reportLines(in: summary).last)
+    }
+
+    /// Keep runtime memory citations out of the terminal marker and the progress evidence.
+    private static func reportLines(in summary: String) -> ArraySlice<Substring> {
+        let lines = summary.trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: \.isNewline)
+        guard lines.last == "</oai-mem-citation>",
+              let footer = lines.lastIndex(of: "<oai-mem-citation>"),
+              lines[footer...].count >= 6,
+              lines[footer + 1] == "<citation_entries>",
+              let entriesEnd = lines[footer...].firstIndex(of: "</citation_entries>"),
+              lines[entriesEnd + 1] == "<rollout_ids>",
+              lines[lines.count - 2] == "</rollout_ids>" else { return lines[...] }
+        return lines[..<footer]
+    }
+
+    /// Recognize the supported values only on the terminal report line.
+    private static func marker(on line: Substring?) -> String? {
+        let marker = line?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let prefix = "blueprint routine result: "
         guard marker.hasPrefix(prefix) else { return nil }
@@ -1604,12 +1684,13 @@ struct ImprovementTiming {
 
     /// Identify weak or exhausted progress so the scheduler can change approach before the minimum.
     mutating func stopReason(summary: String, evidence: ImprovementTurnEvidence) -> String? {
-        let marker = Self.marker(in: summary)
+        let report = Self.reportLines(in: summary)
+        let marker = Self.marker(on: report.last)
         if marker == "exhausted" { return "Agent reported useful in-scope work exhausted" }
         // A review-only pass can produce useful findings without touching files, but must report progress
         // and have completed an action. Failed tools, delegation alone and unreported read-only work are insufficient.
         let hasRelevantAction = routine.requiresImplementationEvidence ? evidence.verificationActions > 0 : evidence.successfulActions > 0
-        let lines = summary.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\n").dropLast()
+        let lines = report.dropLast()
         let reportedFindings = marker == "progress" && hasRelevantAction && lines.contains {
             !$0.trimmingCharacters(in: .whitespaces).isEmpty
         }
@@ -1962,9 +2043,16 @@ enum BuildHistory {
     /// Limit displayed and persisted activity without discarding the latest summary or turn identities.
     @discardableResult static func trim(_ project: inout Project, to limit: Int) -> Bool {
         guard project.events.count > limit else { return false }
-        project.events.removeFirst(project.events.count - limit)
-        project.buildHistoryTrimmed = true
+        let dropped = project.events.count - limit
+        project.events.removeFirst(dropped)
+        recordDiscard(dropped, in: &project)
         return true
+    }
+
+    /// Advance the durable activity coordinate for every record discarded at the front.
+    private static func recordDiscard(_ count: Int, in project: inout Project) {
+        project.buildHistoryDiscardedCount = (project.buildHistoryDiscardedCount ?? 0) + count
+        project.buildHistoryTrimmed = true
     }
 
     /// Keep identities for the only durable turn that can be reconciled again.
@@ -1994,6 +2082,27 @@ enum BuildHistory {
         project.events.append(text)
         if project.recordedBuildItems == nil { project.recordedBuildItems = [] }
         project.recordedBuildItems?.append(key)
+    }
+
+    /// Append a checkpoint of known-new items, copying only the activity records that will survive retention.
+    static func appendCheckpoint(_ items: [(text: String, key: String)], to project: inout Project, limit: Int) {
+        guard !items.isEmpty else { return }
+        if project.events.count + items.count <= limit {
+            for item in items {
+                appendKnownNew(item.text, key: item.key, to: &project)
+            }
+            return
+        }
+
+        let retainedItems = items.suffix(limit)
+        var events: [String] = []
+        events.reserveCapacity(limit)
+        events.append(contentsOf: project.events.suffix(limit - retainedItems.count))
+        events.append(contentsOf: retainedItems.lazy.map(\.text))
+        recordDiscard(project.events.count + items.count - events.count, in: &project)
+        project.events = events
+        if project.recordedBuildItems == nil { project.recordedBuildItems = [] }
+        project.recordedBuildItems?.append(contentsOf: items.lazy.map(\.key))
     }
 
     /// Adopt existing legacy events once, then recover every new item by its stable identity.

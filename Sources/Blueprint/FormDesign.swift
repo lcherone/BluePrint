@@ -357,6 +357,7 @@ struct NativeComposerEditor: NSViewRepresentable {
         if editor.string != text {
             let selection = editor.selectedRange()
             editor.string = text
+            editor.refreshPlaceholderVisibility(isEmpty: text.isEmpty)
             let length = (text as NSString).length
             let location = min(selection.location, length)
             editor.setSelectedRange(NSRange(location: location, length: min(selection.length, length - location)))
@@ -390,8 +391,9 @@ struct NativeComposerEditor: NSViewRepresentable {
         /// Keep the draft in sync immediately while the native editor retains the caret and undo history.
         func textDidChange(_ notification: Notification) {
             guard let editor else { return }
-            if parent.text != editor.string { parent.text = editor.string }
-            editor.needsDisplay = true
+            let contents = editor.string
+            if parent.text != contents { parent.text = contents }
+            editor.refreshPlaceholderVisibility(isEmpty: contents.isEmpty)
             scheduleMeasurement()
         }
 
@@ -437,15 +439,27 @@ struct NativeComposerEditor: NSViewRepresentable {
 /// Draw a noninteractive placeholder and retain AppKit's native text input, selection and deletion behavior.
 final class ComposerNativeTextView: NSTextView {
     private let composerUndoManager = UndoManager()
+    private var placeholderVisible = false
     override var undoManager: UndoManager? { composerUndoManager }
 
     var placeholder = "" {
-        didSet { if oldValue != placeholder { needsDisplay = true } }
+        didSet {
+            if oldValue != placeholder {
+                refreshPlaceholderVisibility(isEmpty: string.isEmpty, textChanged: true)
+            }
+        }
     }
     var onFocusChanged: ((Bool) -> Void)?
     var onWidthChanged: (() -> Void)?
     var onSubmit: (() -> Void)?
     var submitOnReturn = true
+
+    /// Invalidate the placeholder when its visibility or displayed text changes.
+    func refreshPlaceholderVisibility(isEmpty: Bool, textChanged: Bool = false) {
+        let visible = isEmpty && !placeholder.isEmpty
+        if placeholderVisible != visible || (visible && textChanged) { needsDisplay = true }
+        placeholderVisible = visible
+    }
 
     /// Report focus from the actual first responder rather than maintaining a second SwiftUI editor.
     override func becomeFirstResponder() -> Bool {

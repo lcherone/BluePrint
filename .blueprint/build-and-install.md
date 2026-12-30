@@ -10,6 +10,10 @@ The action opens the existing **Run task** or **Queue task** review card with th
 
 Blueprint's source checkout is recognized from its package and established build and update scripts. Its task builds and verifies `dist/Blueprint.app` and reports the version and build. After the development task finishes, **Check for local Blueprint update…** runs the existing review, quit, installation and relaunch flow. A link to the selected project's exact candidate opens that same review, including when macOS standardizes the project path differently from the written link.
 
+The local build captures the working Swift and Rust sources, manifests, lockfile, resources and build scripts, including uncommitted inputs. It hashes paths, file contents and permission modes and rejects links and other inputs it cannot isolate. Generated build output and caches are outside the manifest. Compilation and signing use the verified copy and private build outputs.
+
+Before publication, the build verifies the signed bundle and compares the staged and live source fingerprints under the publisher lock. A mismatch requires a fresh build and preserves the last candidate. The replacement is atomic, and cooperating publishers cannot replace a newer verified candidate with an older build. The lock coordinates publishers. Editors can still write to the checkout. The signed bundle records its source fingerprint alongside its existing version, build and date.
+
 Other local macOS app projects can declare one existing build-only workflow in `.blueprint/build-and-install.json`. The declaration is a single object, for example:
 
 ```json

@@ -4,6 +4,21 @@ import Darwin
 import AppKit
 #endif
 
+/// The exact target approved for a project and its physical workspace.
+struct BuildInstallApproval: Codable, Equatable {
+    let projectID: UUID
+    let rootPath: String
+    let target: BuildInstallTarget?
+
+    /// Reuse the helper's target discovery and path checks before handing over to the writer.
+    func matches(projectID: UUID, root: String) -> Bool {
+        guard self.projectID == projectID, let target,
+              let root = BuildInstallTarget.physicalDirectory(URL(fileURLWithPath: root, isDirectory: true)),
+              root.path == rootPath else { return false }
+        return BuildInstallTarget.detect(in: root) == target
+    }
+}
+
 /// An explicit single-app workflow resolved from local project metadata.
 struct BuildInstallTarget: Codable, Equatable {
     static let blueprintID = "local.blueprint.desktop"
@@ -16,6 +31,15 @@ struct BuildInstallTarget: Codable, Equatable {
 
     var isBlueprint: Bool { bundleIdentifier == Self.blueprintID }
     var appName: String { URL(fileURLWithPath: artifact).deletingPathExtension().lastPathComponent }
+
+    /// Recognize older generated handoffs only to require a new review.
+    static func isLegacyHandoff(_ brief: String?, originalRequest: String?) -> Bool {
+        guard let brief, let heading = brief.split(separator: "\n").first,
+              heading.hasPrefix("Build & Install "), heading.hasSuffix(")."),
+              brief.contains("\nBuild script: "), brief.contains("\nCandidate: "),
+              brief.contains("\n\nRun the Blueprint workflow helper exactly once using the approved command below.") else { return false }
+        return originalRequest.map { heading.hasPrefix($0 + " (") } ?? true
+    }
 
     /// Find one supported target using bounded file reads and no subprocesses.
     static func detect(in root: URL) -> Self? {

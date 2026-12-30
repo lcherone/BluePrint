@@ -15,6 +15,7 @@ import Network
             checkBuildActivity()
             checkBuildActivityFeed()
             await checkBackgroundActivityProjection()
+            try await checkRetainedActivityDisclosures()
         checkBuildCompletionReport()
             checkSnapshotPaths()
             try await checkSnapshotTimeout()
@@ -466,6 +467,61 @@ import Network
         print("Verified activity feed append, summary omission, history replacement, recovered row identities and scoped run evidence")
     }
 
+    /// Exercise checkpoint rollover and verify each command's disclosure against the retained snapshot.
+    @MainActor private static func checkRetainedActivityDisclosures() async throws {
+        let raw = "Command · completed\nls\nretained-output.txt"
+        var project = Project(name: "Retention", root: "/tmp")
+        project.events = [raw, raw, raw]
+        // An older saved history has no persisted coordinate until its first trim.
+        let legacy = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(project))
+        precondition(legacy.buildHistoryDiscardedCount == nil)
+
+        /// Use the same saved coordinate and background update as the Build inspector.
+        func projectFeed(_ project: Project, from previous: BuildActivityFeed) async -> BuildActivityFeed {
+            let history = BuildActivityFeed.History(projectID: project.id, discardedCount: project.buildHistoryDiscardedCount ?? 0)
+            return await previous.projected(project.events, excludingSummary: nil, history: history)!.feed
+        }
+
+        let initial = await projectFeed(legacy, from: BuildActivityFeed())
+        let evicted = initial.presentationID(for: .event(0))
+        let survivor = initial.presentationID(for: .event(1))
+        let collapsed = initial.presentationID(for: .event(2))
+        precondition(Set([evicted, survivor, collapsed]).count == 3)
+        var disclosures = BuildActivityDisclosures()
+        disclosures.setExpanded(true, for: evicted, in: initial)
+        disclosures.setExpanded(true, for: survivor, in: initial)
+
+        BuildHistory.appendCheckpoint([(text: raw, key: "turn/new")], to: &project, limit: 3)
+        precondition(project.events == legacy.events, "A text-only refresh would miss this rollover")
+        let saved = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(project))
+        let rolled = await projectFeed(saved, from: initial)
+        let reloaded = await projectFeed(saved, from: BuildActivityFeed())
+        disclosures.reconcile(from: initial, to: rolled)
+        precondition(disclosures.entries == [survivor])
+        precondition(reloaded.presentationID(for: .event(0)) == survivor)
+        precondition(rolled.presentationID(for: .event(1)) == collapsed)
+        precondition(rolled.eventOffset(for: evicted) == nil)
+        precondition(!disclosures.entries.contains(rolled.presentationID(for: .event(2))))
+        let expandedGroups = rolled.retainedInspectionOffsets([0], from: initial)
+        let rows = rolled.displayRows(compact: true, includingEarlier: false, expanded: expandedGroups)
+        precondition(rows.contains(.event(offset: 0, raw: raw)))
+        precondition(rolled.activity(at: rolled.eventOffset(for: survivor)!)?.raw.contains("retained-output.txt") == true)
+        disclosures.setExpanded(false, for: survivor, in: rolled)
+        precondition(disclosures.entries.isEmpty)
+
+        disclosures.setExpanded(true, for: collapsed, in: rolled)
+        precondition(BuildHistory.trim(&project, to: 2))
+        let trimmed = await projectFeed(project, from: rolled)
+        disclosures.reconcile(from: rolled, to: trimmed)
+        precondition(disclosures.entries == [collapsed] && trimmed.eventOffset(for: collapsed) == 0)
+        var other = project
+        other.id = UUID()
+        let otherFeed = await projectFeed(other, from: trimmed)
+        disclosures.reconcile(from: trimmed, to: otherFeed)
+        precondition(disclosures.entries.isEmpty)
+        print("Verified retained command disclosures, duplicate occurrences, saved reload, manual collapse and project isolation")
+    }
+
     /// Preserve offset-sensitive results across worker refreshes and discard canceled snapshots.
     @MainActor private static func checkBackgroundActivityProjection() async {
         let command = "Command · completed\nls"
@@ -482,13 +538,27 @@ import Network
         let next = await previous.projected(appended, excludingSummary: appended.last)
         precondition(next?.offsetsChanged == false && next?.feed.currentRunStartOffset == 4)
         precondition(next?.feed.currentGroups.flatMap(\.entries).map(\.offset) == [4, 5])
+        precondition(next?.feed.activity(at: 5)?.raw == command)
+        precondition(next?.feed.activity(at: 6) == nil, "The terminal summary must stay out of the timeline")
 
         let retained = Array(appended.dropFirst(2)) + [failure]
         let rolled = await next!.feed.projected(retained, excludingSummary: appended.last)
         precondition(rolled?.offsetsChanged == true && rolled?.feed.lastFailureOffset == retained.count - 1)
+        let retainedID = next!.feed.presentationID(for: .event(2))
+        precondition(rolled?.feed.presentationID(for: .event(0)) == retainedID)
+        precondition(rolled?.feed.eventOffset(for: retainedID) == 0, "A retained row's action must target its new offset")
+        precondition(rolled?.feed.presentationID(for: .event(retained.count - 1)) != next!.feed.presentationID(for: .event(3)),
+                     "An appended copy of a command must receive a separate identity")
+        let replacement = await rolled!.feed.projected(["Command · completed\npwd"], excludingSummary: nil)
+        precondition(replacement?.feed.eventOffset(for: retainedID) == nil, "Replaced history must invalidate old row actions")
         var fresh = BuildActivityFeed()
         fresh.refresh(retained, excludingSummary: appended.last)
         precondition(rolled?.feed.groups == fresh.groups && rolled?.feed.evidence.completedCommands == fresh.evidence.completedCommands)
+        for entry in fresh.groups.flatMap(\.entries) {
+            let activity = rolled?.feed.activity(at: entry.offset)
+            precondition(activity?.raw == entry.element && activity?.title == BuildActivity(entry.element).title)
+        }
+        precondition(rolled?.feed.activity(at: retained.count - 2) == nil, "Retention must clear replaced row details")
 
         let unchanged = await rolled!.feed.projected(retained, excludingSummary: appended.last)
         precondition(unchanged == nil)
@@ -496,6 +566,22 @@ import Network
         canceled.cancel()
         let canceledResult = await canceled.value
         precondition(canceledResult == nil)
+
+        let inspection = "Command · completed\nls"
+        let activity = ["Build requested · revision earlier", inspection, inspection,
+                        "Build requested · revision current", inspection, inspection, failure, "Final report"]
+        let snapshot = await empty.projected(activity, excludingSummary: activity.last)!.feed
+        let group = snapshot.currentGroups.first(where: \.inspection)!
+        for (compact, expanded) in [(false, Set<Int>()), (true, []), (true, [group.id])] {
+            let expectedEarlier = BuildActivityDisplayRow.rows(snapshot.earlierGroups, compact: compact, expanded: expanded)
+            let expectedCurrent = BuildActivityDisplayRow.rows(snapshot.currentGroups, compact: compact, expanded: expanded)
+            precondition(snapshot.earlierRowCount(compact: compact, expanded: expanded) == expectedEarlier.count)
+            precondition(snapshot.displayRows(compact: compact, includingEarlier: false, expanded: expanded)
+                .elementsEqual(expectedCurrent))
+            precondition(snapshot.displayRows(compact: compact, includingEarlier: true, expanded: expanded)
+                .elementsEqual(expectedEarlier + expectedCurrent))
+        }
+        print("Verified prepared activity rows in both modes across run boundaries, including expanded inspections")
         print("Verified background activity snapshots, rolling retention offsets, no-op updates and cancellation")
     }
 

@@ -11,6 +11,7 @@ import Accessibility
 
 struct Inspector: View {
     @Environment(Workspace.self) var ws
+    @Binding var scrollingConversationProject: UUID?
     let onExploreDesignConcept: () -> Void
     var onDiscussFinding: ((ImprovementWorkItem) -> Void)? = nil
     @State private var edit = false
@@ -1085,8 +1086,13 @@ struct Inspector: View {
     }
 
     @ViewBuilder private var build: some View {
-        if let project = ws.activityProject {
-            BuildInspector(project: project, onConfigure: { showRoutines = true }, onSessions: { showSessions = true }, onDiscussFinding: onDiscussFinding, feedProjection: $buildActivity).id(project.id)
+        let _ = BuildTimingTrace.mark(.inspectorBuildEvaluation)
+        if let project = ws.project {
+            GeometryReader { geometry in
+                BuildInspector(project: project, onConfigure: { showRoutines = true }, onSessions: { showSessions = true },
+                               onDiscussFinding: onDiscussFinding, scrollingConversationProject: $scrollingConversationProject,
+                               feedProjection: $buildActivity, compactHeight: geometry.size.height < 620).id(project.id)
+            }
         }
     }
 

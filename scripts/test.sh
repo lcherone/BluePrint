@@ -90,6 +90,7 @@ run_suite() {
             cp Resources/ProductImprovement.md "$checkdir/ProductImprovement.md"
             cp Tests/BlueprintTests/PreviousProductImprovement.md "$checkdir/PreviousProductImprovement.md"
             cp Tests/BlueprintTests/PreviousProductImprovementV02.md "$checkdir/PreviousProductImprovementV02.md"
+            cp Tests/BlueprintTests/PreviousProductImprovementV03.md "$checkdir/PreviousProductImprovementV03.md"
             "$checkdir/persistence-checks" ;;
         relay)
             compile_fixture relay-responsiveness --library Sources/Blueprint/{Models,TeamPrompt,Protocol,BuildAndInstall}.swift Tests/BlueprintRelayTests/main.swift
