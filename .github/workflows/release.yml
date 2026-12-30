@@ -39,12 +39,12 @@ jobs:
           python3 --version
       - name: Build application
         run: ./scripts/build.sh
-      - name: Package disk image
+      - name: Package application
         run: ./scripts/package-dmg.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/release"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Blueprint-${{ matrix.architecture }}
-          path: ${{ runner.temp }}/release/*.dmg
+          path: ${{ runner.temp }}/release/Blueprint-*
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
@@ -64,28 +64,36 @@ jobs:
           pattern: Blueprint-*
           path: release
           merge-multiple: true
-      - name: Publish verified disk images
+      - name: Publish verified downloads
         working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          apple_silicon="Blueprint-$version-arm64.dmg"
-          intel="Blueprint-$version-x86_64.dmg"
-          test -s "$apple_silicon"
-          test -s "$intel"
-          sha256sum "$apple_silicon" "$intel" > SHA256SUMS.txt
+          packages=()
+          for architecture in arm64 x86_64; do
+            base="Blueprint-$version-$architecture"
+            if [[ -s "$base.dmg" ]]; then
+              packages+=("$base.dmg")
+            elif [[ -s "$base.zip" ]]; then
+              packages+=("$base.zip")
+            else
+              echo "Missing verified package for $architecture" >&2
+              exit 1
+            fi
+          done
+          sha256sum "${packages[@]}" > SHA256SUMS.txt
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Blueprint $version" \
             --notes "$(cat <<'NOTES'
           ## Install on macOS 15 or later
 
-          Download the **arm64** disk image for an Apple silicon Mac, or the **x86_64** disk image for an Intel Mac. Open the disk image and drag Blueprint into Applications.
+          Download the **arm64** package for an Apple silicon Mac, or the **x86_64** package for an Intel Mac. Open the disk image (or extract the ZIP if provided) and drag Blueprint into Applications.
 
           These builds use ad-hoc signing. If macOS blocks the first launch, review the download and use **System Settings → Privacy & Security → Open Anyway** if you trust it.
 
           Blueprint uses a compatible local Codex installation and an eligible ChatGPT subscription. See the [getting started guide](https://github.com/lcherone/BluePrint/blob/main/docs/getting-started.md).
           NOTES
           )" \
-            "$apple_silicon#Apple silicon" "$intel#Intel Mac" SHA256SUMS.txt
+            "${packages[0]}#Apple silicon" "${packages[1]}#Intel Mac" SHA256SUMS.txt

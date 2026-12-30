@@ -141,7 +141,7 @@ Blueprint starts with private ideas and grows them into real local project folde
 
 ## Get started
 
-**[Download Blueprint for macOS](https://github.com/lcherone/BluePrint/releases/latest)** from GitHub Releases. Choose `arm64` for Apple silicon or `x86_64` for Intel, open the disk image and drag Blueprint into Applications.
+**[Download Blueprint for macOS](https://github.com/lcherone/BluePrint/releases/latest)** from GitHub Releases. Choose `arm64` for Apple silicon or `x86_64` for Intel, open the disk image (or extract the ZIP archive if provided) and drag Blueprint into Applications.
 
 **Requirements:** macOS 15 or later, a compatible local Codex installation, and an eligible ChatGPT account. Visual Studio Code is optional. The downloads use ad-hoc signing. If macOS blocks the first launch, review the download and choose **Open Anyway** under System Settings → Privacy & Security if you trust it. See the [installation guide](docs/getting-started.md#install-from-github).
 
