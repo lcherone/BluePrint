@@ -329,7 +329,9 @@ import Network
         precondition(BuildActivity("Command · completed\npython3 smoke_check.py.backup").title == "Run Python")
         precondition(BuildActivity("Command · completed\npnpm run lint").title == "Run checks")
         precondition(BuildActivity("Command · completed\nyarn build").title == "Build application")
-        precondition(BuildRunEvidence.isCompletedCheck("Command · completed\nyarn build"))
+        precondition(!BuildRunEvidence.isCompletedCheck("Command · completed\nyarn build"))
+        precondition(BuildRunEvidence.isCompletedCheck(BuildActivity.commandActivity(
+            command: "yarn build", status: "completed", exitCode: 0, output: "")))
         precondition(BuildActivity("Command · completed\n\npytest appeared in output").title == "Command")
         precondition(!BuildRunEvidence.isCompletedCheck("Command · completed\n\npytest appeared in output"))
         precondition(BuildRunEvidence.isCompletedCommand("Command · completed\nprintf B > job-b.txt && cmp job-a.txt job-b.txt"))
@@ -431,7 +433,7 @@ import Network
         precondition(feed.currentGroups.first?.entries.first?.element == "Improvement run requested · fixture")
         precondition(!feed.earlierGroups.isEmpty && feed.evidence.failedSteps == 1 && feed.evidence.routineOnly)
         history += ["File changes · completed\n2 files · App.swift, Model.swift", "File changes · failed\nApp.swift",
-                    "Command · completed\n./scripts/test.sh", "Command · completed\nls", "Automatic improvement routines skipped for this request"]
+                    BuildActivity.commandActivity(command: "./scripts/test.sh", status: "completed", exitCode: 0, output: ""), "Command · completed\nls", "Automatic improvement routines skipped for this request"]
         feed.refresh(history, excludingSummary: "Final summary")
         precondition(feed.currentRunGroupIndex == newRun && feed.currentRunStartOffset == 9 && feed.evidence.changeRecords == 1)
         precondition(feed.evidence.completedChecks == 1 && feed.evidence.failedSteps == 2)

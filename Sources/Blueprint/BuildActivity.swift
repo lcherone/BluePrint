@@ -437,7 +437,7 @@ struct BuildActivity: Sendable {
             // Only a fixed classification is displayed, never the command itself. Bound the classification
             // without redacting or traversing a potentially huge shell payload on the interface thread.
             let prefix = command.prefix(1_201)
-            let title = commandTitle(commandPreview(String(prefix.prefix(1_200))))
+            let title = prefix.count <= 1_200 ? VerificationCommandKind.recognize(String(prefix))?.title : nil
             switch title {
             case "Run tests": return "Running tests"
             case "Run checks": return "Running project checks"
