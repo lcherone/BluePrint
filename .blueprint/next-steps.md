@@ -30,9 +30,13 @@ Opening the featured suggestion from chat puts that recommendation first in the 
 
 Recommendation actions stack vertically when they need more space than the row provides. Static priority identifies its finding when read by assistive technology.
 
+The editable priority menu marks the current priority. Workspace rejects priority changes to completed or dismissed recommendations, including actions from a menu opened before the recommendation closed. Reopening restores priority editing. The model checks cover count labels and priority availability, and the focused Workspace scenario covers a rejected write after completion and an accepted write after reopening. Native menu rendering and keyboard traversal remain unverified.
+
 The overview exposes the same singular or plural count to assistive technology. Closing the review returns focus to its opener. If the featured recommendation changed while the sheet was open, focus returns to the count button.
 
 Closing a recommendation note or report returns focus to the status filter when a live update makes its opener unavailable.
+
+Successful Approve, Retry and Approve all actions return keyboard focus to the status filter when approval takes the initiating control out of use.
 
 Adding a recommendation to Checklist or reopening it brings the selected finding into view in the destination filter, even with a long list of existing findings.
 
@@ -50,11 +54,19 @@ The review sheet exposes individual controls for each recommendation. Linked tas
 
 **View source report** opens the development report behind the displayed evidence. If that report is unavailable, **View related report** opens the original report or the newest retained report from a recorded source turn. The accessible action name also distinguishes source and related reports. A repeat that leaves the evidence unchanged keeps the existing source.
 
+The review resolves report links for the selected filter in one pass over saved history. Model checks cover shared source turns, duplicate development messages and related-report fallbacks. In a synthetic fixture with 10,000 messages and 50 recommendations, median time for 100 sets of lookups dropped from 108.5 ms to 7.6 ms, with matching report selections. This fixture measures lookup time. Native focus and rendering remain unverified for this change.
+
 The bounded provenance list retains both the original report and the report behind the displayed evidence. Replaying either source preserves the existing evidence, including for older records whose provenance list already dropped the evidence report.
 
 When dismissing a recommendation that owns a task draft, Blueprint asks for confirmation before discarding that exact draft. The recommendation and its evidence remain available in Dismissed.
 
+After Blueprint accepts a dismissal, the review sheet confirms the move to Dismissed, posts an accessibility announcement, and keeps the selected filter. This applies to both direct and confirmed dismissals. Private state saves asynchronously. If saving fails, the persistence warning takes precedence over the dismissal notice and its shortcut. The focused Workspace recommendation checks passed. Native rendering and announcement delivery were not exercised.
+
+**Find in Dismissed** opens the Dismissed filter and requests a scroll to the exact saved recommendation using its identifier. The action disappears when the reader changes filters or the recommendation is no longer dismissed. The focused view checks passed. Native scrolling and focus for this action remain unverified.
+
 The follow-up editor counts up to 4,000 characters after trimming surrounding whitespace. The draft retains its original spacing while editing. The editor disables Save for oversized notes and storage checks the same limit. Saving a blank note clears it. An oversized edit leaves the previously saved note intact.
+
+If a private-state save fails while the follow-up editor is open, the editor explains why Save is disabled and offers **Retry save** without closing the sheet or clearing the draft.
 
 To bring a saved note into a fresh draft, open **Review prepared task**, use the draft card’s **Dismiss prepared task** control in the queue, and return to **Prepare task**. The recommendation and its saved note stay available.
 

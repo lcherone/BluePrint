@@ -119,6 +119,21 @@ def fingerprint(entries):
     return hashlib.sha256(json.dumps(entries, sort_keys=True).encode("ascii")).hexdigest()
 
 
+def drift_details(reference, *observations):
+    """Summarize changed input paths without including contents or unbounded output."""
+    changed = set()
+    for observed in observations:
+        changed.update(path for path in reference.keys() | observed.keys()
+                       if reference.get(path) != observed.get(path))
+    if not changed:
+        return ""
+    paths = ", ".join(ascii(path) for path in sorted(changed)[:8])
+    remaining = len(changed) - 8
+    if remaining > 0:
+        paths += f" (and {remaining} more)"
+    return f" Changed inputs: {paths}."
+
+
 def capture(root, snapshot):
     """Require matching live inventories on both sides of the isolated copy."""
     try:
@@ -133,7 +148,8 @@ def capture(root, snapshot):
         raise BuildError("Source drift during capture. Start a fresh build "
                          f"(before {fingerprint(before)}, copied {fingerprint(copied)}, "
                          f"snapshot {fingerprint(staged)}, "
-                         f"live {fingerprint(after)}).")
+                         f"live {fingerprint(after)})."
+                         + drift_details(staged, before, copied, after))
     return fingerprint(staged)
 
 
@@ -227,13 +243,16 @@ def publish(root, snapshot, staged, expected):
     assert_destination(dist, destination)
     try:
         reject_cargo_config(root)
-        frozen = fingerprint(inventory(snapshot))
-        live = fingerprint(inventory(root))
+        frozen_entries = inventory(snapshot)
+        live_entries = inventory(root)
+        frozen = fingerprint(frozen_entries)
+        live = fingerprint(live_entries)
     except (BuildError, OSError) as error:
         raise BuildError(f"Source recheck failed before publication: {error} Start a fresh build.") from error
     if frozen != expected or live != expected:
         raise BuildError(f"Source drift before publication. Start a fresh build "
-                         f"(expected {expected}, snapshot {frozen}, live {live}).")
+                         f"(expected {expected}, snapshot {frozen}, live {live})."
+                         + drift_details(frozen_entries, live_entries))
     # The lock coordinates publishers. Editors do not take this lock.
     replace(staged, destination)
     print(f'Blueprint {info["CFBundleShortVersionString"]} build {info["CFBundleVersion"]} '

@@ -44,6 +44,41 @@ def send(message):
     with send_lock:
         print(json.dumps(message), flush=True)
 
+def workbook_review_calls(thread, turn):
+    """Exercise the isolated review boundary, exact page coverage and staged changes."""
+    calls = [
+        ("workbook-forbidden-save", "save_artifact", {"path": ".blueprint/forbidden.md", "text": "Forbidden"}),
+        ("workbook-forbidden-task", "prepare_development_task", {"brief": "Forbidden"}),
+        ("workbook-inventory", "discover_workbook_files", {"offset": 0, "limit": 50}),
+        ("workbook-premature-submit", "submit_workbook_review", {"summary": "Unread workbook", "issues": []}),
+        ("workbook-read-product", "read_workbook_file", {"path": ".blueprint/product.md", "offset": 0, "limit": 50000}),
+        ("workbook-read-audit-first", "read_workbook_file", {"path": ".blueprint/audits/external.md", "offset": 0, "limit": 50000}),
+        ("workbook-unread-stage", "stage_workbook_edit", {"path": ".blueprint/audits/external.md", "action": "remove", "reason": "Unread plan"}),
+        ("workbook-read-audit-tail", "read_workbook_file", {"path": ".blueprint/audits/external.md", "offset": 50000, "limit": 50000}),
+        ("workbook-read-retired", "read_workbook_file", {"path": ".blueprint/retired.md", "offset": 0, "limit": 50000}),
+        ("workbook-traversal", "stage_workbook_edit", {"path": ".blueprint/../forbidden.md", "action": "write", "text": "Forbidden", "reason": "Bad path"}),
+        ("workbook-core-remove", "stage_workbook_edit", {"path": ".blueprint/product.md", "action": "remove", "reason": "Core document"}),
+        ("workbook-stage-product", "stage_workbook_edit", {"path": ".blueprint/product.md", "action": "write", "text": "# Product\nPreserved requirement.\nPreviously verified plan: fixture check passed.\n", "reason": "Preserve completed plan evidence."}),
+        ("workbook-stage-index", "stage_workbook_edit", {"path": ".blueprint/index.md", "action": "write", "text": "# Workbook\n[Product](product.md)\n[Outstanding audit](audits/external.md)\n", "reason": "Index the external plan."}),
+        ("workbook-stage-remove", "stage_workbook_edit", {"path": ".blueprint/retired.md", "action": "remove", "reason": "Verified result consolidated into product.md."}),
+        ("workbook-submit", "submit_workbook_review", {"summary": "Consolidate the verified plan; keep the external audit outstanding.", "issues": ["The external audit still needs implementation."]}),
+    ]
+    if (folder / "Project" / ".blueprint" / "workbook-status.md").exists():
+        calls.insert(-1, ("workbook-read-coverage", "read_workbook_file", {"path": ".blueprint/workbook-status.md", "offset": 0, "limit": 50000}))
+    turn["workbookCalls"] = calls
+    send_workbook_call(thread, turn)
+
+def send_workbook_call(thread, turn):
+    """Send the next callback only after the preceding response was observed."""
+    calls = turn["workbookCalls"]
+    if not calls:
+        plan_summary(thread, turn, "Mock workbook review completed.")
+        return
+    kind, tool, arguments = calls.pop(0)
+    request = f"fixture-{kind}-{turn['id']}"
+    pending[request] = (thread, turn, kind)
+    send({"id": request, "method": "item/tool/call", "params": {"threadId": thread, "turnId": turn["id"], "tool": tool, "arguments": arguments}})
+
 def reply(identifier, result):
     send({"id": identifier, "result": result})
 
@@ -88,6 +123,15 @@ def event(method, params):
     send({"method": method, "params": params})
 
 def event_item(thread, turn, item):
+    text = item.get("text", "")
+    if item.get("type") == "agentMessage" and turn.get("workbookPaths") and "Blueprint workbook: " not in text:
+        lines = text.splitlines()
+        marker = next((line for line in reversed(lines) if line.startswith(("Blueprint task result: ", "Blueprint routine result: "))), None)
+        if marker and marker == lines[-1]:
+            status = "remaining" if marker.endswith("incomplete") else "verified" if marker.endswith("complete") else "reference"
+            records = ["Blueprint workbook: " + json.dumps({"path": path, "status": status,
+                       "detail": "Synthetic fixture coverage for the submitted document."}) for path in turn["workbookPaths"]]
+            item = {**item, "text": "\n".join(lines[:-1] + records + [marker])}
     turn["items"].append(item)
     event("item/completed", {"threadId": thread, "turnId": turn["id"], "item": item})
 
@@ -283,6 +327,10 @@ for line in sys.stdin:
                         "status": "completed", "command": "Synthetic bounded private-value test", "aggregatedOutput": bounded_echo})
             if kind in ("stale-tool", "stale-queue"):
                 continue
+            if kind.startswith("workbook-"):
+                if turn["status"] == "inProgress":
+                    send_workbook_call(thread, turn)
+                continue
             if kind.startswith("computer-loop-"):
                 continue
             if kind == "conflict-first-page":
@@ -476,6 +524,9 @@ for line in sys.stdin:
                     continue
             previous = turns.get(thread)
             turn = {"id": "mock-turn-" + str(turn_count), "status": "inProgress", "items": []}
+            if "Submitted Markdown paths (JSON strings):\n" in prompt:
+                inventory = prompt.rsplit("Submitted Markdown paths (JSON strings):\n", 1)[1].split("Supporting reference paths", 1)[0]
+                turn["workbookPaths"] = [json.loads(line) for line in inventory.splitlines() if line.startswith('"')]
             turns[thread] = turn
             text = prompt.rsplit("\nUser: ", 1)[-1].lower()
             if threads.get(thread) in ("readOnly", "image"):
@@ -485,7 +536,10 @@ for line in sys.stdin:
                 if "mock stale plan" in text and previous:
                     event("turn/completed", {"threadId": thread, "turn": {"id": previous["id"], "status": "completed"}})
                 event("turn/started", {"threadId": thread, "turn": {"id": turn["id"]}})
-                if "mock silent plan" in text and threads.get(thread) == "readOnly":
+                if ("optimise the current blueprint workbook" in text or "review and reconcile the workbook" in text) and (folder / "workbook-fixture").exists():
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    workbook_review_calls(thread, turn)
+                elif "mock silent plan" in text and threads.get(thread) == "readOnly":
                     reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
                     turn["items"].append({"type": "agentMessage", "id": f"silent-plan-first-{turn['id']}", "text": "Earlier saved planning message."})
                     event_item(thread, turn, {"type": "agentMessage", "id": f"silent-plan-last-{turn['id']}", "text": "Later live planning message."})
@@ -668,7 +722,18 @@ for line in sys.stdin:
                 event("item/started", {"threadId": thread, "turnId": turn["id"],
                     "item": started_item})
                 (folder / "turn-started.json").write_text(json.dumps({"threadId": thread, "turnId": turn["id"], "text": prompt, "effort": params.get("effort")}))
-                if "mock held queue build" in text:
+                if "GENERAL SPECIFICATION COVERAGE" in prompt and (folder / "workbook-fixture").exists():
+                    event_item(thread, turn, {"type": "commandExecution", "id": "fixture-workbook-check-" + turn["id"],
+                        "status": "completed", "command": "verify workbook fixture", "exitCode": 0})
+                    report = ["Reviewed the workbook fixture. The external audit remains."]
+                    for path, status, detail in [(".blueprint/product.md", "verified", "Successful fixture check"),
+                                                  (".blueprint/audits/external.md", "remaining", "Audit work remains"),
+                                                  (".blueprint/retired.md", "verified", "Prior fixture evidence")]:
+                        report.append("Blueprint workbook: " + json.dumps({"path": path, "status": status, "detail": detail}))
+                    report.append("Blueprint task result: complete")
+                    event_item(thread, turn, {"type": "agentMessage", "id": "fixture-workbook-report-" + turn["id"], "text": "\n".join(report)})
+                    complete(thread, turn, "completed")
+                elif "mock held queue build" in text:
                     def finish_held_queue(held_thread, held_turn, with_evidence):
                         deadline = time.monotonic() + 20
                         while time.monotonic() < deadline and not (folder / "release-held-queue-build").exists():

@@ -8,6 +8,25 @@ The installed Blueprint 0.5.7, build 12 (10:09:40 UTC) was observed during an ac
 
 The source inventory and review covered all 16 Swift files (22,438 lines), the Rust helper, build and installation scripts, local and managed integration clients, test suites, bundled resources, the README, user guide and workbook. The source and documentation snapshot manifest covered 53 textual files and had the SHA-256 `c9950797a517dc746d165dc99e68c2e2db6e931c10682ab6f112e23ab5b89e36`. This captures the source at audit start. The concurrent Blueprint improvement run changed source and workbook files during the audit, so later candidates require their own verification. The fixture contained only synthetic project content.
 
+## Current follow-up status (30 December 2026)
+
+The findings and acceptance criteria below retain the original audit evidence. Use this status and the linked verification records when selecting outstanding work. A reported implementation with remaining acceptance checks is still partial; keep those checks active until exercised.
+
+| Item | Current status and remaining work |
+| --- | --- |
+| AUD-01 | Verified fix. Retention assertion repaired, two isolated combined regression runs passed, and subsequent focused checks passed. [Evidence](state.md#workbook-lifecycle-and-optimisation-30-december-2026) |
+| AUD-02 | Verified fix. Relative workbook links and section routing passed focused checks, and native clicks reached both same-document and nested document heading targets. [Evidence](state.md#workbook-lifecycle-and-optimisation-30-december-2026) |
+| AUD-03 | Saved delivery warnings implemented and focused recovery checks passed. Native comparison of the warning surfaces remains open. [Evidence](state.md#saved-delivery-warnings-30-december-2026) |
+| AUD-04 | Implemented and verified with the shared classifier, inspector and Workspace recovery fixtures. Live application interaction was outside the recorded verification. [Evidence](state.md#verification-command-evidence) |
+| AUD-05 | Atomic local installer publication implemented and disposable installation checks recorded. Review current installer evidence for remaining acceptance. [Evidence](state.md#local-installer-publication) |
+| AUD-06 | Empty routine setup implemented and focused checks passed. Complete the native appearance, compact-height and keyboard acceptance scenarios. [Evidence](state.md#build-reading-geometry-and-routine-setup) |
+| AUD-07 | Compact Build token presentation improved. Pane-proportion stability and the full native acceptance remain outstanding. [Evidence](state.md#build-inspector-layout-and-live-tail) |
+| AUD-08 | Outstanding reference-image ownership and cleanup workflow. |
+| AUD-09 | Verified improvement. Measured repeated text and raster history, implemented reviewed older-history cleanup, passed focused retention and recovery tests, and verified native previews from Workbook and Storage. [Evidence](state.md#workbook-revision-history-storage) |
+| AUD-10 | Partial documentation refresh. README and the user guide now describe workbook discovery, coverage, optimisation and undo. Complete the wider recommendation documentation and current native screenshots. |
+
+The [confirmed workbook lifecycle](product.md#workbook-lifecycle-and-optimisation) is now a core product requirement. Its implementation and actual managed/native verification are tracked in [current state](state.md#workbook-lifecycle-and-optimisation-30-december-2026).
+
 ## Prioritised implementation backlog
 
 ### AUD-01 · Repair the retention-sensitive full regression gate

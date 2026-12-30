@@ -58,6 +58,8 @@ import Combine
         precondition(literalFence.map(\.kind) == ["prose"] && literalFence[0].body.contains("plain text"),
                      "Four leading spaces must not open a fence.")
         let additionalHeadings = MarkdownBlocks.parse("  ## Indented heading ##\n\nSetext heading\n---\n\n  > Indented quotation")
+        let coverageBlocks = MarkdownBlocks.parse("<!-- Blueprint managed workbook coverage digest -->\n# Coverage\n\n```html\n<!-- literal -->\n```")
+        precondition(coverageBlocks.map(\.kind) == ["heading", "code"] && coverageBlocks.last?.body == "<!-- literal -->")
         precondition(additionalHeadings.map(\.kind) == ["heading", "heading", "quote"])
         precondition(additionalHeadings[0].body == "## Indented heading")
         precondition(additionalHeadings[1].body == "## Setext heading")

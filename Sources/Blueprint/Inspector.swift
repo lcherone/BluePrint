@@ -9,6 +9,12 @@ import Accessibility
     return workspaceWindow?.contentLayoutRect.width ?? fallback
 }
 
+/// Fit workbook sheets within the available native workspace height.
+@MainActor private func workbookSheetHeight(ideal: CGFloat) -> CGFloat {
+    let window = NSApp.windows.first { $0.identifier?.rawValue == "main" }
+    return min(ideal, max(410, (window?.contentLayoutRect.height ?? ideal + 40) - 40))
+}
+
 struct Inspector: View {
     @Environment(Workspace.self) var ws
     @Binding var scrollingConversationProject: UUID?
@@ -26,6 +32,7 @@ struct Inspector: View {
     @State private var confirmDiscardDraft = false
     @State private var savedDocument: Artifact?
     @State private var showRevisionDetails = false
+    @State private var showWorkbook = false
     /// Identify the rendered document and block for an outline or link jump.
     private struct DocumentJump: Equatable {
         let path: String
@@ -95,7 +102,8 @@ struct Inspector: View {
         } action: { layout in
             DispatchQueue.main.async { panelLayout = layout }
         }
-        .onAppear { restoreSpecificationEditor(); pinViewedArtifacts() }
+        .onAppear { restoreSpecificationEditor(); pinViewedArtifacts(); openRequestedWorkbook() }
+        .onChange(of: ws.workbookPresentationRequest) { _, _ in openRequestedWorkbook() }
         .onChange(of: ws.selected) { _, _ in comparisonPage = 0; imagePage = 0; generatedPage = 0; referencePage = 0; outlineTarget = nil; buildActivity = BuildActivityFeed(); restoreSpecificationEditor(); pinViewedArtifacts(); imagePrompt = ""; historyReview = nil }
         .onChange(of: ws.selectedArtifact) { _, _ in pinViewedArtifacts() }
         .onChange(of: ws.artifacts.map(\.path)) { _, _ in pinViewedArtifacts() }
@@ -183,6 +191,9 @@ struct Inspector: View {
         .sheet(isPresented: $showSessions) {
             SavedSessionsView().blueprintBlockingDialog("saved-sessions").environment(ws)
         }
+        .sheet(isPresented: $showWorkbook) {
+            WorkbookOverview().environment(ws).blueprintBlockingDialog("workbook-overview")
+        }
         .sheet(item: $historyReview) { review in
             VStack(alignment: .leading, spacing: 12) {
                 Text("Latest file change").font(.title2.bold())
@@ -194,13 +205,15 @@ struct Inspector: View {
                 } else if review.change.before.path.hasSuffix(".png") {
                     HistoryImageComparison(review: review)
                 } else if let latest = ws.artifacts.first(where: { $0.path == review.change.before.path }) {
-                    let exactAfter = latest.hash == review.change.afterHash
+                    let exactAfter = latest.hash == review.change.expectedAfter
                     ArtifactComparisonView(leftTitle: "Before", leftText: review.change.before.hash == nil ? nil : review.change.before.text,
                                            rightTitle: exactAfter ? "After" : "Current on disk", rightText: latest.text)
                     if !exactAfter {
                         Text("The current revision differs from the recorded change. Undo requires the recorded revision.")
                             .font(.caption).foregroundStyle(BlueprintForm.warning)
                     }
+                } else if review.change.removed == true {
+                    ArtifactComparisonView(leftTitle: "Before", leftText: review.change.before.text, rightTitle: "After removal", rightText: nil)
                 } else {
                     ContentUnavailableView("File unavailable", systemImage: "doc.questionmark", description: Text("The current version is unavailable for comparison."))
                 }
@@ -209,133 +222,138 @@ struct Inspector: View {
                 .blueprintBlockingDialog("history")
         }
         .sheet(item: $fullDesign, onDismiss: resetSnapshotRequest) { design in
-            let displayedDesign = fullDesign ?? design
-            let currentDesign = ws.selected == previewProject
-                ? ws.artifacts.first { $0.path == displayedDesign.path } : nil
-            let previewIsCurrent = currentDesign == displayedDesign
-            let request = snapshotRequest
-            let generation = previewIdentity
-            let destination = snapshotPath
-            let project = previewProject
-            let plannedDestination = DesignPreview.snapshotPath(for: displayedDesign.path, viewport: viewport)
-            VStack {
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(designTitle(displayedDesign)).font(.headline).lineLimit(1).truncationMode(.middle)
-                        Text(artifactName(displayedDesign)).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                    }.help(displayedDesign.path)
-                    Spacer(minLength: 8)
-                    Picker("Viewport", selection: Binding(get: { viewport }, set: { value in
-                        guard value != viewport else { return }
-                        viewport = value
-                    })) {
-                        Text("Desktop").tag("Desktop")
-                        Text("Mobile").tag("Mobile")
-                    }.labelsHidden().pickerStyle(.segmented).fixedSize().disabled(snapshotSaving)
-                    Button("Done") { fullDesign = nil }.keyboardShortcut(.cancelAction).disabled(snapshotSaving)
-                }.padding()
-                Text("\(viewport) · \(DesignPreview.viewportWidth(viewport)) CSS pixels · Fit to window. Scroll to review more.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .help("Offline preview. Inline styles and embedded images are supported; external and local file resources are blocked.")
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal)
-                if !previewIsCurrent {
-                    HStack(spacing: 10) {
-                        Label(currentDesign == nil ? "This design is no longer available." : "This design changed on disk. You are viewing the previous revision.",
-                              systemImage: "exclamationmark.circle")
-                            .font(.callout).foregroundStyle(BlueprintForm.warning).fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 8)
-                        if let currentDesign {
-                            Button("Reload preview") {
-                                snapshotStatus = nil
-                                openPreview(currentDesign)
-                            }.disabled(snapshotSaving)
-                        }
-                    }.padding(10).background(BlueprintForm.warning.opacity(0.07), in: RoundedRectangle(cornerRadius: BlueprintForm.radius))
-                        .padding(.horizontal)
-                }
-                DesignPreview(html: displayedDesign.text, viewport: viewport, snapshotRequest: request, onLoadState: { state in
-                    guard snapshotRequest == request, previewIdentity == generation, previewProject == project, fullDesign?.path == displayedDesign.path else { return }
-                    previewLoadState = state
-                }) { result in
-                    Task {
-                        guard snapshotSaving, snapshotRequest == request, previewIdentity == generation else { return }
-                        defer {
-                            if snapshotRequest == request { snapshotSaving = false }
-                        }
-                        do {
-                            let data = try result.get()
-                            guard let project, project == ws.selected else {
-                                throw BlueprintError(message: "The project changed before the snapshot could be saved.")
-                            }
-                            guard ws.artifacts.first(where: { $0.path == displayedDesign.path }) == displayedDesign else {
-                                throw BlueprintError(message: "The design changed before the snapshot could be saved. Reload the preview.")
-                            }
-                            guard let destination else {
-                                throw BlueprintError(message: "The snapshot destination was not selected.")
-                            }
-                            _ = try await ws.storeImage(data, relative: destination, expectedProjectID: project)
-                            if snapshotRequest == request {
-                                snapshotStatus = .saved((destination as NSString).lastPathComponent)
-                            }
-                        } catch {
-                            if snapshotRequest == request { snapshotStatus = .failed(error.localizedDescription) }
-                        }
-                    }
-                }
-                .equatable()
-                .id(previewIdentity)
-                .frame(maxWidth: viewport == "Mobile" ? 390 : .infinity)
-                .frame(maxWidth: .infinity)
-                .background(Color.secondary.opacity(0.06))
-                Divider()
-                HStack(spacing: 16) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        switch previewLoadState {
-                        case .loading:
-                            HStack(spacing: 6) {
-                                ProgressView().controlSize(.small)
-                                Text("Loading preview…")
-                            }.font(.caption).foregroundStyle(.secondary)
-                        case .ready:
-                            Text(!previewIsCurrent ? "Reload the current design before saving a viewport." :
-                                ws.connected ? "Snapshot captures the visible viewport and saves \((plannedDestination as NSString).lastPathComponent)." : "Reconnect to save this viewport.")
-                                .font(.caption).foregroundStyle(.secondary).help(plannedDestination)
-                        case .unavailable(let reason):
-                            Text(reason).font(.caption).foregroundStyle(BlueprintForm.warning)
-                        }
-                        if previewIsCurrent, let snapshotStatus {
-                            switch snapshotStatus {
-                            case .saved(let name):
-                                Label("Saved " + name, systemImage: "checkmark.circle.fill").font(.caption)
-                                    .foregroundStyle(BlueprintForm.success)
-                            case .failed(let message):
-                                Label(message, systemImage: "exclamationmark.circle").font(.caption)
-                                    .foregroundStyle(BlueprintForm.failure).fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                    }
-                    Spacer()
-                    if snapshotSaving { ProgressView().controlSize(.small) }
-                    if case .unavailable = previewLoadState {
-                        Button("Retry preview") { previewLoadState = .loading; previewIdentity = UUID() }
-                            .blueprintPrimaryAction().disabled(snapshotSaving)
-                    } else {
-                        Button(snapshotSaving ? "Saving…" : "Save viewport PNG") {
-                            snapshotSaving = true
-                            snapshotPath = plannedDestination
-                            snapshotStatus = nil
-                            snapshotRequest = UUID()
-                        }.blueprintPrimaryAction().disabled(snapshotSaving || !ws.connected || !previewIsCurrent || previewLoadState != .ready)
-                    }
-                }.padding()
-            }.frame(minWidth: 620, idealWidth: 960, minHeight: 460, idealHeight: 660)
-                .interactiveDismissDisabled(snapshotSaving)
-                .onAppear { snapshotStatus = nil }
-                .onChange(of: viewport) { _, _ in
-                    snapshotStatus = nil
-                }
-                .blueprintBlockingDialog("design-preview")
+            fullDesignSheet(design)
         }
+    }
+
+    /// Present the selected design with its pinned viewport and snapshot controls.
+    private func fullDesignSheet(_ design: Artifact) -> some View {
+        let displayedDesign = fullDesign ?? design
+        let currentDesign = ws.selected == previewProject
+            ? ws.artifacts.first { $0.path == displayedDesign.path } : nil
+        let previewIsCurrent = currentDesign == displayedDesign
+        let request = snapshotRequest
+        let generation = previewIdentity
+        let destination = snapshotPath
+        let project = previewProject
+        let plannedDestination = DesignPreview.snapshotPath(for: displayedDesign.path, viewport: viewport)
+        return VStack {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(designTitle(displayedDesign)).font(.headline).lineLimit(1).truncationMode(.middle)
+                    Text(artifactName(displayedDesign)).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }.help(displayedDesign.path)
+                Spacer(minLength: 8)
+                Picker("Viewport", selection: Binding(get: { viewport }, set: { value in
+                    guard value != viewport else { return }
+                    viewport = value
+                })) {
+                    Text("Desktop").tag("Desktop")
+                    Text("Mobile").tag("Mobile")
+                }.labelsHidden().pickerStyle(.segmented).fixedSize().disabled(snapshotSaving)
+                Button("Done") { fullDesign = nil }.keyboardShortcut(.cancelAction).disabled(snapshotSaving)
+            }.padding()
+            Text("\(viewport) · \(DesignPreview.viewportWidth(viewport)) CSS pixels · Fit to window. Scroll to review more.")
+                .font(.caption).foregroundStyle(.secondary)
+                .help("Offline preview. Inline styles and embedded images are supported; external and local file resources are blocked.")
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal)
+            if !previewIsCurrent {
+                HStack(spacing: 10) {
+                    Label(currentDesign == nil ? "This design is no longer available." : "This design changed on disk. You are viewing the previous revision.",
+                          systemImage: "exclamationmark.circle")
+                        .font(.callout).foregroundStyle(BlueprintForm.warning).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    if let currentDesign {
+                        Button("Reload preview") {
+                            snapshotStatus = nil
+                            openPreview(currentDesign)
+                        }.disabled(snapshotSaving)
+                    }
+                }.padding(10).background(BlueprintForm.warning.opacity(0.07), in: RoundedRectangle(cornerRadius: BlueprintForm.radius))
+                    .padding(.horizontal)
+            }
+            DesignPreview(html: displayedDesign.text, viewport: viewport, snapshotRequest: request, onLoadState: { state in
+                guard snapshotRequest == request, previewIdentity == generation, previewProject == project, fullDesign?.path == displayedDesign.path else { return }
+                previewLoadState = state
+            }) { result in
+                Task {
+                    guard snapshotSaving, snapshotRequest == request, previewIdentity == generation else { return }
+                    defer {
+                        if snapshotRequest == request { snapshotSaving = false }
+                    }
+                    do {
+                        let data = try result.get()
+                        guard let project, project == ws.selected else {
+                            throw BlueprintError(message: "The project changed before the snapshot could be saved.")
+                        }
+                        guard ws.artifacts.first(where: { $0.path == displayedDesign.path }) == displayedDesign else {
+                            throw BlueprintError(message: "The design changed before the snapshot could be saved. Reload the preview.")
+                        }
+                        guard let destination else {
+                            throw BlueprintError(message: "The snapshot destination was not selected.")
+                        }
+                        _ = try await ws.storeImage(data, relative: destination, expectedProjectID: project)
+                        if snapshotRequest == request {
+                            snapshotStatus = .saved((destination as NSString).lastPathComponent)
+                        }
+                    } catch {
+                        if snapshotRequest == request { snapshotStatus = .failed(error.localizedDescription) }
+                    }
+                }
+            }
+            .equatable()
+            .id(previewIdentity)
+            .frame(maxWidth: viewport == "Mobile" ? 390 : .infinity)
+            .frame(maxWidth: .infinity)
+            .background(Color.secondary.opacity(0.06))
+            Divider()
+            HStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 4) {
+                    switch previewLoadState {
+                    case .loading:
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Loading preview…")
+                        }.font(.caption).foregroundStyle(.secondary)
+                    case .ready:
+                        Text(!previewIsCurrent ? "Reload the current design before saving a viewport." :
+                            ws.connected ? "Snapshot captures the visible viewport and saves \((plannedDestination as NSString).lastPathComponent)." : "Reconnect to save this viewport.")
+                            .font(.caption).foregroundStyle(.secondary).help(plannedDestination)
+                    case .unavailable(let reason):
+                        Text(reason).font(.caption).foregroundStyle(BlueprintForm.warning)
+                    }
+                    if previewIsCurrent, let snapshotStatus {
+                        switch snapshotStatus {
+                        case .saved(let name):
+                            Label("Saved " + name, systemImage: "checkmark.circle.fill").font(.caption)
+                                .foregroundStyle(BlueprintForm.success)
+                        case .failed(let message):
+                            Label(message, systemImage: "exclamationmark.circle").font(.caption)
+                                .foregroundStyle(BlueprintForm.failure).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                Spacer()
+                if snapshotSaving { ProgressView().controlSize(.small) }
+                if case .unavailable = previewLoadState {
+                    Button("Retry preview") { previewLoadState = .loading; previewIdentity = UUID() }
+                        .blueprintPrimaryAction().disabled(snapshotSaving)
+                } else {
+                    Button(snapshotSaving ? "Saving…" : "Save viewport PNG") {
+                        snapshotSaving = true
+                        snapshotPath = plannedDestination
+                        snapshotStatus = nil
+                        snapshotRequest = UUID()
+                    }.blueprintPrimaryAction().disabled(snapshotSaving || !ws.connected || !previewIsCurrent || previewLoadState != .ready)
+                }
+            }.padding()
+        }.frame(minWidth: 620, idealWidth: 960, minHeight: 460, idealHeight: 660)
+            .interactiveDismissDisabled(snapshotSaving)
+            .onAppear { snapshotStatus = nil }
+            .onChange(of: viewport) { _, _ in
+                snapshotStatus = nil
+            }
+            .blueprintBlockingDialog("design-preview")
     }
 
     /// Invalidate callbacks belonging to a closed preview and unlock subsequent previews.
@@ -346,6 +364,13 @@ struct Inspector: View {
         previewProject = nil
         snapshotStatus = nil
         previewLoadState = .loading
+    }
+
+    /// Route a conversation action to the current project overview, including after revealing the panel.
+    private func openRequestedWorkbook() {
+        guard let request = ws.workbookPresentationRequest else { return }
+        showWorkbook = true
+        ws.consumeWorkbookPresentation(request)
     }
 
     /// Open a true side-by-side comparison in wider workspaces and maintain tabs in compact windows.
@@ -383,7 +408,7 @@ struct Inspector: View {
 
     /// Start new readers at the workbook index, then the product brief, before other documents.
     private var docs: [Artifact] {
-        let documents = ws.artifacts.filter { $0.path.hasSuffix(".md") }
+        let documents = ws.artifacts.filter { $0.isMarkdown }
         let welcome = [".blueprint/index.md", ".blueprint/product.md"]
         return welcome.compactMap { path in documents.first { $0.path == path } }
             + documents.filter { !welcome.contains($0.path) }
@@ -395,10 +420,30 @@ struct Inspector: View {
     private var specification: some View {
         let projectID = ws.selected
         return VStack(alignment: .leading, spacing: 10) {
+            if !ws.isIdea, !edit, ws.project != nil {
+                Button { showWorkbook = true } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "books.vertical")
+                        Text("Workbook").fontWeight(.medium)
+                        if let review = ws.project?.workbookReview, !review.changes.isEmpty || !review.issues.isEmpty {
+                            Text(!review.changes.isEmpty ? "\(review.changes.count) to review" : "Review issues").foregroundStyle(BlueprintForm.accent)
+                        } else {
+                            Text("\(docs.count) \(docs.count == 1 ? "document" : "documents")").foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                        if let coverage = ws.project?.workbookCoverage, coverage.outstandingCount > 0 {
+                            Image(systemName: "exclamationmark.circle").foregroundStyle(BlueprintForm.warning)
+                                .accessibilityLabel("Outstanding workbook coverage")
+                        }
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                    }.font(.callout).contentShape(Rectangle())
+                }.buttonStyle(.plain).help("Inspect workbook discovery and build coverage")
+                Divider()
+            }
             if docs.isEmpty && !edit {
                 InspectorEmptyState(title: "A living specification", icon: "doc.text", description: "Start with an idea in chat. As your decisions take shape, they will appear here in editable project files.")
                 if let undo = ws.undo {
-                    Button("Undo change to \(undo.0.name)") { Task { await undoChange(undo, projectID: projectID) } }.disabled(ws.busy)
+                    Button(ws.undoLabel ?? "Undo change to \(undo.0.name)") { Task { await undoChange(undo, projectID: projectID) } }.disabled(ws.busy)
                 }
                 Button("Create specification") {
                     Task {
@@ -454,7 +499,7 @@ struct Inspector: View {
                     if let undo = ws.undo {
                         Menu {
                             Button("View changes") { openHistory() }
-                            Button("Undo change to \(undo.0.name)") { Task { await undoChange(undo, projectID: projectID) } }.disabled(ws.busy)
+                            Button(ws.undoLabel ?? "Undo change to \(undo.0.name)") { Task { await undoChange(undo, projectID: projectID) } }.disabled(ws.busy)
                         } label: {
                             if compactInspector { Image(systemName: "clock.arrow.circlepath") }
                             else { Label("History", systemImage: "clock.arrow.circlepath").fixedSize() }
@@ -702,7 +747,7 @@ struct Inspector: View {
                         let projectID = ws.selected
                         Menu {
                             Button("View changes") { openHistory() }
-                            Button("Undo change to \(undo.0.name)") { Task { await undoChange(undo, projectID: projectID) } }.disabled(ws.busy)
+                            Button(ws.undoLabel ?? "Undo change to \(undo.0.name)") { Task { await undoChange(undo, projectID: projectID) } }.disabled(ws.busy)
                         } label: {
                             if compactInspector { Image(systemName: "clock.arrow.circlepath") }
                             else { Label("History", systemImage: "clock.arrow.circlepath") }
@@ -1107,7 +1152,7 @@ struct Inspector: View {
         if let project = ws.project {
             GeometryReader { geometry in
                 BuildInspector(project: project, onConfigure: { showRoutines = true }, onSessions: { showSessions = true },
-                               onDiscussFinding: onDiscussFinding, scrollingConversationProject: $scrollingConversationProject,
+                               onDiscussFinding: onDiscussFinding, onWorkbook: { showWorkbook = true }, scrollingConversationProject: $scrollingConversationProject,
                                feedProjection: $buildActivity, compactHeight: geometry.size.height < 620).id(project.id)
             }
         }
@@ -1298,12 +1343,463 @@ private struct HistoryImageComparison: View {
     }
 }
 
+/// Present the complete currently discovered workbook and the last attributed general-build report.
+private struct WorkbookOverview: View {
+    @Environment(Workspace.self) private var ws
+    @Environment(\.dismiss) private var dismiss
+    private enum Page { case overview, review, recovery }
+    @State private var page = Page.overview
+    @State private var indexedPaths: Set<String>?
+
+    var body: some View {
+        switch page {
+        case .overview:
+            overview
+        case .review:
+            WorkbookOptimisationReview(onClose: { page = .overview })
+        case .recovery:
+            WorkbookRecoveryReview(onClose: { page = .overview })
+        }
+    }
+
+    /// Switch between workbook pages within the same native sheet.
+    @ViewBuilder private var overview: some View {
+        let documents = ws.artifacts.filter(\.isMarkdown).sorted { $0.path < $1.path }
+        let coverage = ws.project?.workbookCoverage
+        let managed = documents.first { $0.path == WorkbookStatusDocument.path && WorkbookStatusDocument.isManaged($0.text) }
+        let changed = Set(coverage?.changedPaths(in: ws.artifacts) ?? []).subtracting(managed.map { [$0.path] } ?? [])
+        let reports = Dictionary(uniqueKeysWithValues: (coverage?.entries ?? []).map { ($0.path, $0) })
+        let supportingPaths = (ws.artifacts.filter { !$0.isMarkdown }.map(\.path) + ws.supportingWorkbookFiles.map(\.path)).sorted()
+        let index = documents.first { $0.path == ".blueprint/index.md" }
+        let idealHeight: CGFloat = coverage != nil || ws.project?.workbookReview != nil || ws.project?.workbookApplication != nil
+            ? 660 : min(620, 300 + CGFloat(min(documents.count, 8)) * 38)
+        VStack(alignment: .leading, spacing: 12) {
+            overviewHeader(documents: documents.count, supporting: supportingPaths.count)
+            Toggle("Review automatically after successful builds", isOn: Binding(get: { ws.project?.automaticWorkbookReview == true },
+                                                                                set: { ws.setAutomaticWorkbookReview($0) }))
+                .toggleStyle(.checkbox).font(.callout)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    reviewStatus
+                    if let reason = ws.workbookOptimisationBlockReason, !ws.canOptimiseWorkbook, !ws.optimisingWorkbook {
+                        Text(reason).font(.caption).foregroundStyle(.secondary)
+                    }
+                    coverageStatus(coverage, changedCount: changed.count)
+                    if !ws.artifactWarnings.isEmpty {
+                        Label("Resolve unreadable files before a general build.", systemImage: "exclamationmark.triangle")
+                            .font(.callout).foregroundStyle(BlueprintForm.warning)
+                        Text(ws.artifactWarnings.joined(separator: "\n")).font(.caption)
+                    }
+                    if index == nil {
+                        Label("No workbook index. Optimisation can prepare one when needed.", systemImage: "doc.text.magnifyingglass")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Divider()
+                    if documents.isEmpty {
+                        Text("No Markdown documents discovered.").font(.callout).foregroundStyle(.secondary)
+                    }
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(documents) { document in
+                            documentRow(document, report: reports[document.path], changed: changed.contains(document.path),
+                                        managed: document.path == managed?.path,
+                                        unindexed: index != nil && document.path != index?.path && document.path != managed?.path &&
+                                            indexedPaths.map { !$0.contains(document.path) } == true)
+                            Divider()
+                        }
+                        ForEach(changed.filter { path in !documents.contains(where: { $0.path == path }) }.sorted(), id: \.self) { path in
+                            Label("Removed since handoff: \(path)", systemImage: "doc.badge.minus")
+                                .font(.caption).foregroundStyle(BlueprintForm.warning).padding(.vertical, 8)
+                        }
+                        if !supportingPaths.isEmpty {
+                            DisclosureGroup("Supporting files · \(supportingPaths.count)") {
+                                ForEach(supportingPaths, id: \.self) { path in
+                                    Text(String(path.dropFirst(".blueprint/".count))).font(.caption)
+                                        .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 3)
+                                }
+                            }.font(.callout).padding(.vertical, 8)
+                        }
+                    }
+                    if ws.undoCount > 0 {
+                        Divider()
+                        ArtifactHistoryStorageControl()
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(minHeight: 150)
+            Divider()
+            HStack {
+                Button("Refresh") { Task { await ws.refresh(force: true) } }.disabled(!ws.connected)
+                if ws.project?.artifactChanges?.last?.workbookBatchID != nil {
+                    Button("Undo optimisation") { Task { await ws.revert() } }.disabled(!ws.canOptimiseWorkbook)
+                }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }.padding(20).frame(width: min(600, max(460, workspaceContentWidth(fallback: 640) - 40)),
+                            height: workbookSheetHeight(ideal: idealHeight))
+            .task(id: index?.hash) {
+                indexedPaths = nil
+                if let index {
+                    let result = await Task.detached(priority: .utility) { WorkbookLinkAudit.targets(in: index.text, from: index.path) }.value
+                    if !Task.isCancelled { indexedPaths = result }
+                }
+            }
+    }
+
+    /// Keep the primary action visible at every sheet width.
+    private func overviewHeader(documents: Int, supporting: Int) -> some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Workbook").font(.title2.bold())
+                Text("\(documents) Markdown \(documents == 1 ? "document" : "documents") · \(supporting) supporting \(supporting == 1 ? "file" : "files")")
+                    .foregroundStyle(.secondary).font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if ws.optimisingWorkbook {
+                ProgressView().controlSize(.small)
+                Button("Stop review") { Task { await ws.interrupt(plan: true) } }
+            } else {
+                Button("Optimise workbook") { Task { await ws.optimiseWorkbook() } }
+                    .blueprintPrimaryAction().disabled(!ws.canOptimiseWorkbook || !ws.canComposeRequest || !ws.artifactWarnings.isEmpty)
+                    .help(ws.workbookOptimisationBlockReason ?? "Review the entire workbook and prepare proposed changes using included ChatGPT usage.")
+            }
+        }
+    }
+
+    /// Keep the pending review and recovery entry points distinct from general build coverage.
+    @ViewBuilder private var reviewStatus: some View {
+        if ws.optimisingWorkbook {
+            Text(ws.workbookReviewProgress ?? "Preparing workbook review…").font(.caption).foregroundStyle(.secondary)
+        } else if let journal = ws.project?.workbookApplication {
+            HStack {
+                Label("Interrupted optimisation · \(journal.changes.count) files", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(BlueprintForm.warning).font(.callout)
+                Spacer()
+                Button("Review recovery") { page = .recovery }
+            }.padding(10).blueprintInputSurface()
+        } else if let review = ws.project?.workbookReview {
+            let stale = !review.matches(ws.artifacts, supportingFiles: ws.supportingWorkbookFiles) || !ws.artifactWarnings.isEmpty
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(review.changes.isEmpty ? "Workbook reviewed" : "\(review.changes.count) proposed \(review.changes.count == 1 ? "change" : "changes")").font(.callout.weight(.medium))
+                    Text(stale ? "Workbook changed since review" : "\(review.issues.count) unresolved \(review.issues.count == 1 ? "issue" : "issues")")
+                        .font(.caption).foregroundStyle(stale ? BlueprintForm.warning : .secondary)
+                }
+                Spacer()
+                Button("View review") { page = .review }
+            }.padding(10).blueprintInputSurface()
+        } else if let notice = ws.workbookReviewNotice {
+            Text(notice).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Present status for the submitted inventory and distinguish the generated record from authored edits.
+    @ViewBuilder private func coverageStatus(_ coverage: WorkbookCoverage?, changedCount: Int) -> some View {
+        if let coverage {
+            Label("Last general build · \(coverage.reportedCount) of \(coverage.entries.count) reported", systemImage: "checklist")
+                .font(.callout.weight(.medium))
+            Text(coverage.outstandingCount == 1 ? "1 document requires further work or review." : "\(coverage.outstandingCount) documents require further work or review.")
+                .font(.callout).foregroundStyle(coverage.outstandingCount > 0 ? BlueprintForm.warning : .secondary)
+            Text("Agent-reported results at the submitted revision.").font(.caption).foregroundStyle(.secondary)
+            if changedCount > 0 {
+                Label(changedCount == 1 ? "1 authored document changed since handoff." : "\(changedCount) authored documents changed since handoff.", systemImage: "exclamationmark.circle")
+                    .font(.caption).foregroundStyle(BlueprintForm.warning)
+            }
+            if coverage.terminal == "completed" {
+                let current = ws.workbookStatusCurrent
+                HStack {
+                    Label(current ? "Portable coverage record is current" : "Portable coverage record needs an update",
+                          systemImage: current ? "checkmark.circle" : "arrow.triangle.2.circlepath")
+                        .font(.caption).foregroundStyle(current ? BlueprintForm.success : BlueprintForm.warning)
+                    Spacer()
+                    if !current {
+                        Button("Update coverage file") { Task { await ws.synchroniseWorkbookStatus() } }
+                            .font(.caption).disabled(!ws.canSynchroniseWorkbookStatus)
+                    }
+                }
+                if !current, let notice = ws.workbookStatusNotice {
+                    Text(notice).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        } else {
+            Text("Run a general specification build to record coverage across the workbook.")
+                .font(.callout).foregroundStyle(.secondary)
+        }
+    }
+
+    /// Show discovered plans, index links and attributed delivery together, without reading document bodies in the list.
+    private func documentRow(_ document: Artifact, report: WorkbookCoverage.Entry?, changed: Bool, managed: Bool, unindexed: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline) {
+                Button(String(document.path.dropFirst(".blueprint/".count))) {
+                    ws.selectedArtifact = document.path; ws.tab = "Specification"; dismiss()
+                }.buttonStyle(.link).font(.callout.weight(.medium)).help(document.path)
+                Spacer(minLength: 10)
+                Text(managed ? "Managed coverage" : report?.status?.title ?? "Not reported")
+                    .font(.caption).foregroundStyle(!managed && report?.status == .remaining ? BlueprintForm.warning : .secondary)
+            }
+            if !managed && (changed || unindexed) {
+                HStack(spacing: 10) {
+                    if changed { Label("Changed since handoff", systemImage: "arrow.triangle.2.circlepath") }
+                    if unindexed { Label("No direct index link", systemImage: "link.badge.plus") }
+                }.font(.caption).foregroundStyle(BlueprintForm.warning)
+            }
+            if !managed, let detail = report?.detail {
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }
+        }.padding(.vertical, 8)
+    }
+}
+
+/// Present full before/after text and explicit additions, replacements and removals before application.
+private struct WorkbookOptimisationReview: View {
+    @Environment(Workspace.self) private var ws
+    let onClose: () -> Void
+    @State private var selectedPath: String?
+    @State private var applying = false
+    @State private var showIssues = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Review workbook changes").font(.title2.bold())
+            if let review = ws.project?.workbookReview {
+                let stale = !review.matches(ws.artifacts, supportingFiles: ws.supportingWorkbookFiles) || !ws.artifactWarnings.isEmpty
+                if review.summary.count > 350 {
+                    ScrollView {
+                        Text(review.summary).font(.callout)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(height: 82)
+                } else {
+                    Text(review.summary).font(.callout).fixedSize(horizontal: false, vertical: true)
+                }
+                if !review.issues.isEmpty {
+                    DisclosureGroup("\(review.issues.count) unresolved \(review.issues.count == 1 ? "issue" : "issues")", isExpanded: $showIssues) {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 5) {
+                                ForEach(review.issues.indices, id: \.self) { index in
+                                    Text(review.issues[index]).font(.caption)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                        }.frame(height: min(96, CGFloat(review.issues.count) * 36))
+                    }.foregroundStyle(BlueprintForm.warning)
+                }
+                if stale {
+                    Label("The workbook changed since this review. Run optimisation again before applying.", systemImage: "exclamationmark.triangle")
+                        .font(.caption).foregroundStyle(BlueprintForm.warning)
+                }
+                if let change = review.changes.first(where: { $0.path == selectedPath }) ?? review.changes.first {
+                    changeSelector(review.changes, selected: change.path)
+                    Text(change.reason).font(.callout).foregroundStyle(.secondary)
+                        .lineLimit(4).fixedSize(horizontal: false, vertical: true)
+                    changePreview(change, stale: stale)
+                } else {
+                    ContentUnavailableView("No changes proposed", systemImage: "checkmark.seal", description: Text("The existing workbook was preserved."))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                if applying { ProgressView().controlSize(.small) }
+                HStack {
+                    Button("Discard review") { ws.dismissWorkbookReview(review.id); onClose() }.disabled(ws.busy)
+                    Spacer()
+                    Button("Close") { onClose() }.keyboardShortcut(.cancelAction).disabled(applying)
+                    if !review.changes.isEmpty {
+                        let removals = review.changes.filter { $0.text == nil }.count
+                        Button(applying ? "Applying…" : "Apply \(review.changes.count) \(review.changes.count == 1 ? "change" : "changes")" +
+                               (removals == 0 ? "" : " · \(removals) \(removals == 1 ? "removal" : "removals")")) {
+                            applying = true
+                            Task {
+                                let applied = await ws.applyWorkbookReview(review.id)
+                                applying = false
+                                if applied { onClose() }
+                            }
+                        }.blueprintPrimaryAction().disabled(applying || stale || !ws.canOptimiseWorkbook)
+                    }
+                }
+            } else {
+                ContentUnavailableView("Review unavailable", systemImage: "doc.questionmark")
+                HStack { Spacer(); Button("Done") { onClose() }.keyboardShortcut(.cancelAction).disabled(applying) }
+            }
+        }.padding(20).frame(width: min(780, max(500, workspaceContentWidth(fallback: 820) - 40)),
+                            height: workbookSheetHeight(ideal: 620)).interactiveDismissDisabled(applying)
+    }
+
+    /// Expose every proposed creation, update and removal without hiding the file list in a menu.
+    private func changeSelector(_ changes: [WorkbookReviewProposal.Change], selected: String) -> some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 8) {
+                ForEach(changes) { item in
+                    let active = item.path == selected
+                    Button { selectedPath = item.path } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label(item.action, systemImage: item.text == nil ? "doc.badge.minus" : item.expectedHash == nil ? "doc.badge.plus" : "pencil")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(item.text == nil ? BlueprintForm.warning : BlueprintForm.secondaryText)
+                            Text(String(item.path.dropFirst(".blueprint/".count))).font(.callout.weight(.medium))
+                                .lineLimit(1).truncationMode(.middle)
+                        }.padding(9).frame(minWidth: 125, maxWidth: 220, alignment: .leading)
+                            .background(active ? BlueprintForm.accent.opacity(0.10) : Color.secondary.opacity(0.05),
+                                        in: RoundedRectangle(cornerRadius: BlueprintForm.radius))
+                            .overlay(RoundedRectangle(cornerRadius: BlueprintForm.radius)
+                                .strokeBorder(active ? BlueprintForm.accent : Color.secondary.opacity(0.25)))
+                    }.buttonStyle(.plain).accessibilityLabel("\(item.action) \(item.path)").accessibilityAddTraits(active ? .isSelected : [])
+                        .help(item.path)
+                }
+            }.padding(.vertical, 3)
+        }.accessibilityLabel("Proposed workbook files")
+    }
+
+    /// Use full-width exact text for additions and removals, and comparison for replacements.
+    @ViewBuilder private func changePreview(_ change: WorkbookReviewProposal.Change, stale: Bool) -> some View {
+        let current = ws.artifacts.first { $0.path == change.path }
+        if change.text == nil {
+            VStack(alignment: .leading, spacing: 7) {
+                Label("Document to remove", systemImage: "doc.badge.minus").font(.headline).foregroundStyle(BlueprintForm.warning)
+                if let current {
+                    BlueprintReadOnlyText(text: current.text, label: "Document to remove").blueprintInputSurface()
+                } else {
+                    ContentUnavailableView("File already absent", systemImage: "doc.questionmark")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if change.expectedHash == nil, current == nil, let text = change.text {
+            VStack(alignment: .leading, spacing: 7) {
+                Label("New document", systemImage: "doc.badge.plus").font(.headline)
+                BlueprintReadOnlyText(text: text, label: "Proposed new document").blueprintInputSurface()
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ArtifactComparisonView(leftTitle: stale ? "Current on disk" : "Before", leftText: current?.text,
+                                   rightTitle: "Proposed", rightText: change.text)
+        }
+    }
+}
+
+/// Keep interrupted application originals accessible while the user reviews actual disk state.
+private struct WorkbookRecoveryReview: View {
+    @Environment(Workspace.self) private var ws
+    let onClose: () -> Void
+    @State private var selection: UUID?
+    @State private var confirmConflicts = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Recover workbook changes").font(.title2.bold())
+            Text("Inspect the saved originals and current files. Recovery records changes that match the reviewed after-state and preserves current files.")
+                .font(.callout).foregroundStyle(.secondary)
+            if let journal = ws.project?.workbookApplication {
+                let states = journal.states(in: ws.artifacts)
+                let conflicts = states.values.contains(.conflict)
+                if let change = journal.changes.first(where: { $0.id == selection }) ?? journal.changes.first {
+                    Picker("File", selection: Binding(get: { change.id }, set: { selection = $0 })) {
+                        ForEach(journal.changes) { entry in
+                            Text("\(states[entry.id]?.rawValue.capitalized ?? "Unknown") · \(entry.before.path)").tag(entry.id)
+                        }
+                    }
+                    ArtifactComparisonView(leftTitle: "Saved original", leftText: change.before.hash == nil ? nil : change.before.text,
+                                           rightTitle: "Current on disk", rightText: ws.artifacts.first { $0.path == change.before.path }?.text)
+                }
+                HStack {
+                    Button("Refresh") { Task { await ws.refresh(force: true) } }
+                    Spacer()
+                    Button("Close") { onClose() }.keyboardShortcut(.cancelAction)
+                    Button(conflicts ? "Keep current files and recover…" : "Recover history") {
+                        if conflicts { confirmConflicts = true }
+                        else { Task { if await ws.recoverWorkbookApplication(journal.id) { onClose() } } }
+                    }.blueprintPrimaryAction().disabled(ws.busy || !ws.artifactWarnings.isEmpty)
+                }
+                .confirmationDialog("Keep externally changed files?", isPresented: $confirmConflicts) {
+                    Button("Keep current files and recover") {
+                        Task { if await ws.recoverWorkbookApplication(journal.id, acceptingConflicts: true) { onClose() } }
+                    }
+                    Button("Cancel", role: .cancel) { }
+                } message: { Text("The saved originals remain in History. Recovery leaves current files untouched.") }
+            } else {
+                ContentUnavailableView("Recovery complete", systemImage: "checkmark.circle")
+                HStack { Spacer(); Button("Done") { onClose() }.keyboardShortcut(.cancelAction) }
+            }
+        }.padding(20).frame(width: min(760, max(500, workspaceContentWidth(fallback: 800) - 40)), height: workbookSheetHeight(ideal: 580))
+    }
+}
+
+/// Expose private undo payload size and a deliberate older-history cleanup action.
+private struct ArtifactHistoryStorageControl: View {
+    @Environment(Workspace.self) private var ws
+    @State private var showHistory = false
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Saved file changes").font(.callout.weight(.medium))
+                Text("\(ws.undoCount) \(ws.undoCount == 1 ? "revision" : "revisions") · approximately " + ByteCountFormatter.string(fromByteCount: Int64(ws.artifactHistoryPayloadBytes), countStyle: .file))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Manage history…") { showHistory = true }.disabled(ws.undoCount <= 1 || ws.busy || ws.project?.workbookApplication != nil)
+        }.sheet(isPresented: $showHistory) {
+            ArtifactHistoryRetentionView().environment(ws).blueprintBlockingDialog("artifact-history-retention")
+        }
+    }
+}
+
+/// Confirm the exact removal count and reclaimed payload while retaining whole optimisation groups.
+private struct ArtifactHistoryRetentionView: View {
+    @Environment(Workspace.self) private var ws
+    @Environment(\.dismiss) private var dismiss
+    @State private var keepLatest = 20
+    @State private var pending: ArtifactHistoryRetentionReview?
+    @State private var applying = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Manage saved file history").font(.title2.bold())
+            Text(ws.project?.name ?? "Current project").font(.callout.weight(.medium)).foregroundStyle(.secondary)
+            Text("Choose how much recent file-change history to retain. The newest complete optimisation group is preserved.")
+                .font(.callout).fixedSize(horizontal: false, vertical: true)
+            LabeledContent("Retained text and image payload") {
+                Text(ByteCountFormatter.string(fromByteCount: Int64(ws.artifactHistoryPayloadBytes), countStyle: .file)).monospacedDigit()
+            }
+            Picker("Keep recent revisions", selection: $keepLatest) {
+                Text("Latest change or group").tag(1)
+                ForEach([20, 50, 100], id: \.self) { Text("\($0) revisions").tag($0) }
+            }.pickerStyle(.menu)
+            if let plan = ws.artifactHistoryRetentionReview(keepLatest: keepLatest) {
+                LabeledContent("Keep") { Text("\(plan.keptCount) revisions").monospacedDigit() }
+                LabeledContent("Discard") { Text("\(plan.removeIDs.count) revisions").monospacedDigit() }
+                LabeledContent("Estimated payload reduction") {
+                    Text(ByteCountFormatter.string(fromByteCount: Int64(plan.payloadBytes), countStyle: .file)).monospacedDigit()
+                }
+                Text("Discarded revisions can no longer be compared or undone locally. Project files, saved conversations and Codex session records stay available.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Spacer()
+                    Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(applying)
+                    Button("Review removal…") { pending = plan }.blueprintPrimaryAction()
+                        .disabled(plan.removeIDs.isEmpty || ws.busy || applying)
+                }
+            }
+            if applying { ProgressView().controlSize(.small) }
+        }.padding(20).frame(width: 460).interactiveDismissDisabled(applying)
+            .alert("Discard older file history?", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }), presenting: pending) { review in
+                Button("Cancel", role: .cancel) { pending = nil }
+                Button("Discard \(review.removeIDs.count) revisions", role: .destructive) {
+                    applying = true
+                    Task {
+                        if await ws.applyArtifactHistoryRetention(review) { dismiss() }
+                        applying = false; pending = nil
+                    }
+                }
+            } message: { review in
+                Text("Remove approximately \(ByteCountFormatter.string(fromByteCount: Int64(review.payloadBytes), countStyle: .file)) of older local undo payloads. Keep \(review.keptCount) recent revisions. This history removal is permanent. Project files remain available.")
+            }
+    }
+}
+
 /// Compare full text in side-by-side panes or a single keyboard-accessible compact reading area.
 private struct ArtifactComparisonView: View {
     let leftTitle: String
     let leftText: String?
     let rightTitle: String
-    let rightText: String
+    let rightText: String?
     @State private var showingRight = false
 
     var body: some View {
@@ -1342,7 +1838,7 @@ private struct ArtifactComparisonView: View {
                 BlueprintReadOnlyText(text: text, label: title + " contents")
                     .blueprintInputSurface()
             } else {
-                ContentUnavailableView("New file", systemImage: "doc.badge.plus", description: Text("The file did not exist before this change."))
+                ContentUnavailableView("File absent", systemImage: "doc", description: Text("There is no file on this side of the comparison."))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2284,18 +2780,24 @@ struct BuildTokenUsage: View {
 
     var body: some View {
         Button { showDetails.toggle() } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "chart.bar.xaxis")
-                    .foregroundStyle(BlueprintForm.focus)
-                    .accessibilityHidden(true)
-                Text("Tokens").fontWeight(.medium)
-                Spacer(minLength: 4)
-                metric("In", usage.input)
-                metric("Out", usage.output)
-                metric("Context", usage.context)
-                Image(systemName: "chevron.down")
-                    .font(.caption2)
-                    .accessibilityHidden(true)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    title
+                    Spacer(minLength: 4)
+                    HStack(spacing: 8) { metrics }
+                    disclosure
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        title
+                        Spacer(minLength: 4)
+                        disclosure
+                    }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { metrics }
+                        VStack(alignment: .leading, spacing: 4) { metrics }
+                    }
+                }
             }
             .font(.caption)
             .foregroundStyle(BlueprintForm.secondaryText)
@@ -2313,6 +2815,30 @@ struct BuildTokenUsage: View {
                 .padding(14)
                 .frame(width: 300, alignment: .leading)
         }
+    }
+
+    /// Keep the icon and title together when the counters move to their own line.
+    private var title: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "chart.bar.xaxis")
+                .foregroundStyle(BlueprintForm.focus)
+                .accessibilityHidden(true)
+            Text("Tokens").fontWeight(.medium)
+        }.fixedSize()
+    }
+
+    /// Share metric order and formatting across both label layouts.
+    @ViewBuilder private var metrics: some View {
+        metric("In", usage.input)
+        metric("Out", usage.output)
+        metric("Context", usage.context)
+    }
+
+    /// Mark the action that opens the exact token counts.
+    private var disclosure: some View {
+        Image(systemName: "chevron.down")
+            .font(.caption2)
+            .accessibilityHidden(true)
     }
 
     /// Keep the frequently changing counts compact and visually aligned.
@@ -2512,6 +3038,14 @@ struct SettingsView: View {
                     }
                     Text("Older activity records are removed automatically. Build summaries and Codex conversation context are preserved. Lowering the limit can remove existing older records.")
                         .font(.caption).foregroundStyle(.secondary)
+                }
+                Section("Project file history") {
+                    if let project = ws.project, !project.isIdea {
+                        Text(project.name).font(.caption).foregroundStyle(.secondary)
+                        ArtifactHistoryStorageControl()
+                    } else {
+                        Text("Open a project to manage its saved file changes.").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }.formStyle(.grouped)
                 .alert("Reduce build activity retention?", isPresented: Binding(

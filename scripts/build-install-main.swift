@@ -5,6 +5,15 @@ import Foundation
     static func main() {
         do {
             let arguments = CommandLine.arguments
+            if arguments.count == 5, arguments[1] == "--publish-bundle",
+               ["new", "replace"].contains(arguments[2]),
+               arguments[3].hasPrefix("/"), arguments[4].hasPrefix("/") {
+                try BuildInstallWorkflow.publishBundle(
+                    from: URL(fileURLWithPath: arguments[3]), to: URL(fileURLWithPath: arguments[4]),
+                    replacing: arguments[2] == "replace"
+                )
+                return
+            }
             guard arguments.count == 3, arguments[1].hasPrefix("/"),
                   let snapshot = Data(base64Encoded: arguments[2]) else {
                 throw BuildInstallWorkflow.Failure("A reviewed project root and target snapshot are required.")

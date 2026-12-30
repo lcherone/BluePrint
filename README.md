@@ -121,13 +121,15 @@ See [the routine and timing guide](docs/getting-started.md#sustained-improvement
 
 ## A living project workbook
 
-Blueprint treats the project specification as a living workbook. Agents are instructed to update relevant documents when product decisions or verified implementation change. The workbook gives your next conversation a reliable starting point, even as the codebase evolves.
+Blueprint uses the project workbook to drive development. Agents read the current requirements and update relevant documents as decisions and verified implementation change. General builds refresh the entire `.blueprint/` folder, including plans added outside the app, and report coverage against the submitted documents.
 
-- **Find the right decisions.** Discover relevant specifications by path and heading, and retrieve exact passages when more detail is needed.
+- **Find every plan.** The Workbook overview lists discovered documents, unindexed plans, outstanding work and changes since the last general build.
+- **Keep requirements current.** Optimise workbook prepares a reviewed restructure, consolidates completed plans into durable requirements and evidence, and preserves unfinished work. Enable automatic reviews after successful builds if desired.
+- **Review and undo changes.** Inspect additions, updates and removals before applying them, then undo a complete optimisation while the reviewed file revisions still match.
 - **Pick up where you left off.** Recent outcomes and verification ground new requests in what was actually delivered. Older reports stay searchable.
 - **Keep the conversation focused.** Separate context budgets for specifications, older chat and development history keep repeated or unrelated material out of the immediate task brief.
 
-[Example workbook index](.blueprint/index.md) · [Implementation state and context verification](.blueprint/state.md)
+[Workbook guide](docs/getting-started.md#manage-the-workbook) · [Example workbook index](.blueprint/index.md) · [Implementation state and context verification](.blueprint/state.md)
 
 ## Your project, your files
 

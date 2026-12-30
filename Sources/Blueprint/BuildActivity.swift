@@ -223,9 +223,11 @@ struct BuildActivity: Sendable {
         let parts = first.components(separatedBy: " · ")
         let knownStatus = Self.status(first, parts: parts)
         result = knownStatus
-        let failureLines = first.hasPrefix("Command · ") ? 2 : 1
+        let isCommand = first.hasPrefix("Command · ")
+        let commandRecord = isCommand ? Self.commandRecord(in: raw) : nil
+        let failureLines = isCommand ? 2 : 1
         let toolFailure = ["failed", "errored"].contains(knownStatus ?? "") && parts.count >= 3
-            && !first.hasPrefix("Command · ")
+            && !isCommand
             && !first.hasPrefix("Agent ") && !first.hasPrefix("Improvement ")
         if ["failed", "errored"].contains(knownStatus ?? ""), first.hasPrefix("Image generation · ") {
             // Image generation stores a separate path and reported failure message.
@@ -236,19 +238,18 @@ struct BuildActivity: Sendable {
             failureDetail = tail ?? Self.missingToolError
         } else {
             let failed = ["failed", "errored"].contains(knownStatus ?? "")
-            let lines = failed ? (Self.commandRecord(in: raw).map { $0.output.components(separatedBy: "\n")[...] }
-                ?? raw.components(separatedBy: "\n").dropFirst(failureLines)) : []
-            let preview = failed ? Self.failurePreview(lines) : nil
+            let preview = failed ? Self.failurePreview(commandRecord?.output ?? raw[...],
+                                                       skipping: commandRecord == nil ? failureLines : 0) : nil
             let boundedPreview = preview.map { detail in
                 detail.count > 1_200 ? String(detail.prefix(1_200)) + "…" : detail
             }
-            failureDetail = failed && (first.hasPrefix("Command · ") || first.hasPrefix("Agent · "))
+            failureDetail = failed && (isCommand || first.hasPrefix("Agent · "))
                 ? boundedPreview ?? Self.missingToolError : boundedPreview
         }
-        if first.hasPrefix("Command · ") {
-            let command = Self.recordedCommand(in: raw)
+        if isCommand {
+            let command = Self.nonemptyCommand(commandRecord?.command)
             let preview = command.map(Self.commandPreview)
-            title = Self.verificationKind(in: raw)?.title ?? Self.commandTitle(preview); icon = "terminal"
+            title = Self.commandTitle(for: command, preview: preview); icon = "terminal"
             detail = preview.map { $0.count > 1_200 ? String($0.prefix(1_200)) + "…" : $0 }
         } else if first.hasPrefix("File changes · ") {
             title = "File changes"; icon = "doc.badge.gearshape"; detail = tail?.hasPrefix("[") == true ? nil : tail
@@ -373,7 +374,21 @@ struct BuildActivity: Sendable {
 
     /// Return the saved command independently from its completion status.
     static func recordedCommand(in raw: String) -> String? {
-        guard let command = commandRecord(in: raw)?.command,
+        nonemptyCommand(commandRecord(in: raw)?.command)
+    }
+
+    /// Resolve searchable command titles without scanning output for failure details.
+    fileprivate static func searchTitle(in raw: String) -> String {
+        guard headerPrefix(raw).trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("Command · ") else {
+            return Self(raw).title
+        }
+        let command = recordedCommand(in: raw)
+        return commandTitle(for: command, preview: command.map(commandPreview))
+    }
+
+    /// Treat whitespace-only command records as missing commands.
+    private static func nonemptyCommand(_ command: String?) -> String? {
+        guard let command,
               !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return command
     }
@@ -532,6 +547,11 @@ struct BuildActivity: Sendable {
         return header + "\n" + (diagnostics.isEmpty ? missingToolError : diagnostics)
     }
 
+    /// Prefer the verification title derived from the complete saved command.
+    private static func commandTitle(for command: String?, preview: String?) -> String {
+        command.flatMap(VerificationCommandKind.recognize)?.title ?? commandTitle(preview)
+    }
+
     /// Describe commands only from their actual executable or explicit test invocation.
     private static func commandTitle(_ command: String?) -> String {
         guard let command else { return "Command" }
@@ -559,21 +579,35 @@ struct BuildActivity: Sendable {
     }
 
     /// Prefer explicit diagnostics; a successful test summary is not evidence of command failure.
-    private static func failurePreview(_ lines: ArraySlice<String>) -> String? {
-        let diagnostic = lines.first { line in
-            let value = line.lowercased().trimmingCharacters(in: .whitespaces)
-            return value.hasPrefix("error:") || value.hasPrefix("fatal:") || value.contains("exception:")
-                || value.contains(": error:") || value.contains("error: ")
-        }
-        let exitStatus = lines.first { line in
-            let value = line.lowercased().trimmingCharacters(in: .whitespaces)
-            guard value.hasPrefix("exit code:") || value.hasPrefix("exit status:") else { return false }
-            return value.split(separator: ":").last.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }.map { $0 != 0 } == true
-        }
-        return diagnostic ?? exitStatus ?? lines.first { line in
+    private static func failurePreview(_ output: Substring, skipping headerLines: Int) -> String? {
+        var remaining = output.utf8[...]
+        var skipped = 0
+        var exitStatus: String?
+        var failedLine: String?
+        while !remaining.isEmpty {
+            let end = remaining.firstIndex(of: 10) ?? remaining.endIndex
+            let bytes = remaining[..<end]
+            remaining = remaining[end...].dropFirst()
+            if skipped < headerLines {
+                skipped += 1
+                continue
+            }
+            let line = String(decoding: bytes, as: UTF8.self)
             let value = line.lowercased()
-            return value.contains("failed") && !value.contains("0 failed") && !value.contains("test result: ok")
+            let trimmed = value.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("error:") || trimmed.hasPrefix("fatal:") || trimmed.contains("exception:")
+                || trimmed.contains(": error:") || trimmed.contains("error: ") {
+                return line
+            }
+            if exitStatus == nil, trimmed.hasPrefix("exit code:") || trimmed.hasPrefix("exit status:"),
+               let code = trimmed.split(separator: ":").last.flatMap({ Int($0.trimmingCharacters(in: .whitespaces)) }), code != 0 {
+                exitStatus = line
+            }
+            if failedLine == nil, value.contains("failed"), !value.contains("0 failed"), !value.contains("test result: ok") {
+                failedLine = line
+            }
         }
+        return exitStatus ?? failedLine
     }
 
     /// Drop the shell launch prefix from the displayed preview while retaining the original output.
@@ -671,12 +705,12 @@ struct BuildActivityReadingAnchor: Equatable {
 
     /// Capture the first intersecting row, including a partially clipped row.
     static func capture(frames: [BuildActivityDisplayRow.ID: CGRect], viewport: CGRect) -> Self? {
-        let ordered = frames.sorted { $0.value.minY < $1.value.minY }
-        guard !viewport.isEmpty, let index = ordered.firstIndex(where: {
+        guard !viewport.isEmpty, let (id, frame) = frames.lazy.filter({
             $0.value.maxY > viewport.minY && $0.value.minY < viewport.maxY
-        }) else { return nil }
-        let (id, frame) = ordered[index]
-        return Self(id: id, offset: frame.minY - viewport.minY, precedingRows: index)
+        }).min(by: { $0.value.minY < $1.value.minY }) else { return nil }
+        let precedingRows = frames.values.count { $0.minY < frame.minY }
+            + frames.prefix(while: { $0.key != id }).count { $0.value.minY == frame.minY }
+        return Self(id: id, offset: frame.minY - viewport.minY, precedingRows: precedingRows)
     }
 
     /// Translate the retained row's new position into the desired viewport origin.
@@ -726,7 +760,7 @@ enum BuildActivityDisplayRow: Equatable, Identifiable, Sendable {
 }
 
 /// Keep command disclosures tied to retained occurrences in the published project history.
-struct BuildActivityDisclosures {
+struct BuildActivityDisclosures: Equatable {
     private(set) var entries: Set<BuildActivityDisplayRow.ID> = []
 
     /// Apply a row action only if that occurrence is still present in the displayed history.
@@ -802,9 +836,15 @@ struct BuildActivityFeed: Sendable {
     func displayRows(compact: Bool, includingEarlier: Bool, expanded: Set<Int>) -> ArraySlice<BuildActivityDisplayRow> {
         if !compact { return allRows.dropFirst(includingEarlier ? 0 : earlierAllCount) }
         let start = includingEarlier ? 0 : earlierCompactCount
-        let inspections = expanded.sorted().compactMap { inspectionRows[$0] }.filter { $0.header >= start }
+        var extraRows = 0
+        let inspections = expanded.compactMap { id -> InspectionRows? in
+            guard let inspection = inspectionRows[id], inspection.header >= start else { return nil }
+            extraRows += inspection.events.count
+            return inspection
+        }.sorted { $0.header < $1.header }
         guard !inspections.isEmpty else { return compactRows.dropFirst(start) }
         var result: [BuildActivityDisplayRow] = []
+        result.reserveCapacity(compactRows.count - start + extraRows)
         var cursor = start
         for inspection in inspections {
             result.append(contentsOf: compactRows[cursor...inspection.header])
@@ -902,11 +942,13 @@ struct BuildActivityFeed: Sendable {
             currentRunStartOffset = nil
         }
         let start = appendOnly ? source.count : 0
-        let evidenceStart = events[start..<events.count].lastIndex(where: Self.isRunBoundary) ?? start
+        let lastBoundary = events[start..<events.count].lastIndex(where: Self.isRunBoundary)
+        let evidenceStart = lastBoundary ?? start
         for index in start..<events.count {
             if shouldStop() { return nil }
             let event = events[index]
-            if Self.isRunBoundary(event) {
+            // The reverse scan already classified the suffix starting at the last boundary.
+            if index == lastBoundary || (index < evidenceStart && Self.isRunBoundary(event)) {
                 lastFailureOffset = nil
                 currentRunGroupIndex = groups.count
                 evidence = BuildRunEvidence()
@@ -920,27 +962,31 @@ struct BuildActivityFeed: Sendable {
             if index >= evidenceStart, evidence.append(record.evidence, offset: index) { lastFailureOffset = index }
         }
         guard !shouldStop() else { return nil }
-        allRows = BuildActivityDisplayRow.rows(earlierGroups, compact: false, expanded: [])
-        earlierAllCount = allRows.count
-        allRows.append(contentsOf: BuildActivityDisplayRow.rows(currentGroups, compact: false, expanded: []))
-        guard !shouldStop() else { return nil }
+        allRows = []
+        allRows.reserveCapacity(rowActivities.count)
         compactRows = []
         inspectionRows = [:]
-        earlierCompactCount = 0
-        var eventIndex = 0
         for (groupIndex, group) in groups.enumerated() {
             if shouldStop() { return nil }
-            if groupIndex == currentRunGroupIndex { earlierCompactCount = compactRows.count }
-            let events = eventIndex..<(eventIndex + group.entries.count)
+            if groupIndex == currentRunGroupIndex {
+                earlierAllCount = allRows.count
+                earlierCompactCount = compactRows.count
+            }
+            let events = allRows.count..<(allRows.count + group.entries.count)
             if group.inspection {
                 inspectionRows[group.id] = InspectionRows(header: compactRows.count, events: events)
                 compactRows.append(.inspection(offset: group.id, count: events.count))
-            } else {
-                compactRows.append(contentsOf: allRows[events])
             }
-            eventIndex = events.upperBound
+            for entry in group.entries {
+                let row = BuildActivityDisplayRow.event(offset: entry.offset, raw: entry.element)
+                allRows.append(row)
+                if !group.inspection { compactRows.append(row) }
+            }
         }
-        if currentRunGroupIndex == groups.count { earlierCompactCount = compactRows.count }
+        if currentRunGroupIndex == groups.count {
+            earlierAllCount = allRows.count
+            earlierCompactCount = compactRows.count
+        }
         source = events
         omittedSummaryOffset = excluded
         return !existingOffsetsMatch
@@ -948,22 +994,32 @@ struct BuildActivityFeed: Sendable {
 
     /// Check for visible activity before displaying the initial empty state.
     static func hasVisibleEvents(_ events: [String], excludingSummary summary: String?) -> Bool {
-        let excluded = summary.flatMap { events.lastIndex(of: $0) }
-        return events.enumerated().contains { $0.offset != excluded && isVisible($0.element) }
+        var summaryToSkip = summary
+        for event in events.reversed() {
+            if event == summaryToSkip {
+                summaryToSkip = nil
+            } else if isVisible(event) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Search saved event text and readable row titles, keeping the original event identity.
     static func search(_ events: [String], excludingSummary summary: String?, query: String,
                        filter: BuildActivityFilter, allRuns: Bool) -> [BuildActivitySearchMatch] {
+        guard !Task.isCancelled else { return [] }
         let start = allRuns ? 0 : events.lastIndex(where: Self.isRunBoundary) ?? 0
-        let omitted = summary.flatMap { events.lastIndex(of: $0) }
+        let scope = events[start...]
+        let omitted = summary.flatMap { scope.lastIndex(of: $0) }
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         var matches: [BuildActivitySearchMatch] = []
-        for offset in start..<events.count {
+        for offset in scope.indices {
             if Task.isCancelled { return [] }
             let raw = events[offset]
             guard offset != omitted, isVisible(raw), filter.includes(raw) else { continue }
-            if term.isEmpty || raw.localizedStandardContains(term) || BuildActivity(raw).title.localizedStandardContains(term) {
+            if term.isEmpty || raw.localizedStandardContains(term)
+                || BuildActivity.searchTitle(in: raw).localizedStandardContains(term) {
                 matches.append(BuildActivitySearchMatch(offset: offset, raw: raw))
             }
         }

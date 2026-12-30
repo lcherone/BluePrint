@@ -154,8 +154,9 @@ final class BlueprintApplicationDelegate: NSObject, NSApplicationDelegate {
 extension Workspace {
     /// Allow an explicit specification build to be queued while preserving the existing fresh-build checks.
     var canRequestSpecificationBuildFromUI: Bool {
-        guard artifacts.contains(where: { $0.path.hasSuffix(".md") }) else { return false }
-        return shouldQueueDevelopmentTask ? canAcceptDevelopmentTask : canStartDevelopmentFromUI()
+        guard artifacts.contains(where: { $0.isMarkdown }) else { return false }
+        if shouldQueueDevelopmentTask { return canAcceptDevelopmentTask }
+        return specificationBuildIssue == nil && canStartDevelopmentFromUI()
     }
 }
 
@@ -437,7 +438,7 @@ struct MainView: View {
                         Label(ws.shouldQueueDevelopmentTask ? "Queue build" : "Build",
                               systemImage: ws.shouldQueueDevelopmentTask ? "text.badge.plus" : "hammer")
                     }.blueprintPrimaryAction().disabled(!ws.canRequestSpecificationBuildFromUI)
-                        .help(ws.canRequestSpecificationBuildFromUI ? generalBuildHelp : ws.developmentStartBlockReason() ?? generalBuildHelp)
+                        .help(ws.canRequestSpecificationBuildFromUI ? generalBuildHelp : ws.specificationBuildIssue ?? ws.developmentStartBlockReason() ?? generalBuildHelp)
                 }
                 Button { inspector.toggle() } label: { Image(systemName: "sidebar.right") }.help("Toggle project context").accessibilityLabel(inspector ? "Hide project context" : "Show project context")
             } else if let studio = ws.project?.ideaStudio, !studio.workbook.isEmpty {
@@ -669,7 +670,7 @@ struct MainView: View {
     }
 
     /// A reopened project may already contain portable specifications.
-    private var hasSpecification: Bool { ws.artifacts.contains { $0.path.hasSuffix(".md") } }
+    private var hasSpecification: Bool { ws.artifacts.contains { $0.isMarkdown } }
 
     /// Put an editable planning suggestion into an empty composer and preserve existing drafts.
     private func preparePlanningStarter(_ prompt: String) {
@@ -1686,6 +1687,17 @@ private struct ConversationPane: View {
                 } else if let task = project.preparedTasks.last(where: { $0.replyMessageID == nil }) {
                     PreparedDevelopmentTaskCard(task: task).id(task.id)
                 }
+                if !project.isIdea, project.workbookApplication != nil || project.workbookReview?.changes.isEmpty == false || project.workbookReview?.issues.isEmpty == false {
+                    HStack(spacing: 8) {
+                        Label(project.workbookApplication != nil ? "Workbook recovery needed" : "Workbook review ready", systemImage: "books.vertical")
+                            .font(.caption.weight(.medium))
+                        if let review = project.workbookReview, project.workbookApplication == nil {
+                            Text("\(review.changes.count) \(review.changes.count == 1 ? "change" : "changes")").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        Button("Open workbook") { ws.revealWorkbook() }.buttonStyle(.link).font(.caption)
+                    }.padding(.horizontal, 24).padding(.vertical, 6)
+                }
                 ComposerPane(requestMode: $requestMode, includeImprovementRoutines: $includeImprovementRoutines,
                              composerWidth: $composerWidth, composerHeight: $composerHeight, composerFocus: composerFocus,
                              onImportIdea: { ws.beginIdeaImport(); showIdeaImport = true })
@@ -1977,7 +1989,7 @@ private struct ConversationPane: View {
 
     /// A reopened project may have portable specifications even before its first conversation.
     private var hasSpecification: Bool {
-        ws.artifacts.contains { $0.path.hasSuffix(".md") }
+        ws.artifacts.contains { $0.isMarkdown }
     }
 
     private var isExistingWorkspace: Bool {

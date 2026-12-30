@@ -263,11 +263,16 @@ struct BuildInstallWorkflow {
               fingerprint(destination, executable: previous?.executable) == previousIdentity else {
             throw Failure("The install destination changed while the app was quitting.")
         }
-        let flags = previous == nil ? UInt32(RENAME_EXCL) : UInt32(RENAME_SWAP)
+        try publishBundle(from: staged, to: destination, replacing: previous != nil)
+        return "Installed \(target.appName) \(verified.versionSummary) at \(destination.path)."
+    }
+
+    /// Publish a staged bundle atomically, leaving any displaced bundle at the staging path.
+    static func publishBundle(from staged: URL, to destination: URL, replacing: Bool) throws {
+        let flags = replacing ? UInt32(RENAME_SWAP) : UInt32(RENAME_EXCL)
         guard renameatx_np(AT_FDCWD, staged.path, AT_FDCWD, destination.path, flags) == 0 else {
             throw Failure("Could not publish the verified app at \(destination.path): \(String(cString: strerror(errno))).")
         }
-        return "Installed \(target.appName) \(verified.versionSummary) at \(destination.path)."
     }
 
     /// Verify the bundle identity, native architecture and signature before any quit request.

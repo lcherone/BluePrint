@@ -358,6 +358,11 @@ enum MarkdownBlocks {
                 codeLanguage = candidateFence.suffix.split(whereSeparator: \.isWhitespace).first
                     .map { String($0.prefix(32)) }
                 kind = "code"
+            } else if line.trimmingCharacters(in: .whitespaces).hasPrefix("<!--"),
+                      let close = line.range(of: "-->"), line[close.upperBound...].trimmingCharacters(in: .whitespaces).isEmpty {
+                // Standalone metadata comments belong to the source, not the rendered document.
+                flush()
+                kind = "prose"
             } else if line.trimmingCharacters(in: .whitespaces).isEmpty {
                 flush()
                 kind = "prose"

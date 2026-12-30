@@ -19,7 +19,7 @@ extension Workspace {
         guard connected else { return "Connect your ChatGPT account before starting development." }
         guard !developmentHistoryNeedsReview else { return "Refresh development history and confirm the previous turn has stopped." }
         guard canComposeRequest else { return "Reconnect the project before starting development." }
-        guard scoped || artifacts.contains(where: { $0.path.hasSuffix(".md") }) else {
+        guard scoped || artifacts.contains(where: { $0.isMarkdown }) else {
             return "Add a specification or choose Build task in chat for a focused request."
         }
         return nil
@@ -226,6 +226,7 @@ struct BuildInspector: View {
     let onConfigure: () -> Void
     let onSessions: () -> Void
     var onDiscussFinding: ((ImprovementWorkItem) -> Void)? = nil
+    var onWorkbook: (() -> Void)? = nil
     @State private var followLatest = true
     @State private var userScrolling = false
     @State private var liveOutputExpanded = false
@@ -239,6 +240,7 @@ struct BuildInspector: View {
     @Binding var feedProjection: BuildActivityFeed
     @State private var activityRefreshTask: Task<Void, Never>?
     @State private var activityRefreshPending = false
+    @State private var immediateActivityRefreshPending = false
     @State private var pendingRunStart: Date?
     @State private var activityScrollRequest = ActivityScrollRequest()
     @State private var showEarlierActivity = false
@@ -295,7 +297,13 @@ struct BuildInspector: View {
         if projection.offsetsChanged {
             expandedInspectionGroups = projection.feed.retainedInspectionOffsets(expandedInspectionGroups, from: feedProjection)
         }
-        activityDisclosures.reconcile(from: feedProjection, to: projection.feed)
+        if !activityDisclosures.entries.isEmpty {
+            var retainedDisclosures = activityDisclosures
+            retainedDisclosures.reconcile(from: feedProjection, to: projection.feed)
+            if retainedDisclosures != activityDisclosures {
+                activityDisclosures = retainedDisclosures
+            }
+        }
         feedProjection = projection.feed
     }
 
@@ -303,17 +311,18 @@ struct BuildInspector: View {
     private func scheduleActivityRefresh(immediate: Bool = false) {
         guard !activityRefreshPaused else { return }
         activityRefreshPending = true
+        if immediate { immediateActivityRefreshPending = true }
         guard activityRefreshTask == nil else { return }
         activityRefreshTask = Task { @MainActor in
-            var updateImmediately = immediate
             while activityRefreshPending, !Task.isCancelled {
-                let shouldScroll = updateImmediately || !developmentActive
-                if !shouldScroll {
+                if !immediateActivityRefreshPending && developmentActive {
                     do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
                 }
                 guard !Task.isCancelled else { return }
                 guard !activityRefreshPaused, let current = ws.project, current.id == project.id else { break }
+                let shouldScroll = immediateActivityRefreshPending || !developmentActive
                 activityRefreshPending = false
+                immediateActivityRefreshPending = false
                 let runStart = ws.buildStarted
                 let history = BuildActivityFeed.History(projectID: current.id, discardedCount: current.buildHistoryDiscardedCount ?? 0)
                 let projection = await feedProjection.projected(current.events, excludingSummary: ws.building ? nil : current.buildSummary,
@@ -339,7 +348,6 @@ struct BuildInspector: View {
                         requestActivityScroll(refreshReason: developmentActive ? .activityScrollLiveCatchUp : .activityScrollCompleted)
                     }
                 }
-                updateImmediately = false
             }
             if !Task.isCancelled { activityRefreshTask = nil }
         }
@@ -403,6 +411,7 @@ struct BuildInspector: View {
         activityRefreshTask?.cancel()
         activityRefreshTask = nil
         activityRefreshPending = false
+        immediateActivityRefreshPending = false
     }
 
     /// Both an initial pass and a duration-driven continuation are active improvement stages.
@@ -600,6 +609,20 @@ struct BuildInspector: View {
             }
             if developmentActive {
                 BuildLiveStatus(compactHeight: compactHeight)
+            }
+            if let coverage = project.workbookCoverage, let onWorkbook {
+                Button(action: onWorkbook) {
+                    HStack(spacing: 6) {
+                        Label(coverage.terminal == nil ? "Workbook · \(coverage.entries.count) documents" :
+                              "Workbook · \(coverage.reportedCount)/\(coverage.entries.count) reported · \(coverage.outstandingCount) outstanding",
+                              systemImage: "books.vertical")
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right").accessibilityHidden(true)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.borderless).font(.caption)
+                    .foregroundStyle(coverage.outstandingCount > 0 && coverage.terminal != nil ? BlueprintForm.warning : BlueprintForm.secondaryText)
+                    .help("Review workbook coverage and outstanding requirements")
             }
             if project.buildRevision != nil || project.pendingBuildRevision != nil {
                 let pending = project.pendingBuildRevision
@@ -1000,7 +1023,8 @@ struct BuildInspector: View {
         let range = activityWindow.range(total: rows.count)
         let displayedRange = (range.lowerBound + rows.startIndex)..<(range.upperBound + rows.startIndex)
         let atLatest = range.upperBound == rows.count
-        let tracksReadingPosition = !followLatest || userScrolling || activityRestoreTarget != nil
+        // Touching the timeline or scrolling within the live tail does not create a reading position.
+        let tracksReadingPosition = !followLatest || activityRestoreTarget != nil
         return ScrollViewReader { proxy in
             VStack(spacing: 0) {
                 if compactHeight { compactRunEvidence(proxy) }
@@ -1090,8 +1114,11 @@ struct BuildInspector: View {
                     activityViewport.frames = frames
                     guard let target = activityRestoreTarget, let offset = target.scrollOffset(in: frames) else { return }
                     activityRestoreTarget = nil
-                    activityViewport.restoringOffset = abs(activityViewport.visibleRect.minY - offset) > 0.5
-                    activityPosition.scrollTo(y: offset)
+                    let viewport = activityViewport.visibleRect
+                    activityViewport.restoringOffset = viewport.isEmpty || abs(viewport.minY - offset) > 0.5
+                    if activityViewport.restoringOffset {
+                        activityPosition.scrollTo(y: offset)
+                    }
                 }
                 .defaultScrollAnchor(followLatest && !hasFinalSummary && !concurrentPlan ? .bottom : nil, for: .initialOffset)
                 .defaultScrollAnchor(followLatest && !userScrolling && !hasFinalSummary && !concurrentPlan ? .bottom : nil, for: .sizeChanges)
@@ -1665,12 +1692,16 @@ private struct BuildActivitySearchView: View {
     }
 
     /// An active run or terminal summary can change after the user captured a search snapshot.
-    private var snapshotIsOutdated: Bool {
-        snapshotGeneration > 0 && (snapshot != events || omittedSummary != excludingSummary)
+    private func snapshotIsOutdated(comparedTo currentEvents: [String]) -> Bool {
+        guard snapshotGeneration > 0 else { return false }
+        if omittedSummary != excludingSummary || snapshot.count != currentEvents.count { return true }
+        return snapshot.last != currentEvents.last || snapshot != currentEvents
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        let currentEvents = events
+        let isOutdated = snapshotIsOutdated(comparedTo: currentEvents)
+        return VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 9) {
                 HStack {
                     Text("Find activity").font(.callout.weight(.semibold)).accessibilityAddTraits(.isHeader)
@@ -1720,8 +1751,8 @@ private struct BuildActivitySearchView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("\(snapshot.count) saved \(snapshot.count == 1 ? "record" : "records")")
                             .font(.caption).foregroundStyle(BlueprintForm.secondaryText)
-                        if snapshotIsOutdated {
-                            Text(events.count > snapshot.count ? "New activity available" : "Saved history updated")
+                        if isOutdated {
+                            Text(currentEvents.count > snapshot.count ? "New activity available" : "Saved history updated")
                                 .font(.caption.weight(.medium)).foregroundStyle(BlueprintForm.focus)
                         }
                     }
@@ -1790,7 +1821,7 @@ private struct BuildActivitySearchView: View {
                 DispatchQueue.main.async { queryFocused = true }
             }
             .onExitCommand(perform: onClose)
-            .onChange(of: snapshotIsOutdated) { _, outdated in
+            .onChange(of: isOutdated) { _, outdated in
                 if outdated {
                     AccessibilityNotification.Announcement("Saved activity changed. Refresh the search snapshot.").post()
                 }
@@ -1801,6 +1832,7 @@ private struct BuildActivitySearchView: View {
                 let history = snapshot
                 let summary = omittedSummary
                 do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                guard !Task.isCancelled, searchKey == key else { return }
                 let worker = Task.detached(priority: .userInitiated) {
                     BuildActivityFeed.search(history, excludingSummary: summary, query: searchKey.query,
                                              filter: searchKey.filter, allRuns: searchKey.allRuns)
@@ -2206,6 +2238,7 @@ struct NextStepSuggestionsView: View {
     @State private var reportReturnTarget: UUID?
     @State private var preparedTaskToDiscard: PreparedDevelopmentTask?
     @State private var confirmingPreparedTaskDiscard = false
+    @State private var dismissedRecommendationID: UUID?
     let featuredSuggestionID: UUID?
     let onDiscuss: (ImprovementWorkItem) -> Void
     let onReviewTask: (RecommendationTaskDestination) -> Void
@@ -2242,6 +2275,9 @@ struct NextStepSuggestionsView: View {
 
     var body: some View {
         let visibleItems = items
+        let sourceReports = ImprovementWorkItem.recommendationSourceReports(
+            for: visibleItems, in: ws.project?.messages ?? []
+        )
         let suggestions = ImprovementWorkItem.recommendations(allItems)
         let approvableIDs = suggestions.filter(ws.canQueueRecommendationForAutomaticPlanning).map(\.id)
         return VStack(alignment: .leading, spacing: 13) {
@@ -2265,7 +2301,9 @@ struct NextStepSuggestionsView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 Button(approvableIDs.isEmpty ? "Approve all" : "Approve all (\(approvableIDs.count))") {
-                    ws.approveSuggestions(approvableIDs)
+                    if ws.approveSuggestions(approvableIDs) {
+                        filterFocused = true
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .fixedSize()
@@ -2286,6 +2324,19 @@ struct NextStepSuggestionsView: View {
                     if filters.indices.contains(next) { filter = filters[next] }
                     return .handled
                 }
+                .onChange(of: filter) { dismissedRecommendationID = nil }
+            if ws.projectPersistenceError == nil,
+               let dismissedItem = allItems.first(where: { $0.id == dismissedRecommendationID && $0.status == .dismissed }) {
+                HStack {
+                    Label("Recommendation moved to Dismissed.", systemImage: "checkmark.circle")
+                        .foregroundStyle(.secondary)
+                    Button("Find in Dismissed") {
+                        dismissedRecommendationID = nil
+                        reveal(dismissedItem, in: "Dismissed")
+                    }
+                    .accessibilityLabel("Find \(dismissedItem.title) in Dismissed")
+                }.font(.caption)
+            }
             if ws.projectPersistenceError != nil {
                 Label("Recommendation changes are unavailable until private state is saved successfully.", systemImage: "exclamationmark.triangle")
                     .font(.caption).foregroundStyle(BlueprintForm.warning)
@@ -2306,7 +2357,7 @@ struct NextStepSuggestionsView: View {
                             LazyVStack(alignment: .leading, spacing: 6) {
                                 ForEach(visibleItems) { item in
                                     if let suggestion = item.suggestion {
-                                        row(item, suggestion: suggestion).id(item.id)
+                                        row(item, suggestion: suggestion, source: sourceReports[item.id]).id(item.id)
                                         if item.id != visibleItems.last?.id { Divider() }
                                     }
                                 }
@@ -2342,6 +2393,13 @@ struct NextStepSuggestionsView: View {
                         .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(BlueprintForm.border).allowsHitTesting(false) }
                         .accessibilityLabel("Follow-up note for \(item.title)")
                         .focused($noteEditorFocused)
+                    if ws.projectPersistenceError != nil {
+                        Label("Retry saving private project state before saving this note.", systemImage: "exclamationmark.triangle")
+                            .font(.caption).foregroundStyle(BlueprintForm.warning)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("Retry save") { ws.checkpointPrivateState() }
+                            .disabled(ws.preparingToQuit)
+                    }
                     HStack {
                         Text("\(note.characterCount) / \(ImprovementWorkItem.followUpNoteLimit)")
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
@@ -2363,7 +2421,7 @@ struct NextStepSuggestionsView: View {
             .sheet(item: $sourceReport, onDismiss: {
                 if let id = reportReturnTarget,
                    let item = items.first(where: { $0.id == id }),
-                   item.recommendationSourceReport(in: ws.project?.messages ?? []) != nil {
+                   sourceReports[item.id] != nil {
                     focusedReportButton = id
                 } else {
                     filterFocused = true
@@ -2379,13 +2437,20 @@ struct NextStepSuggestionsView: View {
                                 presenting: preparedTaskToDiscard) { draft in
                 Button("Discard draft and dismiss", role: .destructive) {
                     if let id = draft.workItemID, ws.setSuggestionDismissed(id, dismissed: true, discardingPreparedTask: draft.id) {
-                        filterFocused = true
+                        acknowledgeDismissal(id)
                     }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { draft in
                 Text("The saved task draft for ‘\(draft.displayTitle)’ will be removed. The recommendation and its evidence will stay in Dismissed.")
             }
+    }
+
+    /// Confirm a saved dismissal while keeping the current filter available for review.
+    private func acknowledgeDismissal(_ id: UUID) {
+        dismissedRecommendationID = id
+        filterFocused = true
+        AccessibilityNotification.Announcement("Recommendation moved to Dismissed.").post()
     }
 
     /// Keep the acted-on row in view when it moves to a different filter.
@@ -2408,7 +2473,7 @@ struct NextStepSuggestionsView: View {
     }
 
     /// Keep the proposed action, reason, priority and allowed execution route visible together.
-    private func row(_ item: ImprovementWorkItem, suggestion: ImprovementWorkItem.Suggestion) -> some View {
+    private func row(_ item: ImprovementWorkItem, suggestion: ImprovementWorkItem.Suggestion, source: Message?) -> some View {
         let developmentStatus = ws.recommendationDevelopmentStatus(item.id)
         let developmentReserved = developmentStatus?.reservesWork == true
         let queuedTask = ws.project?.developmentQueue?.first(where: { $0.workItemID == item.id })
@@ -2425,7 +2490,15 @@ struct NextStepSuggestionsView: View {
                 if item.canEditRecommendationPriority && !decisionsUnavailable {
                     Menu(priorityLabel) {
                         ForEach(ImprovementWorkItem.Priority.allCases, id: \.self) { priority in
-                            Button(priority.rawValue.capitalized) { ws.setImprovementPriority(item.id, priority: priority) }
+                            Button {
+                                ws.setImprovementPriority(item.id, priority: priority)
+                            } label: {
+                                if priority == item.effectivePriority {
+                                    Label(priority.rawValue.capitalized, systemImage: "checkmark")
+                                } else {
+                                    Text(priority.rawValue.capitalized)
+                                }
+                            }
                         }
                     }.menuStyle(.borderlessButton).font(.caption).fixedSize()
                         .accessibilityLabel("\(priorityLabel): \(item.title)")
@@ -2468,7 +2541,7 @@ struct NextStepSuggestionsView: View {
                     .accessibilityLabel((item.userNotes == nil ? "Add note for " : "Edit note for ") + item.title)
             }.font(.caption2).foregroundStyle(.secondary)
                 .help("Source development turns: " + suggestion.sourceTurns.joined(separator: ", "))
-            if let source = item.recommendationSourceReport(in: ws.project?.messages ?? []) {
+            if let source {
                 let isEvidenceReport = source.developmentTurnID == item.recommendationEvidenceTurn
                 let reportLabel = isEvidenceReport ? "View source report" : "View related report"
                 Button {
@@ -2529,7 +2602,9 @@ struct NextStepSuggestionsView: View {
             if [.suggested, .pending, .blocked].contains(item.status) {
                 if ws.canQueueRecommendationForAutomaticPlanning(item) {
                     Button(item.status == .blocked ? "Retry" : "Approve") {
-                        ws.approveSuggestions([item.id])
+                        if ws.approveSuggestions([item.id]) {
+                            filterFocused = true
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!ws.canApproveRecommendations)
@@ -2562,7 +2637,7 @@ struct NextStepSuggestionsView: View {
                         preparedTaskToDiscard = draft
                         confirmingPreparedTaskDiscard = true
                     } else if ws.setSuggestionDismissed(item.id, dismissed: true) {
-                        filterFocused = true
+                        acknowledgeDismissal(item.id)
                     }
                 }
                     .foregroundStyle(.secondary).disabled(decisionsUnavailable || ws.startingBuild || developmentReserved)

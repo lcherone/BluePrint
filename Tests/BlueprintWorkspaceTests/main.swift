@@ -571,7 +571,9 @@ import Synchronization
         let partialHandoff = await workspace.refresh(force: true)
         precondition(partialHandoff && workspace.handoff.contains("project files remain live"))
         precondition(workspace.handoff.contains("1 artifact(s) could not be read"))
-        precondition(workspace.handoff.contains(".blueprint/mock-plan.md") && !workspace.handoff.contains("unreadable.md"))
+        precondition(workspace.handoff.contains(".blueprint/mock-plan.md") && workspace.handoff.contains("unreadable.md"))
+        let blockedGeneralBuild = await workspace.build(runImprovements: false)
+        precondition(!blockedGeneralBuild && workspace.error?.contains("unreadable files") == true)
         try FileManager.default.removeItem(at: unreadable)
         _ = await workspace.refresh(force: true)
 
@@ -1619,6 +1621,8 @@ import Synchronization
             try await verifyBuildInstallReview(workspace: workspace, directory: directory)
         case "delivery":
             try await verifyTaskDelivery(workspace: workspace, directory: directory)
+        case "workbook":
+            try await verifyWorkbookLifecycle(workspace: workspace, directory: directory, store: store)
         case "queue":
             try await verifyDevelopmentQueue(workspace: workspace, directory: directory)
             try await verifyQueuePersistenceFailure(workspace: workspace, directory: directory, store: store)
@@ -1646,6 +1650,123 @@ import Synchronization
         default:
             throw BlueprintError(message: "Unknown Workspace case: " + CommandLine.arguments[3])
         }
+    }
+
+    /// Exercise discovery, attributed coverage, isolated review, stale approval, application and recovery.
+    @MainActor private static func verifyWorkbookLifecycle(workspace: Workspace, directory: URL, store: ProjectStoreWriter) async throws {
+        let root = URL(fileURLWithPath: workspace.project!.root)
+        let workbook = root.appendingPathComponent(".blueprint")
+        let product = workbook.appendingPathComponent("product.md")
+        let audit = workbook.appendingPathComponent("audits/external.md")
+        let retired = workbook.appendingPathComponent("retired.md")
+        let index = workbook.appendingPathComponent("index.md")
+        let portableStatus = workbook.appendingPathComponent("workbook-status.md")
+        let supporting = workbook.appendingPathComponent("audits/evidence.tsv")
+        try FileManager.default.createDirectory(at: audit.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let productText = "# Product\nPreserved requirement.\n"
+        let auditText = "# External audit\nOutstanding requirements\n" + String(repeating: "é", count: 51000)
+        let retiredText = "# Completed plan\nFixture check passed.\n"
+        try productText.write(to: product, atomically: true, encoding: .utf8)
+        try auditText.write(to: audit, atomically: true, encoding: .utf8)
+        try retiredText.write(to: retired, atomically: true, encoding: .utf8)
+        try "evidence\tfixture".write(to: supporting, atomically: true, encoding: .utf8)
+        try "enabled".write(to: directory.appendingPathComponent("workbook-fixture"), atomically: true, encoding: .utf8)
+        let refreshedWorkbook = await workspace.refresh(force: true)
+        precondition(refreshedWorkbook)
+        precondition(workspace.artifacts.count == 3 && workspace.handoff.contains("audits/external.md"))
+        precondition(workspace.supportingWorkbookFiles.map(\.path) == [".blueprint/audits/evidence.tsv"] && workspace.handoff.contains("audits/evidence.tsv"))
+        workspace.composer = "Unsent creative draft"
+        await workspace.optimiseWorkbook()
+        try await until("complete workbook review") { !workspace.busy && workspace.project?.workbookReview != nil }
+        let review = workspace.project!.workbookReview!
+        precondition(review.changes.count == 3 && review.changes.last?.path == ".blueprint/retired.md")
+        precondition(workspace.composer == "Unsent creative draft" && workspace.project?.preparedTasks.isEmpty == true)
+        precondition((try? String(contentsOf: product, encoding: .utf8)) == productText)
+        precondition(FileManager.default.fileExists(atPath: retired.path) && !FileManager.default.fileExists(atPath: index.path))
+        for kind in ["workbook-forbidden-save", "workbook-forbidden-task", "workbook-premature-submit", "workbook-unread-stage", "workbook-traversal", "workbook-core-remove"] {
+            let result = try JSONSerialization.jsonObject(with: Data(contentsOf: directory.appendingPathComponent("decision-\(kind).json"))) as! JSON
+            precondition(result["success"] as? Bool == false, "Expected rejected callback: \(kind)")
+        }
+        let config = try JSONSerialization.jsonObject(with: Data(contentsOf: directory.appendingPathComponent("planning-thread-params.json"))) as! JSON
+        let names = (config["dynamicTools"] as? [JSON] ?? []).compactMap { $0["name"] as? String }
+        precondition(names.contains("stage_workbook_edit") && !names.contains("save_artifact") && !names.contains("prepare_development_task"))
+        precondition((config["runtimeWorkspaceRoots"] as? [String])?.isEmpty == true && config["isolatedDynamicTools"] as? Bool == true)
+
+        try (auditText + "\nExternal edit").write(to: audit, atomically: true, encoding: .utf8)
+        let staleAccepted = await workspace.applyWorkbookReview(review.id)
+        precondition(!staleAccepted && FileManager.default.fileExists(atPath: retired.path))
+        try auditText.write(to: audit, atomically: true, encoding: .utf8)
+        _ = await workspace.refresh(force: true)
+        let applied = await workspace.applyWorkbookReview(review.id)
+        precondition(applied && workspace.project?.workbookReview == nil && workspace.project?.workbookApplication == nil)
+        precondition((try? String(contentsOf: product, encoding: .utf8))?.contains("Previously verified plan") == true)
+        precondition(!FileManager.default.fileExists(atPath: retired.path) && FileManager.default.fileExists(atPath: index.path))
+        precondition((try? String(contentsOf: audit, encoding: .utf8)) == auditText)
+        precondition(workspace.project?.artifactChanges?.count == 3 && workspace.undoLabel == "Undo workbook optimisation")
+        await workspace.revert()
+        precondition((try? String(contentsOf: product, encoding: .utf8)) == productText)
+        precondition((try? String(contentsOf: retired, encoding: .utf8)) == retiredText)
+        precondition(!FileManager.default.fileExists(atPath: index.path) && workspace.undoCount == 0)
+        print("Workspace reviewed unindexed plans with exact pages, rejected unauthorised callbacks and stale review, applied and undid a consolidated workbook")
+
+        let accepted = await workspace.build(runImprovements: false)
+        precondition(accepted)
+        try await until("workbook development coverage") { !workspace.busy && workspace.project?.workbookCoverage?.terminal == "completed" }
+        let coverage = workspace.project!.workbookCoverage!
+        precondition(coverage.entries.count == 3 && coverage.reportedCount == 3 && coverage.outstandingCount == 1)
+        precondition(coverage.entries.first { $0.path == ".blueprint/audits/external.md" }?.status == .remaining)
+        precondition(workspace.project?.taskOutcome == .incomplete && workspace.project?.developmentTaskRun?.outcome == .complete,
+                     "A complete claim cannot override outstanding workbook coverage")
+        let generated = try String(contentsOf: portableStatus, encoding: .utf8)
+        precondition(WorkbookStatusDocument.isManaged(generated) && generated.contains("audits/external.md") && generated.contains("Work remains"))
+        precondition(workspace.workbookStatusCurrent)
+        let statusHistoryCount = workspace.undoCount
+        await workspace.synchroniseWorkbookStatus()
+        precondition(workspace.undoCount == statusHistoryCount)
+        try (generated + "\nUser edit").write(to: portableStatus, atomically: true, encoding: .utf8)
+        await workspace.synchroniseWorkbookStatus()
+        precondition((try? String(contentsOf: portableStatus, encoding: .utf8)) == generated + "\nUser edit")
+        try generated.write(to: portableStatus, atomically: true, encoding: .utf8)
+        _ = await workspace.refresh(force: true)
+        let priorCoverage = workspace.project?.workbookCoverage
+        workspace.setAutomaticWorkbookReview(true)
+        let scoped = await workspace.build(brief: "mock immediate build: finish scoped fixture", runImprovements: false)
+        precondition(scoped)
+        try await until("automatic post-build workbook review", timeout: 15) { !workspace.busy && workspace.project?.workbookReview != nil }
+        precondition(workspace.project?.workbookCoverage == priorCoverage)
+        precondition(FileManager.default.fileExists(atPath: retired.path) && workspace.composer == "Unsent creative draft")
+        workspace.setAutomaticWorkbookReview(false)
+        workspace.dismissWorkbookReview(workspace.project!.workbookReview!.id)
+        print("Workspace recorded general-build coverage separately from a scoped task and ran an optional post-build review without writing files")
+
+        let original = workspace.artifacts.first { $0.path == ".blueprint/retired.md" }!
+        try FileManager.default.removeItem(at: retired)
+        let recoveryID = UUID()
+        let record = ArtifactChange(before: original, afterHash: "", removed: true, workbookBatchID: recoveryID)
+        workspace.projects[0].workbookApplication = WorkbookApplication(id: recoveryID, changes: [record])
+        let recovered = await workspace.recoverWorkbookApplication(recoveryID)
+        precondition(recovered && workspace.project?.workbookApplication == nil && workspace.undoCount == statusHistoryCount + 1)
+        precondition(!FileManager.default.fileExists(atPath: retired.path))
+        await workspace.revert()
+        precondition((try? String(contentsOf: retired, encoding: .utf8)) == retiredText && workspace.undoCount == statusHistoryCount)
+        let syntheticHistory = (0..<25).map { offset in
+            ArtifactChange(before: Artifact(path: ".blueprint/old.md", text: String(repeating: "Revision \(offset) ", count: 1000), hash: "before-\(offset)"), afterHash: "after-\(offset)")
+        }
+        workspace.projects[0].artifactChanges = syntheticHistory + (workspace.project?.artifactChanges ?? [])
+        let historyPlan = workspace.artifactHistoryRetentionReview(keepLatest: statusHistoryCount)!
+        precondition(historyPlan.removeIDs.count == 25 && historyPlan.payloadBytes > 0)
+        let extra = ArtifactChange(before: original, afterHash: "extra")
+        workspace.projects[0].artifactChanges?.append(extra)
+        let staleHistoryAccepted = await workspace.applyArtifactHistoryRetention(historyPlan)
+        precondition(!staleHistoryAccepted && workspace.undoCount == 26 + statusHistoryCount)
+        workspace.projects[0].artifactChanges?.removeLast()
+        let retained = await workspace.applyArtifactHistoryRetention(historyPlan)
+        precondition(retained && workspace.undoCount == statusHistoryCount)
+        precondition((try? String(contentsOf: portableStatus, encoding: .utf8)) == generated)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in store.flush { continuation.resume() } }
+        let saved = ProjectStore.load(from: directory.appendingPathComponent("state"))
+        precondition(saved.first?.workbookCoverage == workspace.project?.workbookCoverage)
+        print("Workspace recovered an interrupted removal into fingerprint-checked history and restored the original document")
     }
     #endif
 
@@ -2467,12 +2588,17 @@ import Synchronization
         guard let completed = workspace.project?.improvementWorkItems?.first(where: { $0.id == export.id }) else {
             fatalError("Missing completed recommendation")
         }
+        let changedPriority: ImprovementWorkItem.Priority = completed.effectivePriority == .low ? .high : .low
+        workspace.setImprovementPriority(export.id, priority: changedPriority)
+        precondition(workspace.project?.improvementWorkItems?.first(where: { $0.id == export.id }) == completed)
         let requestsBeforeReopen = try Data(contentsOf: requestCounter)
         precondition(workspace.setSuggestionDismissed(export.id, dismissed: false))
         let reopened = workspace.project?.improvementWorkItems?.first(where: { $0.id == export.id })
         precondition(reopened?.status == .pending && reopened?.isChecklistItem == true)
         precondition(reopened?.detail == completed.detail && reopened?.suggestion?.sourceTurns == completed.suggestion?.sourceTurns)
         precondition(reopened?.userNotes == "Only include portable export after review.")
+        workspace.setImprovementPriority(export.id, priority: changedPriority)
+        precondition(workspace.project?.improvementWorkItems?.first(where: { $0.id == export.id })?.effectivePriority == changedPriority)
         let requestsAfterReopen = try Data(contentsOf: requestCounter)
         precondition(requestsBeforeReopen == requestsAfterReopen && !workspace.hasWaitingDevelopmentTasks)
         workspace.composer = ""
@@ -3079,13 +3205,16 @@ import Synchronization
         try "# Latest specification during writer startup".write(to: change, atomically: true, encoding: .utf8)
         try Data().write(to: releaseThread)
         try await until("deliberate resume after routine review", timeout: 15) {
-            !workspace.building && !workspace.startingBuild && workspace.project?.developmentQueue?.isEmpty == true
+            !workspace.busy && workspace.project?.developmentQueue?.isEmpty == true
         }
         precondition(workspace.project?.developmentTaskRun?.queuedTaskID == specificationTask.id)
         precondition(workspace.project?.developmentTaskRun?.brief == nil)
-        precondition(workspace.project?.buildRevision == workspace.revision)
+        let confirmedRevision = workspace.project?.buildRevision
+        precondition(confirmedRevision == workspace.project?.workbookCoverage?.revision && workspace.workbookStatusCurrent)
+        guard let observed = workspace.artifacts.first(where: { $0.path == ".blueprint/queue-review-fixture.md" }) else { fatalError("Missing updated plan") }
+        precondition(workspace.project?.workbookCoverage?.entries.contains(where: { $0.path == observed.path && $0.hash == observed.hash }) == true)
         let submitted = try json(directory.appendingPathComponent("turn-started.json"))
-        precondition((submitted["text"] as? String)?.contains("Specification revision: \(workspace.revision).") == true)
+        precondition((submitted["text"] as? String)?.contains("Specification revision: \(confirmedRevision ?? "").") == true)
         try FileManager.default.removeItem(at: capturedThread)
         try FileManager.default.removeItem(at: releaseThread)
         precondition(workspace.project?.developmentQueuePaused == nil && workspace.project?.developmentQueueNotice == nil)

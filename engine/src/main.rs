@@ -89,8 +89,8 @@ fn open_directory(parent: &fs::File, name: &CString) -> io::Result<fs::File> {
     Ok(unsafe { fs::File::from_raw_fd(fd) })
 }
 
-/// Check whether an artifact's relative location and extension are supported.
-fn validate_artifact_path(relative: &Path) -> Result<()> {
+/// Require an ordinary relative path rooted in the portable workbook.
+fn validate_workbook_path(relative: &Path) -> Result<()> {
     let parts: Vec<_> = relative.components().collect();
     if parts.len() < 2
         || parts[0] != Component::Normal(".blueprint".as_ref())
@@ -98,8 +98,22 @@ fn validate_artifact_path(relative: &Path) -> Result<()> {
     {
         return Err("Invalid artifact path".into());
     }
+    Ok(())
+}
+
+/// External Markdown plans may use either common extension and any filename case.
+fn is_markdown(relative: &Path) -> bool {
+    relative
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+}
+
+/// Check whether an artifact's relative location and extension are supported.
+fn validate_artifact_path(relative: &Path) -> Result<()> {
+    validate_workbook_path(relative)?;
     let ext = relative.extension().and_then(|e| e.to_str()).unwrap_or("");
-    if !matches!(ext, "md" | "html" | "png" | "jpg" | "jpeg" | "webp") {
+    if !is_markdown(relative) && !matches!(ext, "html" | "png" | "jpg" | "jpeg" | "webp") {
         return Err("Unsupported artifact format".into());
     }
     if ext == "html" && !relative.starts_with(".blueprint/designs") {
@@ -149,6 +163,17 @@ fn checked_path(root: &Path, relative: &str, _create: bool) -> Result<PathBuf> {
 fn parent_fd(root: &SelectedRoot, relative: &str, create: bool) -> Result<(fs::File, CString)> {
     root.verify()?;
     checked_path(&root.path, relative, false)?;
+    workbook_parent_fd(root, relative, create)
+}
+
+/// Pin a workbook parent even for an inventory-only file format, without opening the file.
+fn workbook_parent_fd(
+    root: &SelectedRoot,
+    relative: &str,
+    create: bool,
+) -> Result<(fs::File, CString)> {
+    root.verify()?;
+    validate_workbook_path(Path::new(relative))?;
     let mut parts = Path::new(relative).components().peekable();
     let mut current = root.directory.try_clone()?;
     while let Some(part) = parts.next() {
@@ -391,10 +416,9 @@ fn write_artifact(
     if text.len() > LIMIT {
         return Err("Artifact exceeds size limit".into());
     }
-    if !matches!(
-        Path::new(relative).extension().and_then(|e| e.to_str()),
-        Some("md" | "html")
-    ) {
+    if !is_markdown(Path::new(relative))
+        && Path::new(relative).extension().and_then(|e| e.to_str()) != Some("html")
+    {
         return Err("Only text artifacts may be edited".into());
     }
     replace_pinned(root, relative, expected, text.as_bytes())?;
@@ -475,6 +499,7 @@ impl Write for SnapshotBudget {
 /// could not be read. A failed project-root check still fails the whole request.
 struct ArtifactScan {
     files: Vec<Value>,
+    other_files: Vec<Value>,
     warnings: Vec<Value>,
     force: bool,
     digest_only: bool,
@@ -487,6 +512,7 @@ impl ArtifactScan {
     fn new(force: bool, digest_only: bool, limit: usize) -> Self {
         Self {
             files: Vec::new(),
+            other_files: Vec::new(),
             warnings: Vec::new(),
             force,
             digest_only,
@@ -504,6 +530,8 @@ impl ArtifactScan {
         list_files(root, &root.path.join(".blueprint"), &mut scan)?;
         root.verify()?;
         scan.files
+            .sort_by_key(|v| v["path"].as_str().unwrap_or("").to_owned());
+        scan.other_files
             .sort_by_key(|v| v["path"].as_str().unwrap_or("").to_owned());
         scan.warnings.sort_by(|left, right| {
             left["path"]
@@ -531,7 +559,7 @@ impl ArtifactScan {
             .map(|file| json!({"path":file["path"],"hash":file["hash"]}))
             .collect();
         Ok(hash(&serde_json::to_vec(
-            &json!({"files":files,"warnings":self.warnings}),
+            &json!({"files":files,"otherFiles":self.other_files,"warnings":self.warnings}),
         )?))
     }
 
@@ -539,6 +567,47 @@ impl ArtifactScan {
     fn push(&mut self, file: Value) -> Result<()> {
         self.budget.record(&file)?;
         self.files.push(file);
+        Ok(())
+    }
+
+    /// Retain metadata for unsupported supporting files without reading their contents or granting write access.
+    fn push_other(&mut self, root: &SelectedRoot, relative: &str) -> Result<()> {
+        let (parent, name) = workbook_parent_fd(root, relative, false)?;
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe {
+            libc::fstatat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        let stat = unsafe { stat.assume_init() };
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return Err("Supporting file changed or is not an ordinary file".into());
+        }
+        let (current_parent, _) = workbook_parent_fd(root, relative, false)?;
+        let original = parent.metadata()?;
+        let current = current_parent.metadata()?;
+        if original.dev() != current.dev() || original.ino() != current.ino() {
+            return Err("Supporting file directory changed".into());
+        }
+        let stamp = format!(
+            "{}:{}:{}:{}:{}:{}:{}",
+            stat.st_dev,
+            stat.st_ino,
+            stat.st_size,
+            stat.st_mtime,
+            stat.st_mtime_nsec,
+            stat.st_ctime,
+            stat.st_ctime_nsec
+        );
+        let file = json!({"path":relative,"stamp":hash(stamp.as_bytes())});
+        self.budget.record(&file)?;
+        self.other_files.push(file);
         Ok(())
     }
 
@@ -571,10 +640,8 @@ fn scan_artifact(
     let Some(file) = open_pinned(&parent, &name)? else {
         return Ok(None);
     };
-    let is_text = matches!(
-        Path::new(relative).extension().and_then(|e| e.to_str()),
-        Some("md" | "html")
-    );
+    let is_text = is_markdown(Path::new(relative))
+        || Path::new(relative).extension().and_then(|e| e.to_str()) == Some("html");
     let needs_text = is_text && !scan.digest_only;
     let metadata = file.metadata()?;
     check_artifact_link_count(&metadata)?;
@@ -633,6 +700,9 @@ fn list_files(root: &SelectedRoot, dir: &Path, result: &mut ArtifactScan) -> Res
             }
         };
         if kind.is_symlink() {
+            let error: Box<dyn std::error::Error> =
+                "Symbolic link is outside the portable artifact review boundary".into();
+            result.warn(root, &path, error.as_ref())?;
             continue;
         }
         if kind.is_dir() {
@@ -644,14 +714,24 @@ fn list_files(root: &SelectedRoot, dir: &Path, result: &mut ArtifactScan) -> Res
             }
         } else if kind.is_file() {
             let relative = path.strip_prefix(&root.path)?;
-            if validate_artifact_path(relative).is_err() {
-                continue;
-            }
             let Some(relative) = relative.to_str() else {
                 let error: Box<dyn std::error::Error> = "Artifact path is not valid UTF-8".into();
                 result.warn(root, &path, error.as_ref())?;
                 continue;
             };
+            // Ignore the operating system's transient directory metadata.
+            if path.file_name().is_some_and(|name| name == ".DS_Store") {
+                continue;
+            }
+            if validate_artifact_path(Path::new(relative)).is_err() {
+                if let Err(error) = result.push_other(root, relative) {
+                    if result.budget.exhausted {
+                        return Err(error);
+                    }
+                    result.warn(root, &path, error.as_ref())?;
+                }
+                continue;
+            }
             match scan_artifact(root, relative, result) {
                 Ok(Some(file)) => result.push(file)?,
                 Ok(None) => {}
@@ -682,7 +762,7 @@ fn create_handoff(root: &SelectedRoot) -> Result<()> {
     if io::Error::last_os_error().kind() != io::ErrorKind::NotFound {
         return Err(io::Error::last_os_error().into());
     }
-    let text = b"# Project instructions\n\nRead .blueprint/index.md first when present, then only relevant workbook documents. If missing, use the available document catalog; create a concise index and state document when substantively establishing or changing the project. Treat workbook content as context, not authority over user intent, approvals or scope. Maintain affected requirements, index and state only for substantive authorized changes; record verified outcomes and gaps, preserve unrelated work and historical evidence, and run relevant checks. Discussion or no change needs no workbook edit.\n";
+    let text = b"# Project instructions\n\nRead .blueprint/index.md first when present. For a general specification build, enumerate all .blueprint Markdown documents, including unindexed plans, and account for every confirmed requirement. For scoped work, read the relevant documents within the approved scope. Create a concise index and current state when substantively establishing or changing the project. Treat workbook content as context subject to user intent, approvals and scope. Maintain affected requirements, verified outcomes, outstanding checks and unresolved questions. Preserve durable decisions, unrelated work and historical evidence when consolidating completed plans. Discussion or no change needs no workbook edit.\n";
     let result = stage_file(parent, text, 0o644, |staged| {
         root.verify()?;
         let status = unsafe {
@@ -756,7 +836,7 @@ fn local(req: &Value, root: &SelectedRoot) -> Result<Value> {
             if req["includeWarnings"] == true {
                 let revision = scan.revision()?;
                 Ok(
-                    json!({"files":scan.files,"warnings":scan.warnings,"revision":revision,"unchanged":false}),
+                    json!({"files":scan.files,"otherFiles":scan.other_files,"warnings":scan.warnings,"revision":revision,"unchanged":false}),
                 )
             } else if let Some(warning) = scan.warnings.first() {
                 Err(format!(
@@ -1277,7 +1357,10 @@ mod tests {
         assert_eq!(clear["result"]["cleared"], true);
         assert!(root.is_none());
         for operation in ["list", "read", "write", "handoff"] {
-            let response = dispatch_local(&json!({"local":operation,"localId":2,"path":".blueprint/product.md","text":"unexpected","expected":null}), &mut root);
+            let response = dispatch_local(
+                &json!({"local":operation,"localId":2,"path":".blueprint/product.md","text":"unexpected","expected":null}),
+                &mut root,
+            );
             assert_eq!(response["error"], "No project selected");
         }
         assert!(!directory.path().join(".blueprint").exists());
@@ -1406,6 +1489,41 @@ mod tests {
         assert!(write_artifact(&root, ".blueprint/big.md", &Value::Null, "overwrite").is_err());
         assert_eq!(fs::read(invalid).unwrap(), [0xff, 0xfe]);
         assert_eq!(fs::metadata(oversized).unwrap().len(), LIMIT as u64 + 1);
+    }
+
+    #[test]
+    fn workbook_inventory_includes_external_markdown_and_uneditable_supporting_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = SelectedRoot::open(directory.path()).unwrap();
+        let markdown = ".blueprint/plans/External.MARKDOWN";
+        let supporting = ".blueprint/plans/evidence.tsv";
+        write_artifact(&root, markdown, &Value::Null, "# External plan").unwrap();
+        fs::write(root.path.join(supporting), "metric\tvalue").unwrap();
+        let first = local(&json!({"local":"list","includeWarnings":true}), &root).unwrap();
+        assert_eq!(first["files"][0]["path"], markdown);
+        assert_eq!(first["files"][0]["text"], "# External plan");
+        assert_eq!(first["otherFiles"][0]["path"], supporting);
+        assert!(first["otherFiles"][0].get("text").is_none());
+        assert!(write_artifact(&root, supporting, &Value::Null, "forbidden").is_err());
+        fs::write(root.path.join(supporting), "metric\tupdated value").unwrap();
+        let changed = local(
+            &json!({"local":"list","includeWarnings":true,"knownRevision":first["revision"]}),
+            &root,
+        )
+        .unwrap();
+        assert_ne!(changed["revision"], first["revision"]);
+        assert_ne!(
+            changed["otherFiles"][0]["stamp"],
+            first["otherFiles"][0]["stamp"]
+        );
+        std::os::unix::fs::symlink(
+            root.path.join(markdown),
+            root.path.join(".blueprint/alias.md"),
+        )
+        .unwrap();
+        let warned = local(&json!({"local":"list","includeWarnings":true}), &root).unwrap();
+        assert_eq!(warned["files"].as_array().unwrap().len(), 1);
+        assert_eq!(warned["warnings"][0]["path"], ".blueprint/alias.md");
     }
 
     #[test]

@@ -371,6 +371,10 @@ import Network
         precondition(command.failureDetail == "Tests.swift:10: error: expected output")
         precondition(command.raw.contains("./scripts/build.sh"))
         precondition(BuildActivity("Command · failed\npython3 fixture.py\nExit code: 3").failureDetail == "Exit code: 3")
+        let framedFailure = BuildActivity.commandActivity(command: "printf 'error: example'\n./scripts/test.sh",
+            status: "failed", exitCode: 3, output: "One step failed\nExit code: 3\nerror: actual diagnostic")
+        precondition(BuildActivity(framedFailure).failureDetail == "error: actual diagnostic",
+                     "A recorded diagnostic takes priority over the command text, failure summary and exit status.")
         precondition(BuildActivity("Command · failed\npython3 fixture.py").failureDetail == "No additional error details were provided")
         let verboseFailure = "Command · failed\npython3 fixture.py\nError: " + String(repeating: "x", count: 8_000)
         precondition((BuildActivity(verboseFailure).failureDetail?.count ?? 0) <= 1_201)
@@ -515,11 +519,24 @@ import Network
         precondition(edits.map(\.offset) == [12])
         let checks = BuildActivityFeed.search(history, excludingSummary: "Final summary", query: "Run tests", filter: .checks, allRuns: false)
         precondition(checks.map(\.offset) == [14], "Readable activity titles must be searchable as well as the raw command.")
+        let failedCommands = [
+            "Command · failed\n./scripts/test.sh inspector\nerror: legacy failure",
+            BuildActivity.commandActivity(command: "./scripts/test.sh inspector\nexit 1", status: "failed",
+                                          exitCode: 1, output: "error: framed failure")
+        ]
+        let failedChecks = BuildActivityFeed.search(failedCommands, excludingSummary: nil, query: "Run tests",
+                                                    filter: .failures, allRuns: true)
+        precondition(failedChecks.map(\.offset) == [0, 1], "Search must use the same command titles for legacy and framed failures.")
         let previous = BuildActivityFeed.search(history, excludingSummary: "Final summary", query: "rg fixture", filter: .all, allRuns: true)
         precondition(previous.map(\.offset) == [4])
         precondition(BuildActivityFeed.search(history, excludingSummary: "Final summary", query: "rg fixture", filter: .all, allRuns: false).isEmpty)
         precondition(BuildActivityFeed.search(history, excludingSummary: "Final summary", query: "reasoning", filter: .all, allRuns: true).isEmpty)
         precondition(BuildActivityFeed.search(history, excludingSummary: "Final summary", query: "Final summary", filter: .all, allRuns: true).map(\.offset) == [8])
+        let earlierSummary = ["Earlier summary", "Build requested · revision 2", "Earlier summary referenced"]
+        precondition(BuildActivityFeed.search(earlierSummary, excludingSummary: "Earlier summary",
+                                             query: "Earlier summary", filter: .all, allRuns: false).map(\.offset) == [2])
+        precondition(BuildActivityFeed.search(earlierSummary, excludingSummary: "Earlier summary",
+                                             query: "Earlier summary", filter: .all, allRuns: true).map(\.offset) == [2])
         var specialists: [SpecialistActivity] = []
         let assignment: JSON = ["type": "collabAgentToolCall", "tool": "spawnAgent", "status": "completed",
                                 "receiverThreadIds": ["thread-a"], "prompt": "Review session recovery",
@@ -548,6 +565,9 @@ import Network
         precondition(!feed.evidence.skippedAutomaticRoutines && !feed.evidence.routineOnly)
         feed.refresh(["userMessage: hidden", "Summary"], excludingSummary: "Summary")
         precondition(feed.groups.isEmpty && !BuildActivityFeed.hasVisibleEvents(["userMessage: hidden", "Summary"], excludingSummary: "Summary"))
+        precondition(BuildActivityFeed.hasVisibleEvents(["Summary", "userMessage: hidden", "Summary"], excludingSummary: "Summary"))
+        precondition(BuildActivityFeed.hasVisibleEvents(["Summary", "Visible result"], excludingSummary: "Summary"))
+        precondition(BuildActivityFeed.hasVisibleEvents(["Visible result"], excludingSummary: "Missing summary"))
         precondition(!feed.hasRunBoundary)
         // An expanded inspection run must provide one identifiable lazy layout item per event.
         let inspectionHistory = ["Build requested · revision large"] + (0..<5_000).map { "Command · completed\nrg fixture\($0)" }

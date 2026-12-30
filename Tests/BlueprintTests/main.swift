@@ -159,11 +159,17 @@ func testSuggestedNextSteps() throws {
     let wrongRole = Message(role: "user", text: "User context", developmentTurnID: "turn-one")
     precondition(items[0].recommendationEvidenceTurn == originalReport.developmentTurnID)
     precondition(reviewed[0].recommendationEvidenceTurn == repeatedReport.developmentTurnID)
-    precondition(reviewed[0].recommendationSourceReport(in: [originalReport, wrongRole])?.developmentTurnID != reviewed[0].recommendationEvidenceTurn)
-    precondition(reviewed[0].recommendationSourceReport(in: [originalReport, repeatedReport, wrongRole, adjacentReport])?.id == repeatedReport.id)
-    precondition(reviewed[0].recommendationSourceReport(in: [originalReport, wrongRole, adjacentReport])?.id == originalReport.id)
-    precondition(reviewed[0].recommendationSourceReport(in: [repeatedReport, wrongRole, adjacentReport])?.id == repeatedReport.id)
-    precondition(reviewed[0].recommendationSourceReport(in: [wrongRole, adjacentReport]) == nil)
+    precondition(ImprovementWorkItem.recommendationSourceReports(for: [reviewed[0]], in: [originalReport, wrongRole])[reviewed[0].id]?.developmentTurnID != reviewed[0].recommendationEvidenceTurn)
+    precondition(ImprovementWorkItem.recommendationSourceReports(for: [reviewed[0]], in: [originalReport, repeatedReport, wrongRole, adjacentReport])[reviewed[0].id]?.id == repeatedReport.id)
+    precondition(ImprovementWorkItem.recommendationSourceReports(for: [reviewed[0]], in: [originalReport, wrongRole, adjacentReport])[reviewed[0].id]?.id == originalReport.id)
+    precondition(ImprovementWorkItem.recommendationSourceReports(for: [reviewed[0]], in: [repeatedReport, wrongRole, adjacentReport])[reviewed[0].id]?.id == repeatedReport.id)
+    precondition(ImprovementWorkItem.recommendationSourceReports(for: [reviewed[0]], in: [wrongRole, adjacentReport])[reviewed[0].id] == nil)
+    let newestRepeat = Message(role: "development", text: "Final report", developmentTurnID: "turn-two")
+    let batch = ImprovementWorkItem.recommendationSourceReports(
+        for: reviewed, in: [originalReport, repeatedReport, adjacentReport, newestRepeat]
+    )
+    precondition(batch[reviewed[0].id]?.id == newestRepeat.id)
+    precondition(batch[reviewed[1].id]?.id == originalReport.id)
     var retained = reviewed
     for repeatIndex in 1...12 {
         retained = ImprovementWorkItem.mergeSuggestions(nextReport, turn: "repeat-\(repeatIndex)", into: retained)
@@ -174,19 +180,19 @@ func testSuggestedNextSteps() throws {
     let replay = "Blueprint next step: routine high | Review keyboard focus | Earlier partial evidence | Verify focus."
     retained = ImprovementWorkItem.mergeSuggestions(replay, turn: "turn-two", into: retained)
     precondition(retained[0].suggestion?.reason == "Reproduced again")
-    precondition(retained[0].recommendationSourceReport(in: [originalReport, repeatedReport])?.id == repeatedReport.id)
+    precondition(ImprovementWorkItem.recommendationSourceReports(for: [retained[0]], in: [originalReport, repeatedReport])[retained[0].id]?.id == repeatedReport.id)
     // Older records may already have lost the evidence turn from their bounded history.
     retained[0].suggestion?.sourceTurns.removeAll { $0 == "turn-two" }
     retained = ImprovementWorkItem.mergeSuggestions(replay, turn: "turn-two", into: retained)
     precondition(retained[0].suggestion?.reason == "Reproduced again")
     let repeatedUnchanged = ImprovementWorkItem.mergeSuggestions(report, turn: "turn-two", into: items)
-    precondition(repeatedUnchanged[0].recommendationSourceReport(in: [originalReport, repeatedReport])?.id == originalReport.id)
+    precondition(ImprovementWorkItem.recommendationSourceReports(for: [repeatedUnchanged[0]], in: [originalReport, repeatedReport])[repeatedUnchanged[0].id]?.id == originalReport.id)
     let repeatedAfterReview = ImprovementWorkItem.mergeSuggestions(nextReport, turn: "turn-two", into: [items[0]].map {
         var item = $0
         item.status = .pending
         return item
     })
-    precondition(repeatedAfterReview[0].recommendationSourceReport(in: [originalReport, repeatedReport])?.id == originalReport.id)
+    precondition(ImprovementWorkItem.recommendationSourceReports(for: [repeatedAfterReview[0]], in: [originalReport, repeatedReport])[repeatedAfterReview[0].id]?.id == originalReport.id)
     precondition(!reviewed[1].isRoutineEligible)
     reviewed[1].userNotes = "Preserve workbook compatibility."
     reviewed[1].detail = "Latest fixture outcome."
@@ -501,6 +507,97 @@ func testPlanningContextAndLinks() throws {
     precondition(PlannerContext.catalog(Array(workbook.dropFirst())).contains("No workbook index observed"))
     precondition(PlannerContext.developmentRouting(workbook, topic: topic).contains("Consult .blueprint/index.md first"))
     precondition(!PlannerContext.developmentRouting(workbook, topic: topic).contains("Layout café"))
+    let unindexed = Artifact(path: ".blueprint/audits/December review.md", text: "# Audit\nOutstanding work", hash: "audit")
+    let allDocuments = workbook + (0..<120).map { number in
+        Artifact(path: ".blueprint/plans/\(number)-long-filename-for-catalogue.md", text: "# Plan", hash: "plan-\(number)")
+    } + [unindexed]
+    precondition(WorkbookCoverage.instruction(allDocuments).contains("December review.md"))
+    precondition(WorkbookCoverage.instruction(allDocuments).contains("\(allDocuments.count) Markdown documents"))
+    precondition(!WorkbookCoverage.instruction(allDocuments).contains("Outstanding work"))
+    var coverage = WorkbookCoverage(artifacts: workbook + [unindexed], revision: "submitted")
+    coverage.turnID = "fixture-turn"
+    let coverageReport = """
+    Blueprint workbook: {"path":".blueprint/index.md","status":"reference","detail":"Reviewed the workbook map."}
+    Blueprint workbook: {"path":".blueprint/audits/December review.md","status":"remaining","detail":"The second task still needs implementation."}
+    Blueprint workbook: {"path":".blueprint/design.md","status":"verified","detail":"Checked layout."}
+    Blueprint workbook: {"path":".blueprint/design.md","status":"remaining","detail":"Conflicting declaration."}
+    Blueprint workbook: {"path":".blueprint/other-project.md","status":"verified","detail":"Unsubmitted path."}
+    Blueprint task result: incomplete
+    """
+    coverage.record(turn: "unrelated-turn", state: "completed", summary: coverageReport, evidenceAvailable: true)
+    precondition(coverage.reportedCount == 0)
+    coverage.record(turn: "fixture-turn", state: "completed", summary: coverageReport, evidenceAvailable: true)
+    precondition(coverage.reportedCount == 2 && coverage.outstandingCount == coverage.entries.count - 1)
+    precondition(coverage.entries.first(where: { $0.path == unindexed.path })?.status == .remaining)
+    precondition(coverage.entries.first(where: { $0.path == ".blueprint/design.md" })?.status == nil)
+    coverage.record(turn: "fixture-turn", state: "completed", summary: "", evidenceAvailable: false)
+    precondition(coverage.reportedCount == 2)
+    precondition(coverage.changedPaths(in: workbook) == [unindexed.path])
+    let renderedCoverage = WorkbookStatusDocument.render(coverage)
+    precondition(WorkbookStatusDocument.isManaged(renderedCoverage) && !WorkbookStatusDocument.isManaged(renderedCoverage + "User edit"))
+    precondition(renderedCoverage.contains("Outstanding work and review") && renderedCoverage.contains("December review.md"))
+    var coverageProject = Project(name: "Coverage fixture", root: "/fixture")
+    coverageProject.pendingWorkbookCoverage = WorkbookCoverage(artifacts: workbook, revision: "pending")
+    coverageProject.buildSubmissionPending = true
+    coverageProject.confirmBuildTurn("confirmed")
+    precondition(coverageProject.workbookCoverage?.turnID == "confirmed" && coverageProject.pendingWorkbookCoverage == nil)
+    let restoredCoverageProject = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(coverageProject))
+    precondition(restoredCoverageProject.workbookCoverage == coverageProject.workbookCoverage)
+    let largeReviewDocument = Artifact(path: ".blueprint/plans/audit.md", text: String(repeating: "é", count: 50001), hash: "audit")
+    var reviewSession = WorkbookReviewSession(artifacts: [workbook[0], largeReviewDocument], revision: "review")
+    precondition((try? reviewSession.inventory(offset: 0, limit: 1))?.contains("Next offset: 1") == true)
+    _ = try reviewSession.inventory(offset: 1, limit: 1)
+    do {
+        try reviewSession.submit(summary: "Premature", issues: [])
+        preconditionFailure("An unread workbook must not produce a review")
+    } catch { }
+    _ = try reviewSession.read(path: workbook[0].path, offset: 0, limit: 50000)
+    _ = try reviewSession.read(path: largeReviewDocument.path, offset: 50000, limit: 1)
+    do {
+        _ = try reviewSession.stage(path: largeReviewDocument.path, text: nil, reason: "Unread sections")
+        preconditionFailure("A gap in document coverage must prevent removal")
+    } catch { }
+    _ = try reviewSession.read(path: largeReviewDocument.path, offset: 0, limit: 50000)
+    do {
+        _ = try reviewSession.stage(path: ".blueprint/../source.md", text: "Forbidden", reason: "Invalid")
+        preconditionFailure("Traversal must be rejected")
+    } catch { }
+    _ = try reviewSession.stage(path: largeReviewDocument.path, text: nil, reason: "Completed plan; preserved elsewhere")
+    _ = try reviewSession.stage(path: workbook[0].path, text: "# Updated workbook", reason: "Consolidate evidence")
+    try reviewSession.submit(summary: "Reviewed", issues: ["Native verification remains"])
+    precondition(reviewSession.proposal?.changes.map(\.action) == ["Update", "Remove"])
+    precondition(reviewSession.proposal?.matches([largeReviewDocument, workbook[0]]) == true)
+    precondition(reviewSession.proposal?.matches([workbook[0]]) == false)
+    let linkedIndex = Artifact(path: ".blueprint/index.md", text: "[Audit](plans/audit.md#work)\n`[sample](plans/absent.md)`", hash: "linked")
+    var linkedReview = WorkbookReviewSession(artifacts: [linkedIndex, largeReviewDocument], revision: "linked")
+    _ = try linkedReview.inventory(offset: 0, limit: 50)
+    _ = try linkedReview.read(path: linkedIndex.path, offset: 0, limit: 50000)
+    _ = try linkedReview.read(path: largeReviewDocument.path, offset: 0, limit: 50000)
+    _ = try linkedReview.read(path: largeReviewDocument.path, offset: 50000, limit: 50000)
+    _ = try linkedReview.stage(path: largeReviewDocument.path, text: nil, reason: "Consolidated")
+    do {
+        try linkedReview.submit(summary: "Would break the index", issues: [])
+        preconditionFailure("Retiring a referenced plan must not break its live links")
+    } catch { }
+    _ = try linkedReview.stage(path: linkedIndex.path, text: "# Workbook\nCompleted plan evidence incorporated.", reason: "Update retired link")
+    try linkedReview.submit(summary: "Consolidated", issues: [])
+    precondition(linkedReview.proposal?.changes.count == 2)
+    precondition(WorkbookLinkAudit.targets(in: "[Audit](../December%20review.MARKDOWN#work)", from: ".blueprint/plans/index.md") == [".blueprint/December review.MARKDOWN"])
+    let headingDoc = Artifact(path: ".blueprint/audit.md", text: "# Work\n\n# Evidence", hash: "heading")
+    let headingIndex = Artifact(path: ".blueprint/index.md", text: "[Work](audit.md#work)", hash: "heading-index")
+    let renamedHeading = WorkbookReviewProposal.Change(path: headingDoc.path, expectedHash: headingDoc.hash, text: "# Renamed work", reason: "Restructure")
+    let auditFindings = WorkbookLinkAudit.inspect(artifacts: [headingDoc, headingIndex], supportingFiles: [], changes: [renamedHeading])
+    precondition(auditFindings.introduced == [".blueprint/index.md → .blueprint/audit.md#work"])
+    let historyBatch = UUID()
+    let historyRecords = [ArtifactChange(before: first, afterHash: "first-after"),
+                          ArtifactChange(before: second, afterHash: "second-after"),
+                          ArtifactChange(before: workbook[0], afterHash: "index-after", workbookBatchID: historyBatch),
+                          ArtifactChange(before: workbook[1], afterHash: "state-after", workbookBatchID: historyBatch)]
+    let historyReview = ArtifactHistoryRetentionReview.prepare(projectID: coverageProject.id, history: historyRecords, keepLatest: 1)
+    precondition(historyReview.keptCount == 2 && historyReview.removeIDs == historyRecords.prefix(2).map(\.id))
+    precondition(historyReview.payloadBytes == first.text.utf8.count + second.text.utf8.count)
+    precondition(historyReview.matches(projectID: coverageProject.id, history: historyRecords))
+    precondition(!historyReview.matches(projectID: coverageProject.id, history: Array(historyRecords.dropFirst())))
     let oldChat = [Message(role: "user", text: String(repeating: "Earlier discussion café. ", count: 4000))]
     var benchmarkProject = Project(name: "Workbook fixture", root: "/fixture")
     benchmarkProject.buildSummary = String(repeating: "Verified outcome ✅. ", count: 1000)
@@ -1502,7 +1599,7 @@ func testIdeaStudioPromotion() throws {
     importState.setImportSuperseded(0, superseded: true)
     precondition(importState.importsAwaitingReview.isEmpty && importState.supersededImports == [0] && importState.importedPrompts == [original])
     precondition(IdeaCreationIntent.suggestedFolder("Weather App") == "WeatherApp")
-    var coverage = IdeaImportCoverage(total: 100, initial: 20)
+    var coverage = DocumentReadCoverage(total: 100, initial: 20)
     coverage.include(offset: 80, length: 20)
     precondition(coverage.nextOffset == 20)
     coverage.include(offset: 20, length: 60)

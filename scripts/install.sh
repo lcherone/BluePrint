@@ -45,14 +45,11 @@ fi
 # Use the build's publication lock to take a stable copy of the signed output.
 staging="$(mktemp -d "$parent/.blueprint-install.XXXXXX")"
 app="$staging/Blueprint.app"
-previous="$staging/previous.app"
-installed=false
+publisher="$staging/blueprint-build-install"
+preserve_staging=false
 cleanup() {
-    if [[ "$installed" != true && -d "$previous" && ! -e "$destination" ]]; then
-        mv "$previous" "$destination" || echo "Recovery bundle retained at $previous" >&2
-    fi
-    if [[ -d "$previous" ]]; then
-        echo "Previous application retained at $previous"
+    if [[ "$preserve_staging" == true && -d "$app" ]]; then
+        echo "Recovery bundle retained at $app"
     else
         rm -rf -- "$staging"
     fi
@@ -70,10 +67,13 @@ identifier="$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")
 lipo "$app/Contents/MacOS/Blueprint" -verify_arch "$(uname -m)"
 lipo "$app/Contents/Resources/blueprint-engine" -verify_arch "$(uname -m)"
 
+publication=new
 if [[ -d "$destination" ]]; then
     existing_id="$(plutil -extract CFBundleIdentifier raw "$destination/Contents/Info.plist")"
     [[ "$existing_id" == "$identifier" ]] || { echo 'The destination belongs to another application.' >&2; exit 1; }
+    publication=replace
 fi
+cp "$app/Contents/Resources/blueprint-build-install" "$publisher"
 
 # Match the executable vnode rather than a process's potentially aliased argv path.
 require_idle_bundle() {
@@ -98,19 +98,23 @@ require_idle_bundle() {
 require_idle_bundle "$destination"
 require_idle_bundle "$source_app"
 
-if [[ -d "$destination" ]]; then mv "$destination" "$previous"; fi
-mv "$app" "$destination"
+preserve_staging=true
+"$publisher" --publish-bundle "$publication" "$app" "$destination"
 if ! codesign --verify --deep --strict "$destination"; then
-    mv "$destination" "$app"
+    if [[ "$publication" == replace ]]; then
+        "$publisher" --publish-bundle replace "$app" "$destination"
+    else
+        "$publisher" --publish-bundle new "$destination" "$app"
+    fi
+    preserve_staging=false
     exit 1
 fi
-installed=true
 
-if [[ -d "$previous" ]]; then
-    # Keep a rollback copy beyond the installation transaction.
-    if backup="$(mktemp -d "${TMPDIR:-/tmp}/blueprint-previous.XXXXXX")" && mv "$previous" "$backup/Blueprint.app"; then
-        echo "Previous application retained at $backup/Blueprint.app"
-    fi
+if [[ "$publication" == replace ]]; then
+    # Keep rollback on the same volume so interruption cannot split the copy.
+    rm -f -- "$publisher"
+    echo "Previous application retained at $app"
+    trap - EXIT
 fi
 version="$(plutil -extract CFBundleShortVersionString raw "$destination/Contents/Info.plist")"
 echo "Installed Blueprint $version at $destination"
