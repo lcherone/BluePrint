@@ -1030,7 +1030,9 @@ import Synchronization
         let unproductiveEvents = activity(workspace.project, since: eventOffset)
         precondition(unproductiveEvents.filter { $0.hasPrefix("Improvement started") }.count == 3)
         precondition(unproductiveEvents.filter { $0.hasPrefix("Improvement evidence") }.count == 3)
-        precondition(unproductiveEvents.contains(where: { $0.hasPrefix("Command · failed") && $0.contains("exited with code 7") }))
+        precondition(unproductiveEvents.contains(where: {
+            BuildActivity.recordedCommand(in: $0) != nil && BuildActivity.isFailure($0) && $0.contains("exited with code 7")
+        }))
         precondition(workspace.project?.improvementTiming?.contains("minimum unmet") == true)
         precondition(workspace.project?.improvementSequenceStatus == "Paused")
         try FileManager.default.removeItem(at: deny)

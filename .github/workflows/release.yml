@@ -37,8 +37,6 @@ jobs:
           rustc --version
           cargo --version
           python3 --version
-      - name: Run regression suite
-        run: ./scripts/test.sh
       - name: Build application
         run: ./scripts/build.sh
       - name: Package disk image
@@ -51,6 +49,8 @@ jobs:
           retention-days: 7
           compression-level: 0
           overwrite: true
+      - name: Run regression suite
+        run: ./scripts/test.sh
 
   publish:
     name: Publish GitHub release

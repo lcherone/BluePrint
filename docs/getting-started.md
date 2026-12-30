@@ -314,11 +314,11 @@ The [release workflow](../.github/workflows/release.yml) runs only when a versio
 Set the application version and build number in `scripts/build.sh`, commit the release source, and push a matching version tag, for example:
 
 ```sh
-git tag -a v0.5.7 -m "Blueprint 0.5.7"
-git push origin v0.5.7
+git tag -a v0.5.9 -m "Blueprint 0.5.9"
+git push origin v0.5.9
 ```
 
-The [disk image script](../scripts/package-dmg.sh) can also package a verified native `dist/Blueprint.app` locally using `./scripts/package-dmg.sh v0.5.7 dist`. It checks the tag against the bundled application version.
+The [disk image script](../scripts/package-dmg.sh) can also package a verified native `dist/Blueprint.app` locally using `./scripts/package-dmg.sh v0.5.9 dist`. It checks the tag against the bundled application version.
 
 Apple Developer signing and notarization remain available via the [optional notarization script](../scripts/notarize.sh).
 
