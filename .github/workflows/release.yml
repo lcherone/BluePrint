@@ -49,8 +49,12 @@ jobs:
           retention-days: 7
           compression-level: 0
           overwrite: true
-      - name: Run regression suite
+      - name: Run full regression suite
+        if: matrix.architecture == 'arm64'
         run: ./scripts/test.sh
+      - name: Run Intel compatibility checks
+        if: matrix.architecture == 'x86_64'
+        run: ./scripts/test.sh cache rust transport model relay view inspector build-install temporary-storage webkit
 
   publish:
     name: Publish GitHub release

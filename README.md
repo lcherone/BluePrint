@@ -145,6 +145,8 @@ Blueprint starts with private ideas and grows them into real local project folde
 
 **Requirements:** macOS 15 or later, a compatible local Codex installation, and an eligible ChatGPT account. Visual Studio Code is optional. The downloads use ad-hoc signing. If macOS blocks the first launch, review the download and choose **Open Anyway** under System Settings → Privacy & Security if you trust it. See the [installation guide](docs/getting-started.md#install-from-github).
 
+Version tags trigger the [release workflow](.github/workflows/release.yml). Downloads are published after the full regression suite on Apple silicon and native build, packaging and compatibility checks on Intel succeed.
+
 To build from source, install Swift 6, Apple development tools, and Rust and Cargo, then run these commands in the source directory.
 
 ```sh
