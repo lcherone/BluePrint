@@ -84,6 +84,7 @@ struct Message: Codable, Identifiable {
     var developmentTurnID: String?
     /// Actual recorded result, independent of the requested scope; absent in older records.
     var developmentOutcome: String?
+    var developmentActivityWarning: Bool?
     var developmentProgress: DevelopmentProgress?
 
     /// Keep long development details behind the full-message action in conversation.
@@ -110,6 +111,7 @@ struct DevelopmentReportPresentation {
     let state: String
     let outcome: DevelopmentTaskOutcome?
     let narrative: String
+    let activityWarning: Bool
 
     /// Recognize only the generated header in a bounded preview of the same saved report.
     init?(message: Message, preview: String) {
@@ -129,6 +131,7 @@ struct DevelopmentReportPresentation {
             .first { fields.count == 2 && $0.label == fields[1] }
         guard fields.count == 1 || outcome != nil else { return nil }
         narrative = String(preview[boundary.upperBound...])
+        activityWarning = message.developmentActivityWarning == true
     }
 }
 
@@ -249,10 +252,17 @@ struct ImprovementWorkItem: Codable, Identifiable, Equatable {
     /// Maximum length of a saved follow-up after trimming surrounding whitespace.
     static let followUpNoteLimit = 4_000
 
-    /// Return the exact text to save, or nil when the trimmed note exceeds the limit.
-    static func validatedFollowUpNote(_ text: String) -> String? {
+    /// Count the trimmed draft and return the exact text to save when it fits.
+    static func validateFollowUpNote(_ text: String) -> (characterCount: Int, textToSave: String?) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.count <= followUpNoteLimit ? trimmed : nil
+        let characterCount = trimmed.count
+        return (characterCount, characterCount <= followUpNoteLimit ? trimmed : nil)
+    }
+
+    /// Open saved history directly when there are no suggested findings to review.
+    static func initialRecommendationFilter(_ items: [Self]) -> String {
+        let recommendations = items.filter { $0.suggestion != nil }
+        return recommendations.isEmpty || recommendations.contains { $0.status == .suggested } ? "Suggested" : "All"
     }
 
     /// Closed recommendations retain readable priority without an editable control.
@@ -263,10 +273,13 @@ struct ImprovementWorkItem: Codable, Identifiable, Equatable {
         count == 0 ? "Review next steps" : "Review \(recommendationCountLabel(count))"
     }
 
+    /// The development turn that supplied the recommendation's displayed evidence.
+    var recommendationEvidenceTurn: String? { suggestion?.evidenceTurn ?? suggestion?.sourceTurns.first }
+
     /// Find the report behind the displayed evidence, retaining useful history if that report was removed.
     func recommendationSourceReport(in messages: [Message]) -> Message? {
         guard let suggestion, let firstTurn = suggestion.sourceTurns.first else { return nil }
-        let evidenceTurn = suggestion.evidenceTurn ?? firstTurn
+        let evidenceTurn = recommendationEvidenceTurn
         var originalReport: Message?
         var latestReport: Message?
         for message in messages.reversed() where message.role == "development" {
@@ -482,13 +495,11 @@ struct ImprovementWorkItem: Codable, Identifiable, Equatable {
                 guard var suggestion = items[index].suggestion else { continue }
                 if record.scope == .review { suggestion.scope = .review }
                 // A later message in the same turn may identify a need for review. Never downgrade it.
-                if suggestion.sourceTurns.contains(turn) {
+                if suggestion.sourceTurns.contains(turn) || suggestion.evidenceTurn == turn {
                     items[index].suggestion = suggestion
                     continue
                 }
                 suggestion.sourceTurns.append(turn)
-                // Keep the original source plus recent provenance instead of growing without bound.
-                if suggestion.sourceTurns.count > 10 { suggestion.sourceTurns.remove(at: 1) }
                 if items[index].status == .suggested || items[index].status == .dismissed {
                     if suggestion.reason != record.reason || suggestion.proposedAction != record.action {
                         suggestion.evidenceTurn = turn
@@ -497,6 +508,11 @@ struct ImprovementWorkItem: Codable, Identifiable, Equatable {
                     suggestion.proposedAction = record.action
                     items[index].detail = record.action
                     if items[index].prioritySetByUser != true, !items[index].userPriority { items[index].priority = record.priority }
+                }
+                // Retain the original report and the source behind the displayed evidence.
+                while suggestion.sourceTurns.count > 10,
+                      let oldestRepeat = suggestion.sourceTurns.dropFirst().firstIndex(where: { $0 != suggestion.evidenceTurn }) {
+                    suggestion.sourceTurns.remove(at: oldestRepeat)
                 }
                 items[index].suggestion = suggestion
             } else {
@@ -1006,6 +1022,9 @@ struct QueuedDevelopmentTask: Codable, Identifiable, Equatable {
     var buildInstallApproval: BuildInstallApproval?
     var needsReview: Bool { reviewReason != nil }
 
+    /// General builds follow approved scoped tasks and use the specification at execution time.
+    var isSpecificationBuild: Bool { brief == nil }
+
     /// Show a readable task name without exposing its full instructions in a list row.
     var title: String { Self.title(for: brief, preferred: shortTitle) }
 
@@ -1051,6 +1070,11 @@ struct Project: Codable, Identifiable {
     var buildSummary: String?
     /// Last observed reason for the current development sequence ending unsuccessfully.
     var buildEndReason: String?
+    var buildActivityWarning: Bool?
+    var lastBuildFailureTurnID: String?
+
+    static let activityWarningStatus = "Completed with warnings"
+    static let activityWarningDetail = "Recorded activity includes failures. Review the failed activity and agent report to confirm delivery."
     var developmentTaskRun: DevelopmentTaskRun?
     var historyNote: String?
     var newProject: Bool?
@@ -1100,9 +1124,18 @@ struct Project: Codable, Identifiable {
         Set((developmentQueue ?? []).compactMap(\.workItemID))
     }
 
+    /// Keep approved scoped tasks ahead of general builds without moving a pending submission.
+    mutating func prioritizeScopedDevelopmentTasks() {
+        guard let tasks = developmentQueue else { return }
+        let boundary = tasks.lastIndex(where: { $0.dispatching == true }).map { $0 + 1 } ?? 0
+        let waiting = tasks.dropFirst(boundary)
+        developmentQueue = Array(tasks.prefix(boundary)) + waiting.filter { !$0.isSpecificationBuild } + waiting.filter(\.isSpecificationBuild)
+    }
+
     /// Keep confirmed queue submissions atomic with their acknowledged server turn.
     mutating func removeConfirmedQueuedTask(_ id: UUID) {
         developmentQueue?.removeAll { $0.id == id }
+        prioritizeScopedDevelopmentTasks()
         if developmentQueue?.isEmpty == true {
             developmentQueuePaused = nil
             developmentQueueNotice = nil
@@ -1114,11 +1147,16 @@ struct Project: Codable, Identifiable {
         guard let offset = developmentQueue?.firstIndex(where: { $0.id == id }) else { return }
         developmentQueue?[offset].dispatching = false
         developmentQueue?[offset].submissionStarted = nil
+        prioritizeScopedDevelopmentTasks()
     }
 
     /// Restore the queue paused, distinguishing known preflight from uncertain submission.
     mutating func restoreDevelopmentQueue() {
         for i in developmentQueue?.indices ?? (0..<0) {
+            if let reason = developmentQueue?[i].reviewReason,
+               ["Specification changed since this task was approved.", "Specification changed while preparing the queued task."].contains(reason) {
+                developmentQueue?[i].reviewReason = nil
+            }
             guard let task = developmentQueue?[i], let brief = task.brief else { continue }
             let previousSuffix = "\n\nOriginal user request:\n" + task.originalRequest
             if brief.hasSuffix(previousSuffix), brief.count > previousSuffix.count {
@@ -1133,6 +1171,7 @@ struct Project: Codable, Identifiable {
                 releaseQueuedPreparation(task.id)
             }
         }
+        prioritizeScopedDevelopmentTasks()
         if !(developmentQueue ?? []).isEmpty {
             developmentQueuePaused = true
             developmentQueueNotice = "Review the waiting tasks before resuming after reopening."
@@ -1175,7 +1214,12 @@ struct Project: Codable, Identifiable {
 
     /// Display delivery separately from the saved server/sequence lifecycle state.
     var developmentDisplayStatus: String {
-        if buildStatus == "Completed" { return taskOutcome?.label ?? "Sequence finished" }
+        if buildStatus == "Completed" {
+            if buildActivityWarning == true, taskOutcome == nil || taskOutcome == .complete {
+                return Self.activityWarningStatus
+            }
+            return taskOutcome?.label ?? "Sequence finished"
+        }
         if buildStatus == "Paused", let outcome = taskOutcome, outcome != .complete { return outcome.label }
         return buildStatus
     }
@@ -1277,7 +1321,7 @@ struct Project: Codable, Identifiable {
     }
 
     /// Save or reconcile a development result once per server turn, while preserving any pending chat request.
-    mutating func recordDevelopmentUpdate(turnID: String, title: String, state: String, summary: String, scope: String? = nil, historyRecovered: Bool = true, taskOutcome: DevelopmentTaskOutcome? = nil, progress: DevelopmentProgress? = nil, endReason: String? = nil) {
+    mutating func recordDevelopmentUpdate(turnID: String, title: String, state: String, summary: String, scope: String? = nil, historyRecovered: Bool = true, taskOutcome: DevelopmentTaskOutcome? = nil, progress: DevelopmentProgress? = nil, endReason: String? = nil, activityWarning: Bool = false) {
         let description = Self.readableDevelopmentReport(summary)
         let suggestions = (improvementWorkItems ?? []).filter { $0.suggestion?.sourceTurns.first == turnID }.prefix(3)
         let nextSteps = suggestions.isEmpty ? "" : "\n\n**Suggested next steps**\n" + suggestions.map { "- \($0.title)" }.joined(separator: "\n")
@@ -1293,9 +1337,11 @@ struct Project: Codable, Identifiable {
         let diagnostic = endReason.map { "\n\nDevelopment end reason: " + $0 } ?? ""
         let outcome = "**\(title)** · \(status)\n\n" + report + availability + diagnostic + nextSteps
         var update = Message(role: "development", text: outcome + requested, developmentTurnID: turnID, developmentOutcome: outcome)
+        if activityWarning { update.developmentActivityWarning = true }
         if let progress, progress.hasContent { update.id = progress.id; update.developmentProgress = progress }
         if let index = messages.lastIndex(where: { $0.developmentTurnID == turnID }) {
             if let progress, progress.hasContent { messages[index].developmentProgress = progress }
+            if activityWarning { messages[index].developmentActivityWarning = true }
             // Recovery can supply a previously missing report; preserve the original timestamp and title.
             if taskOutcome != nil, let existing = messages[index].developmentOutcome,
                let titleEnd = existing.range(of: "** · "), messages[index].text.hasPrefix(existing) {
@@ -1315,6 +1361,7 @@ struct Project: Codable, Identifiable {
            messages[last].developmentTurnID == nil, messages[last].text.contains(report) {
             messages[last].developmentTurnID = turnID
             messages[last].developmentOutcome = outcome
+            if activityWarning { messages[last].developmentActivityWarning = true }
             return
         }
         if messages.last?.status == "pending" { messages.insert(update, at: messages.count - 1) }
@@ -1510,18 +1557,186 @@ enum VerificationCommandKind {
         }
     }
 
-    /// Classify a conservative known executable and subcommand, including the ordinary shell wrapper.
+    /// Classify known executable positions independently of the recorded exit status.
     static func recognize(_ command: String) -> Self? {
-        let shells = ["/bin/zsh -lc ", "/bin/bash -lc ", "/bin/sh -c "]
-        let body = shells.first(where: { command.hasPrefix($0) }).map { String(command.dropFirst($0.count)) } ?? command
-        let tokens = body.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")).split(whereSeparator: \.isWhitespace).map(String.init)
-        guard let executable = tokens.first.map({ ($0.trimmingCharacters(in: CharacterSet(charactersIn: ";")) as NSString).lastPathComponent }) else { return nil }
-        let arguments = Array(tokens.dropFirst())
+        classify(command)?.kind
+    }
+
+    /// Require a completed record whose exit status covers every recognized check.
+    static func confirmed(_ command: String, exitCode: Int?) -> Bool {
+        exitCode == 0 && classify(command)?.attributable == true
+    }
+
+    /// Read an explicit integer exit code from the server item.
+    static func reportedExitCode(_ item: JSON) -> Int? {
+        guard AccountAccess.reportedBoolean(item["exitCode"]) == nil else { return nil }
+        return item["exitCode"] as? Int
+    }
+
+    private enum Token: Equatable {
+        case word(String, assignment: Bool)
+        case separator(String)
+    }
+
+    /// Read a bounded subset of shell syntax, keeping quoted arguments separate from operators.
+    private static func tokenize(_ command: String) -> [Token]? {
+        guard command.utf8.count <= 6_000 else { return nil }
+        var tokens: [Token] = []
+        var word = ""
+        var started = false
+        var literal = true
+        var assignment = false
+        var adjacentOperator: Character?
+        var quote: Character?
+        var escaped = false
+        var comment = false
+        func finishWord() {
+            guard started else { return }
+            tokens.append(.word(word, assignment: assignment))
+            word = ""
+            started = false
+            literal = true
+            assignment = false
+        }
+        for character in command {
+            let previousOperator = adjacentOperator
+            adjacentOperator = nil
+            if comment {
+                guard character == "\n" else { continue }
+                comment = false
+            }
+            if escaped {
+                guard !character.isNewline else { return nil }
+                word.append(character)
+                escaped = false
+            } else if character == "\\" && quote != "'" {
+                if quote == "\"" { return nil }
+                started = true
+                literal = false
+                escaped = true
+            } else if let delimiter = quote {
+                if character == delimiter { quote = nil }
+                else if delimiter == "\"" && (character == "$" || character == "`") { return nil }
+                else { word.append(character) }
+            } else if character == "'" || character == "\"" {
+                started = true
+                literal = false
+                quote = character
+            } else if character == "#" && !started {
+                comment = true
+            } else if character == " " || character == "\t" {
+                finishWord()
+            } else if [";", "&", "|", "\n"].contains(character) {
+                finishWord()
+                // Only adjacent operator characters form a compound shell operator.
+                if previousOperator == character && (character == "&" || character == "|") {
+                    tokens.removeLast()
+                    tokens.append(.separator(String(repeating: String(character), count: 2)))
+                } else {
+                    tokens.append(.separator(String(character)))
+                    adjacentOperator = character
+                }
+            } else {
+                guard !character.isWhitespace, (character.asciiValue ?? 32) >= 32,
+                      !"$`<>(){}*?[]!~".contains(character) else { return nil }
+                if character == "=", literal, !word.contains("=") {
+                    assignment = isAssignment(word + "=")
+                }
+                started = true
+                word.append(character)
+            }
+        }
+        guard quote == nil, !escaped else { return nil }
+        finishWord()
+        return tokens
+    }
+
+    /// Recognize checks in simple lists and attribute zero only to required execution paths.
+    private static func classify(_ command: String, depth: Int = 0) -> (kind: Self, attributable: Bool)? {
+        guard depth < 4, let tokens = tokenize(command) else { return nil }
+        var segments: [([Token], String)] = []
+        var words: [Token] = []
+        var separator = ""
+        for token in tokens {
+            switch token {
+            case .word:
+                words.append(token)
+            case .separator(let operation):
+                if !words.isEmpty {
+                    segments.append((words, separator))
+                    words = []
+                    separator = operation
+                } else {
+                    separator = separator.isEmpty ? operation : separator + " " + operation
+                }
+            }
+        }
+        if !words.isEmpty { segments.append((words, separator)) }
+        var kinds: [Self] = []
+        var attributable = words.isEmpty ? separator.isEmpty || separator == ";" || separator == "\n" : true
+        // A preceding export may use a sequential separator. Other setup must succeed first.
+        var previousExport = false
+        var onlyExports = true
+        for (index, segment) in segments.enumerated() {
+            let (tokens, preceding) = segment
+            if index == 0 {
+                attributable = attributable && preceding.isEmpty
+            } else if preceding != "&&" && !(onlyExports && previousExport && (preceding == ";" || preceding == "\n")) {
+                attributable = false
+            }
+            var arguments = tokens.compactMap { token -> String? in
+                if case .word(let word, _) = token { return word }
+                return nil
+            }
+            let assignments = tokens.prefix { token in
+                if case .word(_, let assignment) = token { return assignment }
+                return false
+            }.count
+            arguments.removeFirst(assignments)
+            previousExport = arguments.first == "export" && arguments.count > 1
+                && arguments.dropFirst().allSatisfy(isAssignment)
+            onlyExports = onlyExports && previousExport
+            let safeDirectory = arguments.first == "cd" && arguments.count == 2
+                && !arguments[1].isEmpty && !arguments[1].hasPrefix("-")
+                && index + 1 < segments.count && segments[index + 1].1 == "&&"
+            if previousExport || safeDirectory {
+                attributable = attributable && index + 1 < segments.count && assignments == 0
+                continue
+            }
+            guard let first = arguments.first else {
+                attributable = false
+                continue
+            }
+            let executable = (first as NSString).lastPathComponent
+            let operands = Array(arguments.dropFirst())
+            if ["sh", "bash", "zsh"].contains(executable), operands.count == 2,
+               ["-c", "-lc"].contains(operands[0]), let nested = classify(operands[1], depth: depth + 1) {
+                kinds.append(nested.kind)
+                attributable = attributable && nested.attributable
+            } else if let kind = classifyExecutable(executable, arguments: operands) {
+                kinds.append(kind)
+            } else {
+                attributable = false
+            }
+        }
+        guard let kind = kinds.first else { return nil }
+        if kinds == [.html, .scriptSyntax] { return (.htmlAndScript, attributable) }
+        return (kinds.count == 1 ? kind : .checks, attributable)
+    }
+
+    /// Match portable shell assignment names and literal values.
+    private static func isAssignment(_ word: String) -> Bool {
+        guard let equals = word.firstIndex(of: "=") else { return false }
+        return word[..<equals].range(of: #"^[A-Za-z_][A-Za-z_0-9]*$"#, options: .regularExpression) != nil
+    }
+
+    /// Match supported verification tools and their action arguments.
+    private static func classifyExecutable(_ executable: String, arguments: [String]) -> Self? {
         let subcommand = arguments.first ?? ""
         if arguments.contains(where: { ["--help", "--version", "-h", "-V"].contains($0) }) ||
             (executable == "tidy" && arguments.contains("-v")) || (executable == "xcodebuild" && arguments.contains("-version")) { return nil }
         switch executable {
-        case "test.sh": return command.contains("&&") ? .checks : .tests
+        case "test.sh": return .tests
         case "pytest": return .tests
         case "build.sh": return .build
         case "cargo", "swift":
@@ -1538,11 +1753,18 @@ enum VerificationCommandKind {
             if arguments.contains("test") { return .tests }
             if arguments.contains("analyze") { return .checks }
             if arguments.contains("build") { return .build }
-        case "codesign" where arguments.contains("--verify"): return .signature
-        case "node" where arguments.contains("--check"): return .scriptSyntax
-        case "tidy": return command.contains("node --check") ? .htmlAndScript : .html
+        case "codesign" where arguments.prefix(while: { $0.hasPrefix("-") && $0 != "--" }).contains("--verify"): return .signature
+        case "node" where ["--check", "-c"].contains(subcommand): return .scriptSyntax
+        case "tidy": return .html
+        case "git" where subcommand == "diff":
+            let options = arguments.dropFirst().prefix { $0 != "--" }
+            if options.contains("--check"), options.allSatisfy({ ["--check", "--cached", "--staged"].contains($0) }) {
+                return .checks
+            }
         case "python", "python3":
-            if subcommand == "-m", arguments.dropFirst().first.map({ ["unittest", "pytest"].contains($0) }) == true { return .tests }
+            let target = arguments.drop(while: { ["-I", "-B", "-E", "-s", "-S", "-u", "-O", "-OO", "-P", "-q"].contains($0) })
+            let subcommand = target.first ?? ""
+            if subcommand == "-m", target.dropFirst().first.map({ ["unittest", "pytest"].contains($0) }) == true { return .tests }
             let filename = (subcommand as NSString).lastPathComponent
             let path = subcommand.hasPrefix("./") ? String(subcommand.dropFirst(2)) : subcommand
             if filename == "smoke_check.py" { return .checks }
@@ -1592,10 +1814,13 @@ struct ImprovementTurnEvidence {
             let hasResult = GeneratedImage.output(item) != nil || (item["savedPath"] as? String)?.isEmpty == false
             if hasResult, item["failure"] as? JSON == nil { generatedImages += 1 }
         case "commandExecution":
-            if (item["exitCode"] as? Int).map({ $0 == 0 }) ?? true,
+            let exitCode = VerificationCommandKind.reportedExitCode(item)
+            if exitCode.map({ $0 == 0 }) ?? true,
                let command = item["command"] as? String, !command.isEmpty {
                 successfulActions += 1
-                if VerificationCommandKind.recognize(command) != nil { verificationActions += 1 }
+                if VerificationCommandKind.confirmed(command, exitCode: exitCode) {
+                    verificationActions += 1
+                }
             }
         case "mcpToolCall":
             // Some servers return a completed transport result that still represents a failed tool action.
@@ -1910,12 +2135,43 @@ enum ArtifactLinkDestination: Equatable {
     case web
     case unsupported
 
-    static func resolve(_ url: URL, root: String?) -> Self {
+    /// Resolve links from a workbook document or from the existing conversation context.
+    static func resolve(_ url: URL, root: String?, originatingArtifact: String? = nil) -> Self {
         let scheme = url.scheme?.lowercased()
         if scheme == "https" || scheme == "http" {
             return url.host == nil ? .unsupported : .web
         }
         let rawPath = url.path(percentEncoded: false)
+        if let origin = originatingArtifact, scheme == nil, url.host == nil, !rawPath.hasPrefix("/") {
+            guard let root, url.query == nil else { return .unsupported }
+            var components = origin.split(separator: "/")
+            guard components.first == ".blueprint", components.count > 1 else { return .unsupported }
+            if !rawPath.isEmpty {
+                components.removeLast()
+                for component in rawPath.split(separator: "/") {
+                    switch component {
+                    case ".": continue
+                    case "..":
+                        guard !components.isEmpty else { return .unsupported }
+                        components.removeLast()
+                    default: components.append(component)
+                    }
+                }
+            } else if url.fragment?.isEmpty != false {
+                return .unsupported
+            }
+            guard !components.isEmpty else { return .unsupported }
+            let directory = URL(fileURLWithPath: root).resolvingSymlinksInPath().standardizedFileURL
+            let relative = components.joined(separator: "/")
+            let target = directory.appendingPathComponent(relative)
+            guard target.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(directory.path + "/") else {
+                return .unsupported
+            }
+            if relative == "dist/Blueprint.app", url.fragment == nil {
+                return localUpdateCandidate(root: root) == nil ? .unsupported : .localBlueprintUpdate
+            }
+            return relative.hasPrefix(".blueprint/") ? .artifact(relative) : .projectFile(relative)
+        }
         if let root, url.query == nil, url.fragment == nil,
            ["", "localhost"].contains(url.host ?? ""),
            !rawPath.split(separator: "/").contains("..") {

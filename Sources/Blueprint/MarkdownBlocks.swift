@@ -31,6 +31,27 @@ enum MarkdownBlocks {
     private static let marker = try! NSRegularExpression(pattern: #"^([-+*]|[0-9]+[.)])[ \t]+"#)
     private static let tableSeparator = try! NSRegularExpression(pattern: #"^:?-{3,}:?$"#)
 
+    /// Find a rendered heading using its Markdown slug and numbered duplicate suffix.
+    static func headingID(in text: String, fragment: String) -> Int? {
+        var used = Set<String>()
+        for heading in parse(text) where heading.kind == "heading" {
+            let title = heading.body.drop(while: { $0 == "#" }).trimmingCharacters(in: .whitespaces)
+            let slug = title.lowercased().precomposedStringWithCanonicalMapping.compactMap { character -> String? in
+                if character == "-" || character == "_" || character.isLetter || character.isNumber { return String(character) }
+                return character.isWhitespace ? "-" : nil
+            }.joined()
+            guard !slug.isEmpty else { continue }
+            var unique = slug
+            var suffix = 1
+            while !used.insert(unique).inserted {
+                unique = slug + "-" + String(suffix)
+                suffix += 1
+            }
+            if unique == fragment { return heading.id }
+        }
+        return nil
+    }
+
     /// Check a precompiled expression against a complete Swift string.
     private static func matches(_ expression: NSRegularExpression, _ value: String) -> Bool {
         expression.firstMatch(in: value, range: NSRange(value.startIndex..<value.endIndex, in: value)) != nil

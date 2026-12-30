@@ -225,6 +225,7 @@ struct BuildActivity: Sendable {
         result = knownStatus
         let failureLines = first.hasPrefix("Command · ") ? 2 : 1
         let toolFailure = ["failed", "errored"].contains(knownStatus ?? "") && parts.count >= 3
+            && !first.hasPrefix("Command · ")
             && !first.hasPrefix("Agent ") && !first.hasPrefix("Improvement ")
         if ["failed", "errored"].contains(knownStatus ?? ""), first.hasPrefix("Image generation · ") {
             // Image generation stores a separate path and reported failure message.
@@ -235,7 +236,9 @@ struct BuildActivity: Sendable {
             failureDetail = tail ?? Self.missingToolError
         } else {
             let failed = ["failed", "errored"].contains(knownStatus ?? "")
-            let preview = failed ? Self.failurePreview(raw.components(separatedBy: "\n").dropFirst(failureLines)) : nil
+            let lines = failed ? (Self.commandRecord(in: raw).map { $0.output.components(separatedBy: "\n")[...] }
+                ?? raw.components(separatedBy: "\n").dropFirst(failureLines)) : []
+            let preview = failed ? Self.failurePreview(lines) : nil
             let boundedPreview = preview.map { detail in
                 detail.count > 1_200 ? String(detail.prefix(1_200)) + "…" : detail
             }
@@ -245,7 +248,7 @@ struct BuildActivity: Sendable {
         if first.hasPrefix("Command · ") {
             let command = Self.recordedCommand(in: raw)
             let preview = command.map(Self.commandPreview)
-            title = Self.commandTitle(preview); icon = "terminal"
+            title = Self.verificationKind(in: raw)?.title ?? Self.commandTitle(preview); icon = "terminal"
             detail = preview.map { $0.count > 1_200 ? String($0.prefix(1_200)) + "…" : $0 }
         } else if first.hasPrefix("File changes · ") {
             title = "File changes"; icon = "doc.badge.gearshape"; detail = tail?.hasPrefix("[") == true ? nil : tail
@@ -344,16 +347,49 @@ struct BuildActivity: Sendable {
         return ["failed", "errored"].contains(status(first, parts: first.components(separatedBy: " · ")) ?? "")
     }
 
-    /// The command is the first saved line after the event header, even when the field was empty.
-    fileprivate static func recordedCommand(in raw: String) -> String? {
-        guard raw.hasPrefix("Command · "), let end = raw.firstIndex(where: \.isNewline) else { return nil }
-        let line = raw[raw.index(after: end)...].prefix(while: { !$0.isNewline })
-        return line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : String(line)
+    /// Frame the command separately from diagnostics so multiline commands replay exactly.
+    static func commandActivity(command: String, status: String, exitCode: Int?, output: String) -> String {
+        let code = exitCode.map(String.init) ?? "unknown"
+        return "Command · \(command.count) · \(code) · \(status)\n\(command)\n\(output)"
     }
 
-    /// Use the same verification classifier as routine continuation evidence on the actual saved command.
+    /// Read current records and retain the command preview from legacy single-line records.
+    private static func commandRecord(in raw: String) -> (command: String, status: String, exitCode: Int?, output: Substring)? {
+        guard raw.hasPrefix("Command · "), let end = raw.firstIndex(of: "\n") else { return nil }
+        let header = raw[..<end].components(separatedBy: " · ")
+        let body = raw[raw.index(after: end)...]
+        if header.count == 4, let length = Int(header[1]), (0...6_000).contains(length) {
+            let command = body.prefix(length)
+            guard command.count == length, body[command.endIndex...].first == "\n" else { return nil }
+            return (String(command), header[3], Int(header[2]), body[command.endIndex...].dropFirst())
+        }
+        guard header.count == 2 else { return nil }
+        let command = body.prefix(while: { !$0.isNewline })
+        return (String(command), header[1], nil, body[command.endIndex...].dropFirst())
+    }
+
+    /// Return the saved command independently from its completion status.
+    static func recordedCommand(in raw: String) -> String? {
+        guard let command = commandRecord(in: raw)?.command,
+              !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return command
+    }
+
+    /// Use the same verification classifier as routine continuation evidence.
     static func verificationKind(in raw: String) -> VerificationCommandKind? {
         recordedCommand(in: raw).flatMap(VerificationCommandKind.recognize)
+    }
+
+    /// Recognize a completed command even if its exit code was absent.
+    static func completedCommand(in raw: String) -> Bool {
+        guard let record = commandRecord(in: raw), record.status == "completed" else { return false }
+        return !record.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Count successful checks only from records that explicitly retained their exit status.
+    static func confirmedVerification(in raw: String) -> Bool {
+        guard let record = commandRecord(in: raw), record.status == "completed" else { return false }
+        return VerificationCommandKind.confirmed(record.command, exitCode: record.exitCode)
     }
 
     /// Recognize the saved collaboration and specialist activity record formats.
@@ -496,7 +532,6 @@ struct BuildActivity: Sendable {
     /// Describe commands only from their actual executable or explicit test invocation.
     private static func commandTitle(_ command: String?) -> String {
         guard let command else { return "Command" }
-        if let kind = VerificationCommandKind.recognize(command) { return kind.title }
         let tokens = command.split(whereSeparator: \.isWhitespace).prefix(2)
         guard let executable = tokens.first.map({ $0.trimmingCharacters(in: CharacterSet(charactersIn: ";")) }) else { return "Command" }
         let subcommand = tokens.dropFirst().first.map(String.init)
@@ -580,10 +615,8 @@ struct BuildActivityGroup: Identifiable, Equatable, Sendable {
     }
 
     static func isInspection(_ raw: String) -> Bool {
-        guard raw.hasPrefix("Command · completed\n") else { return false }
-        let commandLine = raw.dropFirst("Command · completed\n".count).prefix(1_201).prefix(while: { !$0.isNewline })
-        guard commandLine.count <= 1_200 else { return false }
-        var command = String(commandLine)
+        guard BuildActivity.completedCommand(in: raw), var command = BuildActivity.recordedCommand(in: raw),
+              command.count <= 1_200, !command.contains(where: \.isNewline) else { return false }
         if let prefix = ["/bin/zsh -lc ", "/bin/bash -lc ", "/bin/sh -c "].first(where: { command.hasPrefix($0) }) {
             let payload = command.dropFirst(prefix.count)
             guard let quote = payload.first, ["\"", "'"].contains(quote), payload.last == quote else { return false }
@@ -624,6 +657,28 @@ struct BuildActivityGroup: Identifiable, Equatable, Sendable {
         guard quote == nil else { return nil }
         if !word.isEmpty { words.append(word) }
         return words
+    }
+}
+
+/// A stable row and its displacement from the top of the unfiltered viewport.
+struct BuildActivityReadingAnchor: Equatable {
+    let id: BuildActivityDisplayRow.ID
+    let offset: CGFloat
+    let precedingRows: Int
+
+    /// Capture the first intersecting row, including a partially clipped row.
+    static func capture(frames: [BuildActivityDisplayRow.ID: CGRect], viewport: CGRect) -> Self? {
+        let ordered = frames.sorted { $0.value.minY < $1.value.minY }
+        guard !viewport.isEmpty, let index = ordered.firstIndex(where: {
+            $0.value.maxY > viewport.minY && $0.value.minY < viewport.maxY
+        }) else { return nil }
+        let (id, frame) = ordered[index]
+        return Self(id: id, offset: frame.minY - viewport.minY, precedingRows: index)
+    }
+
+    /// Translate the retained row's new position into the desired viewport origin.
+    func scrollOffset(in frames: [BuildActivityDisplayRow.ID: CGRect]) -> CGFloat? {
+        frames[id].map { max(0, $0.minY - offset) }
     }
 }
 
@@ -957,6 +1012,7 @@ struct BuildActivitySearchMatch: Identifiable {
 struct BuildRunEvidence: Sendable {
     private(set) var changeRecords = 0
     private(set) var completedCommands = 0
+    private(set) var recognizedChecks = 0
     private(set) var completedChecks = 0
     private(set) var failedSteps = 0
     private(set) var lastChangeOffset: Int?
@@ -969,13 +1025,12 @@ struct BuildRunEvidence: Sendable {
 
     /// Count completed command records that contain an actual command.
     static func isCompletedCommand(_ raw: String) -> Bool {
-        raw.hasPrefix("Command · completed\n") && BuildActivity.recordedCommand(in: raw) != nil
+        BuildActivity.completedCommand(in: raw)
     }
 
     /// Recognize completed verification commands without equating arbitrary command success with a test.
     static func isCompletedCheck(_ raw: String) -> Bool {
-        guard raw.hasPrefix("Command · completed\n") else { return false }
-        return BuildActivity.verificationKind(in: raw) != nil
+        BuildActivity.confirmedVerification(in: raw)
     }
 
     /// Count explicit file-change, command, recognized verification and failure records independently.
@@ -991,13 +1046,14 @@ struct BuildRunEvidence: Sendable {
             lastChangeDetail = activity.detail
             namedPaths.formUnion(activity.namedPaths)
         }
-        if raw.hasPrefix("Command · completed\n"), let command = BuildActivity.recordedCommand(in: raw) {
+        if Self.isCompletedCommand(raw) {
             completedCommands += 1
             lastCommandOffset = offset
-            if VerificationCommandKind.recognize(command) != nil {
-                completedChecks += 1
-                lastCheckOffset = offset
-            }
+        }
+        if BuildActivity.verificationKind(in: raw) != nil { recognizedChecks += 1 }
+        if Self.isCompletedCheck(raw) {
+            completedChecks += 1
+            lastCheckOffset = offset
         }
         return failed
     }
@@ -1006,6 +1062,7 @@ struct BuildRunEvidence: Sendable {
     @discardableResult fileprivate mutating func append(_ record: Self, offset: Int) -> Bool {
         changeRecords += record.changeRecords
         completedCommands += record.completedCommands
+        recognizedChecks += record.recognizedChecks
         completedChecks += record.completedChecks
         failedSteps += record.failedSteps
         if record.changeRecords > 0 {
@@ -1061,6 +1118,7 @@ struct BuildCompletionReport {
     private static let timingMarkerPrefix = Data(" · minimum ".utf8)
     let status: String
     let taskOutcome: DevelopmentTaskOutcome?
+    let activityWarning: Bool
     let unsupportedCompletionClaim: Bool
     let noWorkRecorded: Bool
     let summary: String?
@@ -1080,6 +1138,7 @@ struct BuildCompletionReport {
         status = project.buildStatus
         endReason = project.buildEndReason
         taskOutcome = project.taskOutcome
+        activityWarning = project.buildActivityWarning == true
         unsupportedCompletionClaim = project.developmentTaskRun?.outcome == .complete && project.developmentTaskRun?.observedWork != true
         noWorkRecorded = project.developmentTaskRun?.endedWithoutObservedWork == true
         summary = project.buildSummary.flatMap { $0.isEmpty ? nil : $0 }
@@ -1124,6 +1183,7 @@ struct BuildCompletionReport {
         var sections = ["Development status: \(status)"]
         if let endReason { sections.append("Development end reason: " + endReason) }
         if let taskOutcome { sections.append("Task delivery: " + taskOutcome.label) }
+        if activityWarning { sections.append(Project.activityWarningDetail) }
         if unsupportedCompletionClaim { sections.append("The agent declared completion, but no successful work activity was recorded for the task turn.") }
         if noWorkRecorded, !unsupportedCompletionClaim { sections.append("No successful work activity was recorded. Retry the original task in a fresh development session.") }
         if historyUnconfirmed { sections.append("Current development history is unconfirmed.") }

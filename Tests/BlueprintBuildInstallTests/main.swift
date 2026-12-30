@@ -3,6 +3,10 @@ import Foundation
 /// Exercise the real signer, build runner and installer in a disposable directory.
 @main struct BuildInstallChecks {
     static func main() throws {
+        if CommandLine.arguments.dropFirst().first == "--keep-running" {
+            Thread.sleep(forTimeInterval: 30)
+            return
+        }
         let checkout = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let nativeTarget = BuildInstallTarget.detect(in: checkout)
         precondition(nativeTarget?.isBlueprint == true)
@@ -45,7 +49,18 @@ import Foundation
             let oldPlist = try Data(contentsOf: installedPlist)
             precondition(oldPlist == originalPlist)
         }
+        let running = Process()
+        running.executableURL = installedBinary
+        running.arguments = ["--keep-running"]
+        try running.run()
+        defer {
+            if running.isRunning { running.terminate() }
+            running.waitUntilExit()
+        }
         try expectFailure("exit 23") { try BuildInstallWorkflow.run(target, in: project, quit: checkQuit) }
+        precondition(running.isRunning)
+        running.terminate()
+        running.waitUntilExit()
         try assertUnchanged(installedPlist, installedBinary, originalPlist, originalBinary)
         precondition(quitCount == 0)
 
@@ -91,6 +106,15 @@ import Foundation
         precondition(replacement.version == "1.1" && replacement.build == "11")
         try process("/usr/bin/codesign", ["--verify", "--deep", "--strict", installed.path])
         print("Build & Install preserved the old bundle for build, verification, stale-artifact and quit failures, then installed the signed replacement with the expected version and path")
+        let unversioned = project.appendingPathComponent("Unversioned.app")
+        try makeApp(unversioned, identifier: identifier, version: nil, build: nil)
+        try fileManager.removeItem(at: output)
+        try writeScript("/usr/bin/ditto Unversioned.app dist/Fixture.app", in: project)
+        let unversionedResult = try BuildInstallWorkflow.run(target, in: project)
+        let unversionedInstall = try BuildInstallWorkflow.App(at: installed, identifier: identifier)
+        precondition(unversionedInstall.version == nil && unversionedInstall.build == nil)
+        precondition(unversionedResult.contains("version unavailable, build unavailable") && unversionedResult.contains(installed.path))
+        print("Build & Install preserved absent version and build metadata in a signed replacement")
         try verifyDeferredBlueprint(in: root)
     }
 
@@ -132,13 +156,14 @@ import Foundation
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
     }
 
-    /// Create a real signed macOS bundle with fixture version metadata.
-    static func makeApp(_ url: URL, identifier: String, version: String, build: String) throws {
+    /// Create a real signed macOS bundle with optional version metadata.
+    static func makeApp(_ url: URL, identifier: String, version: String?, build: String?) throws {
         let binary = url.appendingPathComponent("Contents/MacOS/Fixture")
         try FileManager.default.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: URL(fileURLWithPath: CommandLine.arguments[0]), to: binary)
-        let info = ["CFBundleIdentifier": identifier, "CFBundleExecutable": "Fixture", "CFBundlePackageType": "APPL",
-                    "CFBundleShortVersionString": version, "CFBundleVersion": build]
+        var info = ["CFBundleIdentifier": identifier, "CFBundleExecutable": "Fixture", "CFBundlePackageType": "APPL"]
+        info["CFBundleShortVersionString"] = version
+        info["CFBundleVersion"] = build
         try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
             .write(to: url.appendingPathComponent("Contents/Info.plist"))
         try process("/usr/bin/codesign", ["--force", "--sign", "-", url.path])

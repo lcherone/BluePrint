@@ -5,7 +5,7 @@ import AppKit
 #endif
 
 /// The exact target approved for a project and its physical workspace.
-struct BuildInstallApproval: Codable, Equatable {
+struct BuildInstallApproval: Codable, Equatable, Sendable {
     let projectID: UUID
     let rootPath: String
     let target: BuildInstallTarget?
@@ -20,7 +20,7 @@ struct BuildInstallApproval: Codable, Equatable {
 }
 
 /// An explicit single-app workflow resolved from local project metadata.
-struct BuildInstallTarget: Codable, Equatable {
+struct BuildInstallTarget: Codable, Equatable, Sendable {
     static let blueprintID = "local.blueprint.desktop"
     static let declaration = ".blueprint/build-and-install.json"
 
@@ -85,9 +85,9 @@ struct BuildInstallTarget: Codable, Equatable {
         Candidate: \(artifact)
         \(delivery)
 
-        Before running the workflow, inspect the project instructions and apply its established version or build increment convention if present. Keep existing versioning otherwise. Confirm the named script builds the candidate without installing, launching or quitting anything. If the workflow or target differs from this review, stop and report the discrepancy.
+        Before making changes, read the project instructions and establish the exact target, install method, project validation, signing and version policy. Ask the user if the target, install method or version policy is ambiguous and wait for clarification before making changes. Apply the documented version or build increment when applicable. For a project without versioning, leave version metadata absent. Run the project's required validation and confirm the named script builds and signs the candidate without installing, launching or quitting anything. If the workflow or target differs from this review, request a new review.
 
-        Run the Blueprint workflow helper exactly once using the approved command below. Use the normal tool approval flow if native application access or the installation path requires it. Do not substitute direct install or process commands on failure. Report the helper’s actual result, including version, build and location. Do not run improvement routines.
+        Run the Blueprint workflow helper exactly once using the approved command below. Use the normal tool approval flow if native application access or the installation path requires it. If graceful quit fails, stop and request explicit confirmation before any force-quit. Do not substitute direct install or process commands on failure. Report the helper’s actual result, including version, build and location. Do not publish, use arbitrary elevated commands or run improvement routines.
 
         \(command)
         """

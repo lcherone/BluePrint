@@ -5,6 +5,16 @@ import Synchronization
 
 /// Exercise the real Workspace and Rust transport with a disposable protocol fixture.
 @main struct WorkspaceChecks {
+    /// Capture the next activity coordinate before submitting a turn.
+    private static func activityEnd(_ project: Project?) -> Int {
+        (project?.buildHistoryDiscardedCount ?? 0) + (project?.events.count ?? 0)
+    }
+
+    /// Read retained activity added since a captured coordinate.
+    private static func activity(_ project: Project?, since offset: Int) -> ArraySlice<String> {
+        (project?.events ?? []).dropFirst(max(0, offset - (project?.buildHistoryDiscardedCount ?? 0)))
+    }
+
     @MainActor static func main() async throws {
 #if BLUEPRINT_WORKSPACE_FOCUSED
         try await runFocusedCase()
@@ -792,7 +802,7 @@ import Synchronization
 
         try await verifyTaskDelivery(workspace: workspace, directory: directory)
 
-        try await testNextStepRecommendations(workspace, directory: directory)
+        try await testNextStepRecommendations(workspace, directory: directory, store: store)
 
         // Planning and a continuation can prepare concurrently. Share the in-flight account check,
         // so a late permit or denial cannot overwrite another response for the same account.
@@ -1013,11 +1023,11 @@ import Synchronization
         precondition(workspace.project?.improvementSequenceStatus == "Paused")
         try FileManager.default.removeItem(at: deny)
         workspace.error = nil
-        let eventOffset = workspace.project?.events.count ?? 0
+        let eventOffset = activityEnd(workspace.project)
         let unproductive = ImprovementRoutine(name: "Fixture unproductive", prompt: "mock unsupported progress", automatic: false, passes: 2, minimumWorkingMinutes: 60)
         await workspace.runRoutine(unproductive)
         try await until("unproductive routine continues until allowance pause") { !workspace.building && !workspace.startingBuild }
-        let unproductiveEvents = Array((workspace.project?.events ?? []).dropFirst(eventOffset))
+        let unproductiveEvents = activity(workspace.project, since: eventOffset)
         precondition(unproductiveEvents.filter { $0.hasPrefix("Improvement started") }.count == 3)
         precondition(unproductiveEvents.filter { $0.hasPrefix("Improvement evidence") }.count == 3)
         precondition(unproductiveEvents.contains(where: { $0.hasPrefix("Command · failed") && $0.contains("exited with code 7") }))
@@ -1027,14 +1037,14 @@ import Synchronization
         workspace.error = nil
         print("Workspace continued a timed routine after unsupported progress claims until the allowance paused")
 
-        let repeatedOffset = workspace.project?.events.count ?? 0
+        let repeatedOffset = activityEnd(workspace.project)
         var repeatedProgress = ImprovementRoutine.standard
         repeatedProgress.name = "Fixture repeated progress"
         repeatedProgress.passes = 1
         repeatedProgress.minimumWorkingMinutes = 60
         await workspace.runRoutine(repeatedProgress)
         try await until("repeated verification-only report triggers further discovery") { !workspace.building && !workspace.startingBuild }
-        let repeatedEvents = Array((workspace.project?.events ?? []).dropFirst(repeatedOffset))
+        let repeatedEvents = activity(workspace.project, since: repeatedOffset)
         precondition(repeatedEvents.filter { $0.hasPrefix("Improvement started") }.count == 4)
         precondition(workspace.project?.improvementTiming?.contains("minimum unmet") == true)
         precondition(workspace.project?.improvementSequenceStatus == "Paused")
@@ -1042,12 +1052,12 @@ import Synchronization
         workspace.error = nil
         print("Workspace continued despite repeated check-only reports until the allowance paused")
 
-        let terminalOffset = workspace.project?.events.count ?? 0
+        let terminalOffset = activityEnd(workspace.project)
         let terminalEvidence = ImprovementRoutine(name: "Fixture terminal evidence", prompt: "mock terminal evidence", automatic: false, passes: 1, minimumWorkingMinutes: 60)
         workspace.addImprovementWorkItem("Fixture change")
         await workspace.runRoutine(terminalEvidence)
         try await until("terminal event supplied unstreamed evidence") { !workspace.building && !workspace.startingBuild }
-        let terminalEvents = Array((workspace.project?.events ?? []).dropFirst(terminalOffset))
+        let terminalEvents = activity(workspace.project, since: terminalOffset)
         precondition(terminalEvents.filter { $0.contains("fixture test") }.count == 1)
         precondition(terminalEvents.contains(where: { $0.hasPrefix("File changes · completed") && $0.contains("fixture.txt") }))
         precondition(terminalEvents.contains(where: { $0.hasPrefix("Improvement evidence") && $0.contains("1 file change entry") && $0.contains("1 successful command/tool action") }))
@@ -1122,25 +1132,30 @@ import Synchronization
         try FileManager.default.removeItem(at: noEvent)
         print("Workspace recovered a missing interrupt terminal from stored history")
 
-        let silentOffset = workspace.project?.events.count ?? 0
+        let discardedBeforeSilent = workspace.project?.buildHistoryDiscardedCount ?? 0
+        let retentionLimit = BuildHistory.defaultRetention
+        precondition((workspace.project?.events.count ?? 0) >= retentionLimit - 3)
+        let silentOffset = activityEnd(workspace.project)
         let submittedBeforeSilent = Int(try String(contentsOf: turnRequests, encoding: .utf8))!
         _ = await workspace.build(brief: "mock silent completion", runImprovements: false)
         precondition(workspace.building)
         try await until("missing ordinary terminal recovered without Stop", timeout: 22) { !workspace.building }
         precondition(workspace.project?.buildStatus == "Completed")
         precondition(workspace.project?.buildSummary == "Silent completion recovered from durable history.")
-        let silentEvents = Array((workspace.project?.events ?? []).dropFirst(silentOffset))
+        let silentEvents = activity(workspace.project, since: silentOffset)
         precondition(silentEvents.filter { $0.contains("silent fixture verification") }.count == 1)
         precondition(silentEvents.filter { $0 == "Silent completion recovered from durable history." }.count == 1)
-        precondition(silentEvents.contains("Recovered terminal development status from saved history · completed"))
+        precondition(silentEvents.filter { $0 == "Recovered terminal development status from saved history · completed" }.count == 1)
+        precondition(workspace.project?.events.count == retentionLimit)
+        precondition((workspace.project?.buildHistoryDiscardedCount ?? 0) > discardedBeforeSilent)
         let submittedAfterSilent = Int(try String(contentsOf: turnRequests, encoding: .utf8))
         precondition(submittedAfterSilent == submittedBeforeSilent + 1)
         print("Workspace recovered a quiet live terminal exactly once without Stop or replay")
 
-        let evidenceOffset = workspace.project?.events.count ?? 0
+        let evidenceOffset = activityEnd(workspace.project)
         _ = await workspace.build(brief: "mock activity evidence", runImprovements: false)
         try await until("schema-backed activity evidence completed") { !workspace.building }
-        let evidenceEvents = Array((workspace.project?.events ?? []).dropFirst(evidenceOffset))
+        let evidenceEvents = activity(workspace.project, since: evidenceOffset)
         let fileEvidence = evidenceEvents.first(where: { $0.hasPrefix("File changes · completed") }) ?? ""
         precondition(fileEvidence.contains("Move from · Sources/Original.swift\nMove to · Sources/Renamed.swift"))
         precondition(fileEvidence.contains("\n  Update · Sources/Forged.swift") && !fileEvidence.contains("\nAdd · Sources/Injected.swift"))
@@ -1606,7 +1621,7 @@ import Synchronization
             try await verifyDevelopmentQueue(workspace: workspace, directory: directory)
             try await verifyQueuePersistenceFailure(workspace: workspace, directory: directory, store: store)
         case "recommendations":
-            try await testNextStepRecommendations(workspace, directory: directory)
+            try await testNextStepRecommendations(workspace, directory: directory, store: store)
         case "proposals":
             try await verifyMultiplePreparedTasks(workspace: workspace, directory: directory)
         case "recovery":
@@ -1862,14 +1877,14 @@ import Synchronization
         let scopedDraft = scopedDevelopmentDraft
         let automaticFixture = ImprovementRoutine(name: "Fixture automatic followup", prompt: "mock immediate build", automatic: true, passes: 1)
         precondition(workspace.saveRoutines([automaticFixture]))
-        let skippedOffset = workspace.project?.events.count ?? 0
+        let skippedOffset = activityEnd(workspace.project)
         workspace.developmentModel = "fixture-model"
         workspace.developmentReasoning = "low"
         workspace.composer = scopedDraft
         let acceptedTaskOnly = await workspace.sendDevelopmentDraft(runImprovements: false)
         precondition(acceptedTaskOnly)
         try await until("explicit development task without automatic routines") { !workspace.building && !workspace.startingBuild }
-        let skippedEvents = Array((workspace.project?.events ?? []).dropFirst(skippedOffset))
+        let skippedEvents = activity(workspace.project, since: skippedOffset)
         precondition(skippedEvents.contains("Automatic improvement routines skipped for this request"))
         precondition(!skippedEvents.contains(where: { $0.hasPrefix("Improvement started") }))
         let skippedPrompt = try json(directory.appendingPathComponent("turn-started.json"))["text"] as? String ?? ""
@@ -1884,18 +1899,18 @@ import Synchronization
         workspace.developmentModel = ""
         workspace.developmentReasoning = ""
         precondition(workspace.project?.routines == [automaticFixture] && workspace.composer.isEmpty)
-        let includedOffset = workspace.project?.events.count ?? 0
+        let includedOffset = activityEnd(workspace.project)
         workspace.composer = scopedDraft
         let acceptedWithRoutines = await workspace.sendDevelopmentDraft(runImprovements: true)
         precondition(acceptedWithRoutines)
         try await until("explicit development task including automatic routines") { !workspace.building && !workspace.startingBuild }
-        let includedEvents = Array((workspace.project?.events ?? []).dropFirst(includedOffset))
+        let includedEvents = activity(workspace.project, since: includedOffset)
         precondition(includedEvents.filter { $0.hasPrefix("Improvement started") }.count == 1)
         precondition(workspace.project?.routines == [automaticFixture] && workspace.composer.isEmpty)
 
         // A successful transport turn must not imply successful delivery of its request.
         let unfinishedScope = "mock task delivery\n" + String(repeating: "Original requirement preserved. ", count: 100)
-        let unfinishedOffset = workspace.project?.events.count ?? 0
+        let unfinishedOffset = activityEnd(workspace.project)
         let precedingThread = workspace.project?.buildThread
         let acceptedUnfinished = await workspace.build(brief: unfinishedScope, runImprovements: true)
         precondition(acceptedUnfinished)
@@ -1908,7 +1923,7 @@ import Synchronization
         precondition(workspace.project?.buildThread != precedingThread)
         precondition(workspace.project?.buildSummary?.contains("still needs implementation") == true)
         precondition(workspace.project?.events.contains(where: { $0.contains("::browser-complete") }) == false)
-        let unfinishedEvents = Array((workspace.project?.events ?? []).dropFirst(unfinishedOffset))
+        let unfinishedEvents = activity(workspace.project, since: unfinishedOffset)
         precondition(!unfinishedEvents.contains(where: { $0.hasPrefix("Improvement started") }))
         precondition(unfinishedEvents.contains("Automatic improvement routines paused · Task incomplete"))
         precondition(workspace.project?.messages.last?.text.contains("turn completed · Task incomplete") == true)
@@ -1917,7 +1932,7 @@ import Synchronization
         precondition(workspace.project?.developmentTaskRun?.approvedRoutines == [automaticFixture])
         let replacementRoutine = ImprovementRoutine(name: "Changed routine setting", prompt: "mock immediate build", automatic: true, passes: 2)
         precondition(workspace.saveRoutines([replacementRoutine]))
-        let retryOffset = workspace.project?.events.count ?? 0
+        let retryOffset = activityEnd(workspace.project)
         let unfinishedThread = workspace.project?.buildThread
         let finishDelivery = directory.appendingPathComponent("finish-task-delivery")
         try Data().write(to: finishDelivery)
@@ -1931,7 +1946,7 @@ import Synchronization
         precondition(workspace.project?.developmentTaskRun?.turnID != workspace.project?.buildTurnID)
         precondition(workspace.project?.developmentTaskRun?.approvedRoutines == [automaticFixture])
         precondition(workspace.project?.routines == [replacementRoutine])
-        let retryEvents = Array((workspace.project?.events ?? []).dropFirst(retryOffset))
+        let retryEvents = activity(workspace.project, since: retryOffset)
         precondition(retryEvents.filter { $0.hasPrefix("Improvement started · ") }.count == 1)
         precondition(retryEvents.contains { $0.contains("Improvement started · Fixture automatic followup") })
         precondition(workspace.saveRoutines([automaticFixture]))
@@ -2095,7 +2110,7 @@ import Synchronization
 
     /// Exercise failed, quiet and repeatedly authorized Computer Use calls through the real transport.
     @MainActor private static func testComputerInteractionRecovery(_ workspace: Workspace, directory: URL) async throws {
-        let recoveryOffset = workspace.project?.events.count ?? 0
+        let recoveryOffset = activityEnd(workspace.project)
         let computerRecovery = ImprovementRoutine(name: "Computer recovery", prompt: "mock computer interaction recovery", automatic: false, passes: 1)
         await workspace.runRoutine(computerRecovery)
         try await until("Computer Use failure froze the session counter") { workspace.stalledSessionElapsed != nil }
@@ -2103,7 +2118,7 @@ import Synchronization
         try await Task.sleep(for: .milliseconds(250))
         precondition(workspace.stalledSessionElapsed == frozenElapsed)
         try await until("Computer Use recovery resumed the same pass", timeout: 15) { !workspace.building && !workspace.startingBuild }
-        let recoveryEvents = Array((workspace.project?.events ?? []).dropFirst(recoveryOffset))
+        let recoveryEvents = activity(workspace.project, since: recoveryOffset)
         precondition(recoveryEvents.filter { $0.hasPrefix("Improvement started") }.count == 2)
         precondition(recoveryEvents.contains(where: { $0.contains("retrying the same improvement pass once after confirmed termination") }))
         precondition(workspace.project?.improvementSequenceStatus == "Completed" && workspace.stalledSessionElapsed == nil)
@@ -2111,33 +2126,36 @@ import Synchronization
         precondition(recoveryPrompt.contains("Recovery from the previous confirmed ended turn") && recoveryPrompt.contains("Do not repeat the failed Computer Use call"))
 
         let repeatedRecovery = ImprovementRoutine(name: "Repeated Computer recovery", prompt: "mock computer interaction recovery repeat failure", automatic: false, passes: 1, minimumWorkingMinutes: 1)
-        let repeatedRecoveryOffset = workspace.project?.events.count ?? 0
+        let repeatedRecoveryOffset = activityEnd(workspace.project)
         await workspace.runRoutine(repeatedRecovery)
         try await until("repeated Computer Use failure pauses rather than loops", timeout: 20) { !workspace.building && !workspace.startingBuild }
-        let repeatedRecoveryEvents = Array((workspace.project?.events ?? []).dropFirst(repeatedRecoveryOffset))
+        let repeatedRecoveryEvents = activity(workspace.project, since: repeatedRecoveryOffset)
         precondition(repeatedRecoveryEvents.filter { $0.hasPrefix("Improvement started") }.count == 2)
         precondition(workspace.project?.improvementSequenceStatus == "Paused" && workspace.project?.improvementTiming?.contains("minimum unmet") == true)
         let natural = await workspace.build(brief: "mock computer interaction recovery natural recovery", runImprovements: false)
         precondition(natural)
         try await until("natural Computer Use recovery completed") { !workspace.building && !workspace.startingBuild }
         precondition(workspace.project?.buildStatus == "Completed" && workspace.stalledSessionElapsed == nil)
+        precondition(workspace.project?.taskOutcome == .complete)
+        precondition(workspace.project?.developmentDisplayStatus == Project.activityWarningStatus)
+        precondition(workspace.project?.messages.last?.developmentActivityWarning == true)
         print("Workspace froze stalled Computer Use time, confirmed interruption before a bounded same-pass retry, and allowed natural recovery")
 
         let quiet = ImprovementRoutine(name: "Quiet Computer interaction", prompt: "mock computer interaction recovery quiet", automatic: false, passes: 1)
-        let quietOffset = workspace.project?.events.count ?? 0
+        let quietOffset = activityEnd(workspace.project)
         await workspace.runRoutine(quiet)
         try await until("quiet Computer Use recovered", timeout: 20) { !workspace.building && !workspace.startingBuild }
-        let quietEvents = Array((workspace.project?.events ?? []).dropFirst(quietOffset))
+        let quietEvents = activity(workspace.project, since: quietOffset)
         precondition(quietEvents.contains(where: { $0.contains("Computer Use produced no further activity") }))
         precondition(quietEvents.filter { $0.hasPrefix("Improvement started") }.count == 2)
 
         guard let projectID = workspace.selected else { fatalError("Missing recovery fixture project") }
         workspace.setDevelopmentApprovals(DevelopmentApprovals(allowComputerUse: true), projectID: projectID)
         let loop = ImprovementRoutine(name: "Computer authorization loop", prompt: "mock computer interaction recovery approval loop", automatic: false, passes: 1)
-        let loopOffset = workspace.project?.events.count ?? 0
+        let loopOffset = activityEnd(workspace.project)
         await workspace.runRoutine(loop)
         try await until("approval loop recovered", timeout: 20) { !workspace.building && !workspace.startingBuild }
-        let loopEvents = Array((workspace.project?.events ?? []).dropFirst(loopOffset))
+        let loopEvents = activity(workspace.project, since: loopOffset)
         precondition(loopEvents.contains(where: { $0.contains("Eight repeated authorization requests for Fixture Calculator") }))
         precondition(loopEvents.filter { $0.hasPrefix("Improvement started") }.count == 2)
         precondition(workspace.project?.developmentApprovals?.allowComputerUse == true)
@@ -2160,7 +2178,7 @@ import Synchronization
     }
 
     /// Verify recommendation ingestion, explicit review and linked task recovery on the real Workspace.
-    @MainActor private static func testNextStepRecommendations(_ workspace: Workspace, directory: URL) async throws {
+    @MainActor private static func testNextStepRecommendations(_ workspace: Workspace, directory: URL, store: ProjectStoreWriter) async throws {
         // Agent recommendations are retained from real completed items, including terminal-only output.
         let recommendationsAccepted = await workspace.build(brief: "mock next steps primary", runImprovements: false)
         precondition(recommendationsAccepted)
@@ -2176,12 +2194,37 @@ import Synchronization
         precondition(ImprovementWorkItem.recommendations(workspace.project?.improvementWorkItems ?? []) == initialRecommendations)
         // Review actions do not submit a model turn or change the current development mapping.
         let beforeReview = try Data(contentsOf: directory.appendingPathComponent("turn-started.json"))
-        let limitNote = String(repeating: "👩🏽‍💻", count: 4_000)
-        precondition(workspace.setSuggestionNotes(export.id, notes: " \n\(limitNote)\n "))
-        precondition(!workspace.setSuggestionNotes(export.id, notes: limitNote + "x"))
-        precondition(workspace.project?.improvementWorkItems?.first(where: { $0.id == export.id })?.userNotes == limitNote)
-        precondition(workspace.setSuggestionNotes(export.id, notes: " \n "))
-        precondition(workspace.project?.improvementWorkItems?.first(where: { $0.id == export.id })?.userNotes == nil)
+        let projectID = workspace.project?.id
+        let state = directory.appendingPathComponent("state")
+        var expectedItem = export
+        for count in 3_999...4_001 {
+            for padded in [false, true] {
+                let prefix = padded ? "c  \n" : "a  \n"
+                let note = prefix + String(repeating: "b", count: count - 5) + "👩🏽‍💻"
+                let draft = padded ? " \n\(note)\n " : note
+                let validation = ImprovementWorkItem.validateFollowUpNote(draft)
+                let shouldSave = count <= 4_000
+                precondition(validation.characterCount == count)
+                precondition(validation.textToSave == (shouldSave ? note : nil))
+                precondition(workspace.setSuggestionNotes(export.id, notes: draft) == shouldSave)
+                if shouldSave { expectedItem.userNotes = note }
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    store.flush { continuation.resume() }
+                }
+                let reloaded = ProjectStore.load(from: state).first { $0.id == projectID }
+                precondition(reloaded?.improvementWorkItems?.first { $0.id == export.id } == expectedItem)
+            }
+        }
+        let blank = " \n "
+        let blankValidation = ImprovementWorkItem.validateFollowUpNote(blank)
+        precondition(blankValidation.characterCount == 0 && blankValidation.textToSave == "")
+        precondition(workspace.setSuggestionNotes(export.id, notes: blank))
+        expectedItem.userNotes = nil
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            store.flush { continuation.resume() }
+        }
+        let reloaded = ProjectStore.load(from: state).first { $0.id == projectID }
+        precondition(reloaded?.improvementWorkItems?.first { $0.id == export.id } == expectedItem)
         precondition(workspace.setSuggestionNotes(export.id, notes: "Only include portable export after review."))
         precondition(workspace.project?.improvementWorkItems?.first(where: { $0.id == export.id })?.status == .suggested)
         precondition(workspace.setSuggestionDismissed(navigation.id, dismissed: true))
@@ -2288,57 +2331,41 @@ import Synchronization
         let changedSpec = workbook.appendingPathComponent("recommendation-plan-scope-fixture.md")
         defer { try? FileManager.default.removeItem(at: changedSpec) }
         let originalScope = workspace.queueScopeRevision
-        let lastWriter = workspace.project?.buildTurnID
         try Data().write(to: holdPlan)
         workspace.resumeDevelopmentQueue()
         try await until("the isolated planner submitted a plan") {
             FileManager.default.fileExists(atPath: acceptedPlan.path)
         }
-        try "# Changed requirements\nReview the edited scope before implementation.".write(to: changedSpec, atomically: true, encoding: .utf8)
+        try "# Changed requirements\nNew context for the approved scope.".write(to: changedSpec, atomically: true, encoding: .utf8)
         await workspace.refresh(force: true)
         precondition(workspace.queueScopeRevision != originalScope)
+        let requestCounter = directory.appendingPathComponent("turn-request-count")
+        let requestsBeforeWriterSetup = try Data(contentsOf: requestCounter)
+        let capturedThread = directory.appendingPathComponent("captured-development-thread")
+        let releaseThread = directory.appendingPathComponent("release-development-thread")
+        try Data().write(to: directory.appendingPathComponent("hold-development-thread"))
         try FileManager.default.removeItem(at: holdPlan)
         try Data().write(to: releasePlan)
-        try await until("changed scope pauses automatic recommendation dispatch") {
-            !workspace.busy && workspace.project?.developmentQueuePaused == true
+        try await until("changed scope does not pause recommendation writer setup") {
+            FileManager.default.fileExists(atPath: capturedThread.path)
         }
         try FileManager.default.removeItem(at: acceptedPlan)
         try FileManager.default.removeItem(at: releasePlan)
-        guard let stale = workspace.project?.developmentQueue?.first, let brief = stale.brief else {
-            fatalError("Missing recommendation after scope change")
+        guard let approved = workspace.project?.developmentQueue?.first, let brief = approved.brief else {
+            fatalError("Missing recommendation during writer setup")
         }
-        precondition(stale.scopeRevision == originalScope && workspace.queuedTaskNeedsReview(stale))
-        precondition(workspace.project?.buildTurnID == lastWriter && !workspace.canResumeDevelopmentQueue)
-        precondition(workspace.editQueuedTask(stale.id, brief: brief, includeRoutines: false))
-        let requestCounter = directory.appendingPathComponent("turn-request-count")
-        let requestsBeforeWriterSetup = try Data(contentsOf: requestCounter)
-        try Data().write(to: directory.appendingPathComponent("hold-development-thread"))
-        workspace.resumeDevelopmentQueue()
-        try await until("queued writer reached thread setup") {
-            FileManager.default.fileExists(atPath: directory.appendingPathComponent("captured-development-thread").path)
-        }
-        try "# Changed again\nReview the late edit before implementation.".write(to: changedSpec, atomically: true, encoding: .utf8)
-        try Data().write(to: directory.appendingPathComponent("release-development-thread"))
-        try await until("late workbook edit pauses before writer submission") { !workspace.busy }
-        guard let late = workspace.project?.developmentQueue?.first else {
-            fatalError("Late edit must retain the waiting recommendation")
-        }
-        precondition(late.id == stale.id && late.dispatching != true && late.submissionStarted != true)
-        precondition(workspace.queuedTaskNeedsReview(late) && !workspace.canResumeDevelopmentQueue)
-        precondition(workspace.project?.buildSubmissionPending != true && workspace.project?.buildTurnID == nil)
-        precondition(workspace.project?.canRetryDevelopmentTask == false)
-        var projectWithoutWaitingTask = workspace.project!
-        projectWithoutWaitingTask.developmentQueue = []
-        precondition(!projectWithoutWaitingTask.canRetryDevelopmentTask)
-        let retriedUnreviewed = await workspace.retryDevelopmentTask()
-        precondition(!retriedUnreviewed)
-        let requestsAfterLateEdit = try Data(contentsOf: requestCounter)
-        precondition(requestsAfterLateEdit == requestsBeforeWriterSetup)
-        precondition(workspace.editQueuedTask(late.id, brief: brief, includeRoutines: false))
-        workspace.resumeDevelopmentQueue()
+        precondition(approved.scopeRevision == originalScope && !workspace.queuedTaskNeedsReview(approved))
+        precondition(brief.contains("Proposed implementation plan"))
+        try "# Changed again\nNew context during writer setup.".write(to: changedSpec, atomically: true, encoding: .utf8)
+        try Data().write(to: releaseThread)
         try await until("approved recommendations planned and implemented", timeout: 30) {
             !workspace.busy && !workspace.hasWaitingDevelopmentTasks
         }
+        let requestsAfterWriterSetup = try Data(contentsOf: requestCounter)
+        precondition(requestsAfterWriterSetup != requestsBeforeWriterSetup)
+        precondition(workspace.project?.buildRevision == workspace.revision)
+        try FileManager.default.removeItem(at: capturedThread)
+        try FileManager.default.removeItem(at: releaseThread)
         precondition(workspace.composer == "Keep this unsent draft")
         precondition(workspace.project?.improvementWorkItems?.first(where: { $0.id == export.id })?.status == .completed)
         precondition(workspace.project?.improvementWorkItems?.first(where: { $0.id == shortcuts.id })?.status == .completed)
@@ -2355,7 +2382,7 @@ import Synchronization
         let requestsAfterReopen = try Data(contentsOf: requestCounter)
         precondition(requestsBeforeReopen == requestsAfterReopen && !workspace.hasWaitingDevelopmentTasks)
         workspace.composer = ""
-        print("Workspace verified recommendation approval, stale scope review, automatic implementation and reopening completed recommendations")
+        print("Workspace verified recommendation approval across workbook edits, automatic implementation and reopening completed recommendations")
 
     }
 
@@ -2418,9 +2445,22 @@ import Synchronization
         try JSONEncoder().encode([target, target]).write(to: declaration)
         await workspace.refresh(force: true)
         precondition(workspace.buildInstallTarget == nil && !workspace.prepareBuildAndInstall(helper: helper))
-        try JSONEncoder().encode(target).write(to: declaration)
-        await workspace.refresh(force: true)
-        precondition(workspace.buildInstallTarget == target && !workspace.shouldQueueDevelopmentTask)
+        try JSONEncoder().encode(target).write(to: declaration, options: .atomic)
+        try await until("eligible target detected by polling") { workspace.buildInstallTarget == target }
+        let selectedBeforeSwitch = workspace.selected
+        workspace.select(nil)
+        precondition(workspace.selected == nil && workspace.buildInstallTarget == nil)
+        try await until("empty project selection settled") { !workspace.busy }
+        workspace.select(selectedBeforeSwitch)
+        precondition(workspace.selected == selectedBeforeSwitch && workspace.buildInstallTarget == nil)
+        try await until("active project eligibility restored") {
+            workspace.buildInstallTarget == target && workspace.canAcceptDevelopmentTask
+        }
+        try JSONEncoder().encode([target, target]).write(to: declaration, options: .atomic)
+        try await until("ambiguous configuration hides target without reselection") { workspace.buildInstallTarget == nil }
+        try JSONEncoder().encode(target).write(to: declaration, options: .atomic)
+        try await until("eligible configuration restored without reselection") { workspace.buildInstallTarget == target }
+        precondition(!workspace.shouldQueueDevelopmentTask)
         let previousThread = workspace.project?.buildThread
         let draft = workspace.composer
         precondition(workspace.prepareBuildAndInstall(helper: helper))
@@ -2758,7 +2798,7 @@ import Synchronization
 
     }
 
-    /// Reapproval is required for changed artifacts; a confirmed manual routine can release the writer.
+    /// Workbook edits preserve approval; references still require review and a confirmed routine releases the writer.
     @MainActor private static func verifyQueuedReviewAndRoutineCompletion(workspace: Workspace, directory: URL) async throws {
         let release = directory.appendingPathComponent("release-held-queue-build")
         try? FileManager.default.removeItem(at: release)
@@ -2798,17 +2838,11 @@ import Synchronization
         let refreshed = await workspace.refresh(force: true)
         precondition(refreshed)
         try Data().write(to: release)
-        try await until("queue requires changed scope review") {
-            !workspace.building && workspace.project?.developmentQueue?.first?.needsReview == true
-        }
-        guard let task = workspace.project?.developmentQueue?.first else { fatalError("Lost changed queue task") }
-        precondition(!workspace.canResumeDevelopmentQueue && task.reviewReason?.contains("Specification changed") == true)
-        precondition(workspace.editQueuedTask(task.id, brief: task.brief!, includeRoutines: false))
-        precondition(workspace.project?.developmentQueue?.first?.needsReview == false)
-        workspace.resumeDevelopmentQueue()
-        try await until("reviewed task completed") {
+        try await until("changed specification does not pause approved scoped task", timeout: 15) {
             !workspace.building && !workspace.startingBuild && workspace.project?.developmentQueue?.isEmpty == true
         }
+        precondition(workspace.project?.developmentTaskRun?.brief == "mock immediate build: review changed specification")
+        precondition(workspace.project?.buildRevision == workspace.revision)
 
         // A missing approved reference must never be silently dropped on dispatch or reapproval.
         let assetDirectory = root.appendingPathComponent(".blueprint/assets")
@@ -2914,27 +2948,52 @@ import Synchronization
         precondition(generalAccepted && workspace.composer == "Build the current specification")
         guard let waiting = workspace.project?.developmentQueue, waiting.count == 2 else { fatalError("General build bypassed the waiting queue") }
         precondition(waiting.last?.brief == nil)
-        if let specificationTask = waiting.last {
-            precondition(workspace.editQueuedTask(specificationTask.id, brief: specificationTask.originalRequest, includeRoutines: false))
-            precondition(workspace.project?.developmentQueue?.last?.brief == nil)
-            workspace.removeQueuedTask(specificationTask.id)
-        }
+        let specificationTask = waiting.last!
+        precondition(workspace.editQueuedTask(specificationTask.id, brief: specificationTask.originalRequest, includeRoutines: false))
         workspace.composer = "mock immediate build: second waiting for explicit resume"
         let second = await workspace.sendDevelopmentDraft()
-        precondition(second && workspace.project?.developmentQueue?.count == 2)
+        precondition(second && workspace.project?.developmentQueue?.count == 3)
+        precondition(workspace.project?.developmentQueue?.last?.id == specificationTask.id)
+        let scoped = workspace.project!.developmentQueue![1]
+        precondition(!workspace.moveQueuedTask(specificationTask.id, direction: -1))
+        precondition(!workspace.moveQueuedTask(scoped.id, to: specificationTask.id))
+
         precondition(workspace.canRunNextQueuedTask)
         workspace.runNextQueuedTask()
         try await until("run next only leaves remaining work paused", timeout: 15) {
-            !workspace.building && !workspace.startingBuild && workspace.project?.developmentQueue?.count == 1 &&
+            !workspace.building && !workspace.startingBuild && workspace.project?.developmentQueue?.count == 2 &&
             workspace.project?.developmentQueuePaused == true
         }
         precondition(workspace.project?.developmentTaskRun?.brief == "mock immediate build: waiting for routine review")
         precondition(workspace.project?.developmentQueue?.first?.brief == "mock immediate build: second waiting for explicit resume")
         precondition(workspace.project?.developmentQueueNotice?.hasPrefix("One task finished.") == true)
+        workspace.runNextQueuedTask()
+        try await until("second scoped task finishes before specification build", timeout: 15) {
+            !workspace.busy && workspace.project?.developmentQueue?.count == 1 && workspace.project?.developmentQueuePaused == true
+        }
+        precondition(workspace.project?.developmentTaskRun?.brief == scoped.brief)
+        precondition(workspace.project?.developmentQueue?.first?.id == specificationTask.id)
+        try "# Latest specification after scoped tasks".write(to: change, atomically: true, encoding: .utf8)
+        let marker = directory.appendingPathComponent("complete-specification-build")
+        try Data().write(to: marker)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        try Data().write(to: directory.appendingPathComponent("hold-development-thread"))
         workspace.resumeDevelopmentQueue()
+        try await until("general build opened its writer after scoped tasks") {
+            FileManager.default.fileExists(atPath: capturedThread.path)
+        }
+        try "# Latest specification during writer startup".write(to: change, atomically: true, encoding: .utf8)
+        try Data().write(to: releaseThread)
         try await until("deliberate resume after routine review", timeout: 15) {
             !workspace.building && !workspace.startingBuild && workspace.project?.developmentQueue?.isEmpty == true
         }
+        precondition(workspace.project?.developmentTaskRun?.queuedTaskID == specificationTask.id)
+        precondition(workspace.project?.developmentTaskRun?.brief == nil)
+        precondition(workspace.project?.buildRevision == workspace.revision)
+        let submitted = try json(directory.appendingPathComponent("turn-started.json"))
+        precondition((submitted["text"] as? String)?.contains("Specification revision: \(workspace.revision).") == true)
+        try FileManager.default.removeItem(at: capturedThread)
+        try FileManager.default.removeItem(at: releaseThread)
         precondition(workspace.project?.developmentQueuePaused == nil && workspace.project?.developmentQueueNotice == nil)
         print("Workspace reapproval markers, manual-routine queue handoff, general build ordering and run-next-only passed")
     }

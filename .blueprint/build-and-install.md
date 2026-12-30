@@ -1,10 +1,10 @@
 # Build & Install toolbar action
 
-Keep the existing Build hammer unchanged. The separate **Build & Install** action beside **Open in Editor** uses an install/package icon, not another hammer. A package with a downward arrow is the preferred visual direction; the exact native symbol is flexible. Use “Build & Install” for the tooltip and accessibility label.
+Keep the existing Build controls unchanged. The separate native **Build & Install** action beside **Open in Editor** uses a circled hammer. Use “Build & Install” for the tooltip and accessibility label.
 
-Show the action only when Blueprint detects a supported app target with a known local build and install workflow. Keep it hidden for unsupported or ambiguous projects. Detection reads local metadata without running project scripts.
+Show the action only after read-only detection resolves one supported local app target and build/install workflow for the selected project. The action is absent while eligibility is unknown or ambiguous and for unsupported projects. Selection changes invalidate the previous result immediately. Background refresh picks up configuration changes without running scripts, builds or agent calls. Approval and dispatch revalidate the reviewed target.
 
-The action opens the existing **Run task** or **Queue task** review card with the app, build script, candidate and install destination. The card has no automatic improvement routines. Approval uses the existing fresh development session and queue lifecycle. The development agent checks applicable project instructions and follows any established version or build increment convention. The helper verifies the reviewed target again at execution.
+The action opens the existing **Run task** or **Queue task** review card with the app and install destination visible in compact review. The full brief includes the build script and candidate. The card has no automatic improvement routines. Approval uses the existing fresh development session and queue lifecycle. The development agent checks applicable project instructions, runs the required validation and follows any established signing and version or build increment convention. Projects without versioning keep version metadata absent. If the target, install method or version policy is unclear, the agent asks before changing anything. The helper verifies the reviewed target again at execution. If verified instances fail to quit gracefully, the task stops and requires separate confirmation before any force-quit.
 
 ## Supported workflows
 

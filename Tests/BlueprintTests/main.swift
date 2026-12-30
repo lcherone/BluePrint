@@ -145,6 +145,9 @@ func testSuggestedNextSteps() throws {
     reviewed[0].priority = .low
     reviewed[0].prioritySetByUser = true
     reviewed[1].status = .pending
+    precondition(ImprovementWorkItem.initialRecommendationFilter([]) == "Suggested")
+    precondition(ImprovementWorkItem.initialRecommendationFilter(items) == "Suggested")
+    precondition(ImprovementWorkItem.initialRecommendationFilter(Array(reviewed.prefix(2))) == "All")
     let nextReport = "Blueprint next step: routine high | review  keyboard focus | Reproduced again | Verify focus."
     reviewed = ImprovementWorkItem.mergeSuggestions(nextReport, turn: "turn-two", into: reviewed)
     precondition(reviewed.count == 3 && reviewed[0].id == items[0].id)
@@ -154,10 +157,28 @@ func testSuggestedNextSteps() throws {
     let repeatedReport = Message(role: "development", text: "Reproduced again", developmentTurnID: "turn-two")
     let adjacentReport = Message(role: "development", text: "Another finding", developmentTurnID: "turn-three")
     let wrongRole = Message(role: "user", text: "User context", developmentTurnID: "turn-one")
+    precondition(items[0].recommendationEvidenceTurn == originalReport.developmentTurnID)
+    precondition(reviewed[0].recommendationEvidenceTurn == repeatedReport.developmentTurnID)
+    precondition(reviewed[0].recommendationSourceReport(in: [originalReport, wrongRole])?.developmentTurnID != reviewed[0].recommendationEvidenceTurn)
     precondition(reviewed[0].recommendationSourceReport(in: [originalReport, repeatedReport, wrongRole, adjacentReport])?.id == repeatedReport.id)
     precondition(reviewed[0].recommendationSourceReport(in: [originalReport, wrongRole, adjacentReport])?.id == originalReport.id)
     precondition(reviewed[0].recommendationSourceReport(in: [repeatedReport, wrongRole, adjacentReport])?.id == repeatedReport.id)
     precondition(reviewed[0].recommendationSourceReport(in: [wrongRole, adjacentReport]) == nil)
+    var retained = reviewed
+    for repeatIndex in 1...12 {
+        retained = ImprovementWorkItem.mergeSuggestions(nextReport, turn: "repeat-\(repeatIndex)", into: retained)
+    }
+    precondition(retained[0].suggestion?.sourceTurns.count == 10)
+    precondition(retained[0].suggestion?.sourceTurns.prefix(2) == ["turn-one", "turn-two"])
+    precondition(retained[0].suggestion?.sourceTurns.last == "repeat-12")
+    let replay = "Blueprint next step: routine high | Review keyboard focus | Earlier partial evidence | Verify focus."
+    retained = ImprovementWorkItem.mergeSuggestions(replay, turn: "turn-two", into: retained)
+    precondition(retained[0].suggestion?.reason == "Reproduced again")
+    precondition(retained[0].recommendationSourceReport(in: [originalReport, repeatedReport])?.id == repeatedReport.id)
+    // Older records may already have lost the evidence turn from their bounded history.
+    retained[0].suggestion?.sourceTurns.removeAll { $0 == "turn-two" }
+    retained = ImprovementWorkItem.mergeSuggestions(replay, turn: "turn-two", into: retained)
+    precondition(retained[0].suggestion?.reason == "Reproduced again")
     let repeatedUnchanged = ImprovementWorkItem.mergeSuggestions(report, turn: "turn-two", into: items)
     precondition(repeatedUnchanged[0].recommendationSourceReport(in: [originalReport, repeatedReport])?.id == originalReport.id)
     let repeatedAfterReview = ImprovementWorkItem.mergeSuggestions(nextReport, turn: "turn-two", into: [items[0]].map {
@@ -559,6 +580,23 @@ func testPlanningContextAndLinks() throws {
     priorQueue.restoreDevelopmentQueue()
     precondition(priorQueue.developmentQueue?.first?.brief == "Approved scope")
     precondition(priorQueue.developmentQueue?.first?.originalRequest == "Original request")
+    var mixedQueue = restoredQueue
+    let scoped = restoredQueue.developmentQueue![0]
+    var general = scoped
+    general.id = UUID()
+    general.brief = nil
+    general.reviewReason = "Specification changed since this task was approved."
+    var lateScoped = scoped
+    lateScoped.id = UUID()
+    lateScoped.reviewReason = "Specification changed while preparing the queued task."
+    var referenceReview = scoped
+    referenceReview.id = UUID()
+    referenceReview.reviewReason = "Reference images changed or are unavailable."
+    mixedQueue.developmentQueue = [general, scoped, lateScoped, referenceReview]
+    mixedQueue.restoreDevelopmentQueue()
+    precondition(mixedQueue.developmentQueue?.map(\.id) == [scoped.id, lateScoped.id, referenceReview.id, general.id])
+    precondition(mixedQueue.developmentQueue?.map(\.reviewReason) == [nil, nil, referenceReview.reviewReason, nil])
+    precondition(mixedQueue.developmentQueuePaused == true)
     var preflight = restoredQueue
     let queuedID = preflight.developmentQueue![0].id
     preflight.developmentQueue?[0].dispatching = true
@@ -629,6 +667,18 @@ func testPlanningContextAndLinks() throws {
                                                 summary: "Verified the selected typography.", taskOutcome: .complete)
     let namedReport = presentationProject.messages.last!
     precondition(DevelopmentReportPresentation(message: namedReport, preview: namedReport.text)?.title == "Review typography")
+    presentationProject.recordDevelopmentUpdate(turnID: "warned", title: "Review typography", state: "completed",
+                                                summary: "Delivered", taskOutcome: .complete, activityWarning: true)
+    presentationProject.recordDevelopmentUpdate(turnID: "warned", title: "Review typography", state: "completed",
+                                                summary: "Recovered report", taskOutcome: .complete)
+    presentationProject.recordDevelopmentUpdate(turnID: "later", title: "Later delivery", state: "completed",
+                                                summary: "Delivered", taskOutcome: .complete)
+    let reloaded = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(presentationProject))
+    let warned = reloaded.messages.first { $0.developmentTurnID == "warned" }!
+    let warningPresentation = DevelopmentReportPresentation(message: warned, preview: warned.text)
+    precondition(warningPresentation?.activityWarning == true && warningPresentation?.outcome == .complete)
+    precondition(reloaded.messages.last?.developmentActivityWarning == nil)
+
     precondition(namedReport.text.hasPrefix("**Development task: Review typography** · "))
     var progress = DevelopmentProgress()
     progress.applyPlan(["plan": [["step": "Inspect", "status": "completed"], ["step": "Verify", "status": "inProgress"]]], redacting: { $0 })
@@ -718,6 +768,15 @@ func testPlanningContextAndLinks() throws {
     let otherCandidate = otherRoot.appendingPathComponent("dist/Blueprint.app")
     try FileManager.default.createDirectory(at: candidate, withIntermediateDirectories: true)
     try FileManager.default.createDirectory(at: otherCandidate, withIntermediateDirectories: true)
+    let origin = ".blueprint/evidence/README.md"
+    precondition(ArtifactLinkDestination.resolve(URL(string: "#finding")!, root: selectedRoot.path, originatingArtifact: origin) == .artifact(origin))
+    precondition(ArtifactLinkDestination.resolve(URL(string: "../Project%20state.md#finding")!, root: selectedRoot.path, originatingArtifact: origin) == .artifact(".blueprint/Project state.md"))
+    precondition(ArtifactLinkDestination.resolve(URL(string: "../../docs/getting-started.md")!, root: selectedRoot.path, originatingArtifact: origin) == .projectFile("docs/getting-started.md"))
+    precondition(ArtifactLinkDestination.resolve(URL(string: "../../../outside.md")!, root: selectedRoot.path, originatingArtifact: origin) == .unsupported)
+    precondition(ArtifactLinkDestination.resolve(URL(string: "../../dist/Blueprint.app")!, root: selectedRoot.path, originatingArtifact: origin) == .localBlueprintUpdate)
+    let outsideAlias = selectedRoot.appendingPathComponent("outside")
+    try FileManager.default.createSymbolicLink(at: outsideAlias, withDestinationURL: otherRoot)
+    precondition(ArtifactLinkDestination.resolve(URL(string: "../../outside/dist/Blueprint.app")!, root: selectedRoot.path, originatingArtifact: origin) == .unsupported)
     precondition(ArtifactLinkDestination.resolve(URL(string: "dist/Blueprint.app")!, root: selectedRoot.path) == .localBlueprintUpdate)
     precondition(ArtifactLinkDestination.resolve(URL(string: "./dist/Blueprint.app")!, root: selectedRoot.path) == .localBlueprintUpdate)
     precondition(ArtifactLinkDestination.resolve(candidate, root: selectedRoot.path) == .localBlueprintUpdate)

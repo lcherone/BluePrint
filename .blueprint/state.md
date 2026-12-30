@@ -4,7 +4,26 @@
 
 The [audit and ten prioritised follow-up tasks](product-audit-2026-12-30.md) record the broad source review, installed-app observations, isolated native workflow checks and documentation inspection. Nine independent local regression suites passed, along with a separate native WebKit run. The full Workspace suite failed at a retention-sensitive recovery assertion at line 1133. Its saved fixture retained the expected command, recovered terminal marker and final report exactly once. The full test gate remains open. Native findings include heading links that produce an error, conflicting completion-warning presentation, an awkward empty routine editor, cramped Build token metadata and inconclusive pointer dragging. The audit used a disposable source snapshot while the separate live development run continued.
 
+## Workbook links and activity retention (30 December 2026)
+
+- The specification reader resolves relative links from their originating document, opens in-project source and guide files through the scoped editor action, and uses the Outline's rendered heading targets for same-document and cross-document fragments. Missing headings produce an explicit error. Recognized update links continue through candidate review.
+- Workspace test checkpoints use the saved discarded-record count plus the retained count. The quiet terminal recovery fixture checks one submission, one recovered command, one terminal marker and one summary through rollover at the existing 500-record limit.
+- The focused model and view checks passed for nested and encoded paths, traversal and symlink rejection, the reviewed candidate route, accented and duplicate headings, and exclusion of fenced code. Native heading click-through remains open.
+- All local regression suites passed across runs. The full Workspace suite passed the quiet recovery case across rollover. The isolated native WebKit rerun passed desktop and mobile rendering, script and network isolation, and stalled preview handling after the sandbox stopped the renderer in the combined run.
+
+## Saved delivery warnings (30 December 2026)
+
+- Recorded activity failures accompany the saved turn report in chat and its full reader. The current Build summary and project sidebar show a warning for completed work with recorded failures. The agent's result and terminal status remain available, and queue progression uses the existing delivery outcome.
+- The model, native view, inspector and Workspace recovery suites passed. The recovery fixture recorded a failed Computer Use action followed by successful independent verification and a complete result. The warning remained visible in the project status and saved report. The model fixture confirmed that recovery and a later successful report preserve the original warning across serialization.
+- Native comparison of the revised warning surfaces and installed-app verification remain open. The warning reports an observed failure, even if subsequent work succeeded. The available activity records do not reliably establish that a later action resolved a specific failure.
+
 ## Build state
+
+The signed delivery-warning candidate at `dist/Blueprint.app` is version 0.5.7 build 13, dated 2026-12-30 12:59:03 UTC with source fingerprint `fe7e2ccaa7880f680b4345a6534510f41482191670b5bb2766ef772c8828ea09`. The production build and strict recursive signature verification passed. The focused delivery and queue suites also passed. The candidate is available through **Check for local Blueprint update**.
+
+The signed workbook navigation candidate at `dist/Blueprint.app` is version 0.5.7 build 13, dated 2026-12-30 12:48:20 UTC with source fingerprint `8b986e91c8e5d8a78acc55e50c7376234080deb1ee0f975cdb707054990fac7e`. The production build and strict recursive signature verification passed. It is available through **Check for local Blueprint update**.
+
+The signed reading-position candidate at `dist/Blueprint.app` is version 0.5.7 build 13, dated 2026-12-30 12:42:20 UTC with source fingerprint `d7c18efaf1fb8c1b3abb2256a9db94cfa4e7d4e1e468c9fa97fafee164b5d7ed`. The production build and strict recursive signature verification passed. The candidate is available through **Check for local Blueprint update**.
 
 The signed Build visibility trace candidate at `dist/Blueprint.app` is version 0.5.7 build 12 dated 2026-12-30 10:31:47 UTC, with source fingerprint `24f1f9a674f8daff14f39e29a79eebc2266c87e3b6a5c58507365130bd509d87`. The production build, strict recursive signature verification and focused inspector suite passed. The candidate was neither launched nor installed.
 
@@ -85,6 +104,43 @@ The earlier 20:25:52 UTC candidate passed strict recursive signature verificatio
 - The note editor points to **Review prepared task** and the queue card’s **Dismiss prepared task** control. That control also has a tooltip matching its accessible name.
 - The focused recommendation Workspace and view suites passed. The Workspace scenario verified that a saved note leaves an existing draft intact and that dismissing the draft preserves the recommendation. Preparing again captured the revised note in a new draft. The changed note instructions and tooltip were not exercised in a native window.
 - The signed candidate at `dist/Blueprint.app`, version 0.5.6 build 11 dated 01:24:13 UTC, passed strict deep signature verification and was left for local update review.
+
+### Recommendation row readability (30 December 2026)
+
+- The focused model checks verified singular and plural recommendation labels and editable priority eligibility. Closed rows display static priority with a finding-specific accessible label. Action buttons use a vertical fallback when the horizontal layout is too wide.
+- The model, view and recommendation Workspace suites passed. The deterministic Workspace fixture covered approval, stale scope review, automatic implementation and reopening completed findings.
+- Native captures of the isolated SwiftUI review at 520 and 760 points showed static **High priority** on the dismissed row and an editable priority menu on the suggested row. The English action labels fit horizontally at both widths. The captures did not exercise the vertical fallback, keyboard traversal or VoiceOver.
+- The production build and strict recursive signature verification passed for `dist/Blueprint.app`, version 0.5.7 build 12, dated 10:34:21 UTC. The candidate was left for local update review.
+
+### Recommendation evidence provenance (30 December 2026)
+
+- Repeated findings retain the original report and the report behind the current evidence within the existing ten-source limit. Replaying the evidence report preserves the displayed reason and proposed action, including for older records whose source list already lost that report.
+- Focused model checks verified rollover after twelve repeats, correct source report lookup, and replay of an older record. The recommendation Workspace scenario passed its approval, stale scope, automatic implementation and reopening checks. Native report navigation and keyboard traversal were outside these checks.
+- The production build and strict recursive signature verification passed for `dist/Blueprint.app`, version 0.5.7 build 12, dated 10:38:28 UTC. The candidate was left for local update review.
+
+### Related recommendation reports (30 December 2026)
+
+- The review labels a fallback **View related report** when the exact evidence report is unavailable. The action's accessible name uses the same wording and identifies the finding.
+- Focused model and native view suites passed. Model assertions distinguished original evidence, updated evidence, and an older fallback report. The updated labels were not exercised in a live recommendation sheet.
+- The production build and strict recursive signature verification passed for `dist/Blueprint.app`, version 0.5.7 build 12, dated 10:40:52 UTC.
+
+### Recommendation history opening filter (30 December 2026)
+
+- If all saved recommendations have left Suggested, Next steps opens All so the reader sees the recorded findings immediately. A fresh review still opens Suggested when new findings exist or there is no history.
+- The focused model suite verified the opening decision for empty, suggested, and history-only records. The initial filter was not exercised in a live recommendation sheet.
+- The production build and strict recursive signature verification passed for `dist/Blueprint.app`, version 0.5.7 build 12, dated 10:43:00 UTC.
+
+### Recommendation bulk approval and opening filter (30 December 2026)
+
+- The bulk approval header now describes the scope across filters. When there are no eligible suggestions, it distinguishes history with no new suggestions from new suggestions already linked to drafts or approved work. Batch eligibility and approval handling are unchanged.
+- Source inspection found that an older sheet appearance handler overrode the model's All selection for saved history. Removing the handler lets the model's selection reach the sheet and keeps the reader's filter in view state.
+- Focused model, native view and mock Workspace recommendation checks passed. The Workspace fixture covered approval, stale-scope review, automatic implementation and reopening a completed recommendation. The new header copy and opening filter still need live sheet verification, along with keyboard focus traversal and VoiceOver.
+- The signed `dist/Blueprint.app` candidate is version 0.5.7 build 12, dated 10:45:32 UTC. Strict recursive signature verification passed.
+
+### Focus after closing a recommendation note or report (30 December 2026)
+
+- Source inspection showed that closing either sheet always requested focus on the original row action. A live update can move the row out of the active filter, disable note editing, or remove the available report. The review now falls back to the status filter when the original control is unavailable.
+- Live keyboard focus restoration, Tab traversal and VoiceOver remain unverified. The native interaction requires Full Keyboard Access and Accessibility permission in the isolated fixture.
 
 ### Live Build catch-up after scrolling (30 December 2026)
 
@@ -270,6 +326,12 @@ This verifies the rendered queue flow against the recording writer. The earlier 
 
 - Build renders the latest portion of long streaming agent responses using the same display budget as Plan. It indicates when earlier text is omitted. The copy button still copies the full available redacted response, and short responses display in full.
 - The focused view suite passed. A standalone AppKit text layout fixture used 100 matched updates per case after warmup, at 300- and 560-point widths. For roughly 24,000-character prose and multiline responses, the 95th percentile fell from 5.79–7.33 ms to 1.85–2.16 ms, including preview preparation. Short responses took 0.019–0.020 ms before and 0.023–0.024 ms after. These results measure isolated layout without the application window or display presentation. Earlier native fixture attachment timeouts remain the blocker for matched input timings, screenshots and a hitch trace.
+
+### Build reading position after search (30 December 2026)
+
+- Opening search from the Build timeline saves the first visible activity row and its viewport offset while Latest is paused. Closing search refreshes the unfiltered feed before restoring that row in the bounded page. A missing row falls back to Latest, and switching projects or starting a new run discards the saved position.
+- The focused inspector and view suites passed. A disposable 470 × 730 point native window hosted the real Build inspector with synthetic saved commands, fixture-driven search actions and a separate store. Replaying the previous close handler moved row 39 at −45.5 points to row 43 at −29.5 points and resumed Latest. With the fix, an untouched search restored row 39 at −45.5 points. A second search, with a query, result paging and scrolling, a no-match query and an event arriving during search, restored row 36 at −25.5 points. A later event held that position. Latest advanced when originally active. Removing the anchor fell back to Latest, and switching projects opened the new feed at its own Latest.
+- Native measurements came from layout and scroll geometry in the disposable window. The installed application and managed account were outside the verification scope.
 
 ### Build timeline during live previews and saved search (28 December 2026)
 
@@ -672,6 +734,22 @@ The final documented `./scripts/test.sh` suite passed, including all 15 Rust tes
 
 ### Reviewed Build & Install
 
+Eligibility is now positively gated by background, read-only workflow detection. The toolbar omits the hammer while eligibility is unknown, ambiguous or unsupported. Project changes invalidate the prior result immediately, and polling updates eligibility after configuration changes. Opening the task review uses the detected target and destination. Approval, dispatch and execution revalidate the target.
+
+The focused Workspace, installer and view suites passed. The Workspace fixture verified selection changes, configuration polling in both directions, idle and busy review, and stale approval rejection. The disposable installer verified preservation on build or validation failure, signed versioned and unversioned replacement, and Blueprint's candidate-only handoff. The isolated native accessibility tree showed the named hammer beside Open in VS Code, its removal on the website fixture, its return on switching back, Run task with the destination in idle review, and Queue task while the mock turn remained active.
+
+The candidate at `dist/Blueprint.app` is Blueprint 0.5.7 build 13, dated 2026-12-30 12:27:49 UTC with source fingerprint `ba53c58060417cdea8c3d49ffccc4a2944e23ed4f25fb8d47bd292aa8a34e1ea`. Strict recursive signature verification passed. Installing and relaunching the live copy remain part of the user-reviewed local update.
+
+#### Earlier toolbar revision
+
+The 30 December toolbar revision uses a circled hammer beside Open in Editor, asks for details when it cannot identify a single supported workflow, and shows the install destination in compact task review. The approved brief asks the user to resolve ambiguous target, version or installation details before any changes. It directs the agent to the documented validation and signing workflow and preserves absent version metadata.
+
+The focused installer, Workspace approval and view suites passed. The installer fixture kept a live disposable process running when its build failed, preserved the old bundle on rejection, installed signed versioned and unversioned replacements, and deferred Blueprint's self-install to its existing updater. The Workspace fixture exercised idle approval, serial queue approval during an active build, and rejection of changed targets. The signed Blueprint 0.5.7 build 13 candidate passed strict signature verification at `dist/Blueprint.app`.
+
+In an isolated native window with mock transport, the accessibility tree placed the circled hammer immediately after Open in VS Code. Clicking it opened the Run task review with the identified app and destination visible. Dismissing the review left the separate Build task action available. The fixture quit normally. The installed Blueprint was left running, so replacing and relaunching that copy remains part of the existing user-reviewed updater.
+
+#### Earlier implementation evidence
+
 The toolbar now offers a separate package and down-arrow action beside Open in Editor for a known single macOS app target. It prepares a Run task or Queue task card and uses the existing fresh development lifecycle. The [workflow contract](build-and-install.md) describes Blueprint's deferred self-update and the single-target declaration for other projects.
 
 The signed fixture rejected unsupported and ambiguous targets without invoking the build script. It preserved the prior installed bundle on build failure, invalid executable or signature, stale output and refused quit. The successful fixture checked the quit request's identity and location and verified the signed replacement's version, build and destination. The packaged helper also completed and verified a first install into a disposable directory. The Blueprint fixture produced a signed candidate without entering the quit/install path.
@@ -739,3 +817,21 @@ Blueprint now retains the reported terminal error and additional details, the re
 Focused Workspace recovery, transport, relay responsiveness, inspector, native view, model/persistence and Rust checks passed. The recovery fixture verified an interrupted turn with exact error details, history refresh and retry eligibility. The signed candidate was built at 10:07:02 UTC and passed strict deep signature verification. This change has not been installed or exercised through a live managed development run.
 
 The dated conversation report now retains the termination reason alongside the agent report and delivery status. The focused model and mock Workspace recovery checks passed. The interruption fixture confirmed that the report retained the exact upstream error message and additional details after history refresh and subsequent development runs. This follow-up has no live managed or installed-app verification.
+
+### Recommendation follow-up note limits
+
+The editor displays the trimmed character count and uses the same inclusive 4,000-character rule as storage. The draft retains its original text while editing. Saving trims only surrounding whitespace, clears a whitespace-only note and rejects an oversized note without replacing its saved value.
+
+The focused recommendation Workspace suite passed. The disposable project saved and reloaded padded and unpadded notes at 3,999 and 4,000 characters, retained the previous recommendation after both 4,001-character attempts, and persisted a cleared note. The fixture included internal whitespace and a multibyte grapheme. Native interaction with the note editor was not exercised.
+
+The signed local candidate is version 0.5.7 build 12. It passed strict deep signature verification and is available for local update review.
+
+### Approved queue progression across workbook changes, December 30
+
+Native Computer Use confirmed that the completed recommendation note-limit task left the queue paused with nine waiting entries. The first waiting task showed a specification-change review flag. Earlier successful development had updated the workbook, and the approval check compared the whole workbook revision at dispatch and again during writer startup.
+
+Approved scoped tasks now retain their exact scope and routine approval across evolving workbook revisions. General specification builds wait behind scoped tasks and use the current workbook when their writer starts. Queue restoration clears historical revision-only review flags and preserves the deliberate resume requirement. Changes to approved attachments, invalid Build & Install targets, failures and uncertain submissions still require the existing review or recovery flow.
+
+The focused model, Workspace queue, recommendation, Build & Install, proposal and delivery suites passed. Fixtures exercised workbook changes during recommendation planning and writer startup, the latest revision in a submitted general build, scoped-task priority and persisted legacy review migration, and exact attachment reapproval. Native verification observed the original stall; the revised installed workflow has not yet been exercised.
+
+The signed local candidate is version 0.5.7 build 12, built at 12:11:09 UTC with source fingerprint `92e6eb314967f020a1f0c9477fa432e36490fee199bbd9c16fa8269ed7c61a8b`. Strict deep signature verification passed. Installation remains subject to the local update review.

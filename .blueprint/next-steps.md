@@ -26,9 +26,13 @@ The overview projects only the recommendation count and highest-priority item. T
 
 The overview uses singular and plural count labels and retains a review entry point when there are no new recommendations. Completed and dismissed findings use readable static priority text. Open findings use that same text while decisions are unavailable and restore their priority menu when editing becomes available. Discuss prepares an editable Plan draft containing the selected finding's agent-reported reason, proposed action, recorded status, scope, latest result when distinct, and user follow-up when present. This keeps the selected context available even if it falls outside the bounded recent recommendation excerpt. The existing draft protection and explicit task review still apply. Reopening a completed recommendation selects Checklist. Reopening a dismissed one selects Suggested. The sheet explains when private-state persistence prevents changes.
 
-Opening the featured suggestion from chat puts that recommendation first in the Suggested filter for this review. The count button still opens the regular ranked list.
+Opening the featured suggestion from chat puts that recommendation first in the Suggested filter for this review. The count button opens the regular ranked list. When only saved history is available, the review opens on All. Live updates preserve the selected filter until the user changes it or takes an action that reveals a finding in another filter.
+
+Recommendation actions stack vertically when they need more space than the row provides. Static priority identifies its finding when read by assistive technology.
 
 The overview exposes the same singular or plural count to assistive technology. Closing the review returns focus to its opener. If the featured recommendation changed while the sheet was open, focus returns to the count button.
+
+Closing a recommendation note or report returns focus to the status filter when a live update makes its opener unavailable.
 
 Adding a recommendation to Checklist or reopening it brings the selected finding into view in the destination filter, even with a long list of existing findings.
 
@@ -44,11 +48,13 @@ The review sheet exposes individual controls for each recommendation. Linked tas
 
 **Prepare task** saves the recommendation’s draft and opens it for review immediately. **Review prepared task** reopens the selected recommendation's exact saved draft at the top of the existing development queue with its full brief expanded. The user can collapse the brief while other drafts keep their compact previews. The draft remains unapproved until the user chooses **Run task** or **Queue task**. Opening it preserves the saved draft order, waiting task order and unsent Plan input.
 
-**View source report** opens the development report behind the displayed evidence. It prefers a recorded update that changed the reason or proposed action, then the original report, then the newest retained report from a recorded source turn. A repeat that leaves the evidence unchanged keeps the existing source.
+**View source report** opens the development report behind the displayed evidence. If that report is unavailable, **View related report** opens the original report or the newest retained report from a recorded source turn. The accessible action name also distinguishes source and related reports. A repeat that leaves the evidence unchanged keeps the existing source.
+
+The bounded provenance list retains both the original report and the report behind the displayed evidence. Replaying either source preserves the existing evidence, including for older records whose provenance list already dropped the evidence report.
 
 When dismissing a recommendation that owns a task draft, Blueprint asks for confirmation before discarding that exact draft. The recommendation and its evidence remain available in Dismissed.
 
-Follow-up notes allow up to 4,000 characters after trimming surrounding whitespace. Saving a blank note clears it. An oversized edit leaves the previously saved note intact.
+The follow-up editor counts up to 4,000 characters after trimming surrounding whitespace. The draft retains its original spacing while editing. The editor disables Save for oversized notes and storage checks the same limit. Saving a blank note clears it. An oversized edit leaves the previously saved note intact.
 
 To bring a saved note into a fresh draft, open **Review prepared task**, use the draft card’s **Dismiss prepared task** control in the queue, and return to **Prepare task**. The recommendation and its saved note stay available.
 
@@ -59,6 +65,8 @@ If the selected entry leaves the waiting queue during the handoff, the queue exp
 
 **Approve** authorizes one saved recommendation for planning and implementation. **Approve all** shows the number of currently open, unreserved suggestions it will authorize in priority order across filters. A recommendation with a saved task draft stays on its explicit review path, and a recommendation with approved work retains its existing queue entry. Each new entry retains the approved recommendation, evidence and follow-up notes in the persistent development queue. The isolated planner prepares one scoped task against the project as it exists when that entry reaches the front of the queue. Its proposed plan is appended to the original approved scope, and the serial writer implements that task automatically. Subsequent recommendations are planned after earlier implementation finishes, so their plans reflect those changes. Ordinary discussion, checklist and manual Prepare task actions remain available.
 
-The recommendation review distinguishes waiting for planning, planning, ready to implement, implementing, a paused queue and a task that needs renewed review. **View in queue** reveals the exact approved entry in its existing position without changing the queue or its approval. Failed planning retains the request and pauses the queue for retry. Completed work uses the existing verified recommendation lifecycle. Existing paused queues stay paused, and relaunch still requires deliberate resume. Approval does not authorize unrelated tasks, automatic routines, artifact edits by the planner or tool approvals. Each plan retains the workbook revision supplied when planning began. If the specification changes before implementation, the queue pauses for the existing task review, including when Blueprint observes the edit while planning is still in progress.
+The recommendation review distinguishes waiting for planning, planning, ready to implement, implementing, a paused queue and a task that needs renewed review. **View in queue** reveals the exact approved entry in its existing position without changing the queue or its approval. Failed planning retains the request and pauses the queue for retry. Completed work uses the existing verified recommendation lifecycle. Existing paused queues stay paused, and relaunch still requires deliberate resume. Approval does not authorize unrelated tasks, automatic routines, artifact edits by the planner or tool approvals. Each plan retains the workbook revision supplied when planning began. If the specification changes before implementation, the writer receives the refreshed workbook. The original approved recommendation remains the scope and the implementation plan is guidance within it.
+
+The review explains the scope of **Approve all** beside the button. When nothing is eligible, it distinguishes an empty Suggested list from a list whose suggestions all have saved drafts or approved work.
 
 Automatic planning uses a distinct isolated planner session and a preparation callback described as filling the already approved entry. Its tool list contains only read-only context tools and the plan submission callback. The normal chat planner still prevents duplicate task proposals and requires manual approval. Automatic planning must submit one valid plan before the existing entry can advance.

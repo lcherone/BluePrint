@@ -408,15 +408,10 @@ struct MainView: View {
                     .accessibilityLabel("Open project in Visual Studio Code")
                 if ws.buildInstallTarget != nil,
                    let helper = Bundle.main.url(forResource: "blueprint-build-install", withExtension: nil) {
-                    Button { ws.prepareBuildAndInstall(helper: helper) } label: {
-                        Label {
-                            Text("Build & Install")
-                        } icon: {
-                            HStack(spacing: 2) {
-                                Image(systemName: "shippingbox")
-                                Image(systemName: "arrow.down").font(.system(size: 10, weight: .semibold))
-                            }
-                        }.labelStyle(.iconOnly)
+                    Button {
+                        ws.prepareBuildAndInstall(helper: helper)
+                    } label: {
+                        Label("Build & Install", systemImage: "hammer.circle").labelStyle(.iconOnly)
                     }
                     .help("Build & Install")
                     .accessibilityLabel("Build & Install")
@@ -635,7 +630,7 @@ struct MainView: View {
     private func projectRowStatusColor(_ status: String, active: Bool) -> Color {
         if active && ws.approval != nil { return BlueprintForm.warning }
         if status == "Failed" { return BlueprintForm.failure }
-        if status == "Interrupted" { return BlueprintForm.warning }
+        if ["Interrupted", Project.activityWarningStatus].contains(status) { return BlueprintForm.warning }
         if status == DevelopmentTaskOutcome.complete.label { return BlueprintForm.success }
         if [DevelopmentTaskOutcome.incomplete.label, DevelopmentTaskOutcome.blocked.label,
             DevelopmentTaskOutcome.unconfirmed.label].contains(status) { return BlueprintForm.warning }
@@ -819,7 +814,8 @@ private struct ImprovementRunOverview: View {
                 .sheet(isPresented: $showSuggestions, onDismiss: {
                     finishRecommendationReview(visibleFeaturedID: suggestions.first?.id)
                 }) {
-                    NextStepSuggestionsView(featuredSuggestionID: featuredSuggestionID, onDiscuss: { item in
+                    NextStepSuggestionsView(initialFilter: ImprovementWorkItem.initialRecommendationFilter(allItems),
+                                            featuredSuggestionID: featuredSuggestionID, onDiscuss: { item in
                         recommendationToDiscuss = item
                         showSuggestions = false
                     }, onReviewTask: { destination in
@@ -900,6 +896,13 @@ private struct PreparedDevelopmentTaskCard: View {
             if ws.preparedTaskNeedsReview(task) {
                 Label("Specification changed since preparation. Review this brief against the current project before approving.", systemImage: "exclamationmark.circle")
                     .font(.caption).foregroundStyle(BlueprintForm.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let target = task.buildInstallTarget {
+                let destination = target.isBlueprint ? Bundle.main.bundleURL.standardizedFileURL.path : target.destination
+                LabeledContent("Install destination", value: destination)
+                    .font(.caption)
+                    .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if showFullBrief {
@@ -1031,8 +1034,8 @@ private struct DevelopmentQueueView: View {
                         ForEach(Array(tasks.enumerated()), id: \.element.id) { offset, task in
                             QueuedTaskRow(task: task, offset: offset,
                                           dragPrefix: "\(reorderToken.uuidString)/\(ws.selected?.uuidString ?? "")/",
-                                          canMoveUp: offset > 0 && tasks[offset - 1].dispatching != true,
-                                          canMoveDown: offset < tasks.count - 1 && tasks[offset + 1].dispatching != true,
+                                          canMoveUp: offset > 0 && tasks[offset - 1].dispatching != true && tasks[offset - 1].isSpecificationBuild == task.isSpecificationBuild,
+                                          canMoveDown: offset < tasks.count - 1 && tasks[offset + 1].dispatching != true && tasks[offset + 1].isSpecificationBuild == task.isSpecificationBuild,
                                           onReview: { review(task) },
                                           onRemove: {
                                               if task.dispatching == true { removing = task }
@@ -1225,12 +1228,16 @@ private struct QueuedTaskRow: View {
                       systemImage: activeDispatch ? "hourglass" : "exclamationmark.circle")
                     .font(.caption).foregroundStyle(activeDispatch ? BlueprintForm.secondaryText : BlueprintForm.warning)
             } else if ws.queuedTaskNeedsReview(task) {
-                Label(task.reviewReason ?? "Specification changed · review before running", systemImage: "exclamationmark.circle")
+                Label(task.reviewReason ?? "Review required", systemImage: "exclamationmark.circle")
                     .font(.caption).foregroundStyle(BlueprintForm.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if task.needsRecommendationPlan == true && !planningTask {
                 Label("Queued for planning", systemImage: "list.bullet").font(.caption).foregroundStyle(BlueprintForm.secondaryText)
+            }
+            if task.isSpecificationBuild && !dispatching {
+                Text("Runs after scoped tasks using the latest specification")
+                    .font(.caption).foregroundStyle(BlueprintForm.secondaryText)
             }
             HStack(spacing: 8) {
                 Text(routineSummary).font(.caption).foregroundStyle(BlueprintForm.secondaryText)
@@ -1309,7 +1316,7 @@ private struct QueuedTaskReviewSheet: View {
                 .font(.callout).foregroundStyle(BlueprintForm.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
             if ws.queuedTaskNeedsReview(task) {
-                Label(task.reviewReason ?? "The specification has changed since this task was approved.", systemImage: "exclamationmark.circle")
+                Label(task.reviewReason ?? "Review required", systemImage: "exclamationmark.circle")
                     .font(.callout).foregroundStyle(BlueprintForm.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -2855,7 +2862,7 @@ private struct ConversationReportPreview: View {
         if let report = DevelopmentReportPresentation(message: message, preview: text) {
             VStack(alignment: .leading, spacing: 7) {
                 let title = Text(report.title).font(.body.weight(.semibold))
-                let status = reportStatus(state: report.state, outcome: report.outcome)
+                let status = reportStatus(state: report.state, outcome: report.outcome, activityWarning: report.activityWarning)
                 let heading = ViewThatFits(in: .horizontal) {
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
                         title.fixedSize(horizontal: true, vertical: false)
@@ -2868,6 +2875,9 @@ private struct ConversationReportPreview: View {
                 }
                 if selectable { heading.textSelection(.enabled) }
                 else { heading }
+                if report.activityWarning {
+                    Text(Project.activityWarningDetail).font(.caption).foregroundStyle(BlueprintForm.warning)
+                }
                 narrative(report.narrative)
             }.frame(maxWidth: .infinity, alignment: .leading)
         } else {
@@ -2886,11 +2896,13 @@ private struct ConversationReportPreview: View {
     }
 
     /// Attribute the delivery result separately from the lifecycle state, including an icon for non-color recognition.
-    private func reportStatus(state: String, outcome: DevelopmentTaskOutcome?) -> some View {
+    private func reportStatus(state: String, outcome: DevelopmentTaskOutcome?, activityWarning: Bool) -> some View {
         HStack(spacing: 6) {
             if let outcome {
-                Label(outcome.label, systemImage: outcome == .complete ? "checkmark.circle" : "exclamationmark.circle")
-                    .foregroundStyle(outcome == .complete ? BlueprintForm.success : BlueprintForm.warning)
+                let success = outcome == .complete && !activityWarning
+                Label(outcome == .complete && activityWarning ? Project.activityWarningStatus : outcome.label,
+                      systemImage: success ? "checkmark.circle" : "exclamationmark.circle")
+                    .foregroundStyle(success ? BlueprintForm.success : BlueprintForm.warning)
                 Text("·").foregroundStyle(BlueprintForm.secondaryText).accessibilityHidden(true)
             }
             Text(state).foregroundStyle(BlueprintForm.secondaryText)
@@ -3011,7 +3023,8 @@ private struct ActiveConversationRow: View, Equatable {
         lhs.projectID == rhs.projectID && lhs.message.id == rhs.message.id && lhs.message.role == rhs.message.role &&
         lhs.message.text == rhs.message.text && lhs.message.images == rhs.message.images &&
         lhs.message.recordedAt == rhs.message.recordedAt && lhs.message.status == rhs.message.status &&
-        lhs.message.changedFiles == rhs.message.changedFiles && lhs.message.developmentOutcome == rhs.message.developmentOutcome && lhs.message.developmentProgress == rhs.message.developmentProgress
+        lhs.message.changedFiles == rhs.message.changedFiles && lhs.message.developmentOutcome == rhs.message.developmentOutcome && lhs.message.developmentActivityWarning == rhs.message.developmentActivityWarning &&
+        lhs.message.developmentProgress == rhs.message.developmentProgress
     }
 
     var body: some View {
@@ -3115,6 +3128,7 @@ struct MessageView: View, Equatable {
         lhs.message.text == rhs.message.text && lhs.message.status == rhs.message.status &&
         lhs.message.images == rhs.message.images && lhs.message.changedFiles == rhs.message.changedFiles &&
         lhs.message.recordedAt == rhs.message.recordedAt && lhs.message.developmentOutcome == rhs.message.developmentOutcome &&
+        lhs.message.developmentActivityWarning == rhs.message.developmentActivityWarning &&
         lhs.message.developmentProgress == rhs.message.developmentProgress && lhs.streaming == rhs.streaming && lhs.precedingRequest?.id == rhs.precedingRequest?.id &&
         lhs.selectable == rhs.selectable
     }
@@ -3242,6 +3256,10 @@ struct FullMessageReader: View {
                 Spacer()
                 BlueprintCopyButton(title: "Copy message", text: message.text)
                 Button("Done", action: onDone).keyboardShortcut(.cancelAction)
+            }
+            if message.developmentActivityWarning == true {
+                Label(Project.activityWarningDetail, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(BlueprintForm.warning)
             }
             if loading {
                 ProgressView("Preparing message…").frame(maxWidth: .infinity).frame(height: 140)

@@ -26,7 +26,13 @@ struct Inspector: View {
     @State private var confirmDiscardDraft = false
     @State private var savedDocument: Artifact?
     @State private var showRevisionDetails = false
-    @State private var outlineTarget: Int?
+    /// Identify the rendered document and block for an outline or link jump.
+    private struct DocumentJump: Equatable {
+        let path: String
+        let block: Int
+    }
+
+    @State private var outlineTarget: DocumentJump?
     /// Comparison breakpoints match the available card width after the panel insets and gap.
     private enum PanelLayout: Equatable { case compact, stacked, mobilePair, pair }
     @State private var panelLayout = PanelLayout.stacked
@@ -90,8 +96,8 @@ struct Inspector: View {
             DispatchQueue.main.async { panelLayout = layout }
         }
         .onAppear { restoreSpecificationEditor(); pinViewedArtifacts() }
-        .onChange(of: ws.selected) { _, _ in comparisonPage = 0; imagePage = 0; generatedPage = 0; referencePage = 0; buildActivity = BuildActivityFeed(); restoreSpecificationEditor(); pinViewedArtifacts(); imagePrompt = ""; historyReview = nil }
-        .onChange(of: ws.selectedArtifact) { _, _ in pinViewedArtifacts(); outlineTarget = nil }
+        .onChange(of: ws.selected) { _, _ in comparisonPage = 0; imagePage = 0; generatedPage = 0; referencePage = 0; outlineTarget = nil; buildActivity = BuildActivityFeed(); restoreSpecificationEditor(); pinViewedArtifacts(); imagePrompt = ""; historyReview = nil }
+        .onChange(of: ws.selectedArtifact) { _, _ in pinViewedArtifacts() }
         .onChange(of: ws.artifacts.map(\.path)) { _, _ in pinViewedArtifacts() }
         .onChange(of: draft) { _, _ in checkpointSpecificationEditor() }
         .onChange(of: original) { _, _ in checkpointSpecificationEditor() }
@@ -530,7 +536,9 @@ struct Inspector: View {
 
     /// Jump to a recognized heading without changing the file or its private draft.
     private func documentOutline(_ doc: Artifact) -> some View {
-        DocumentOutline(text: doc.text, compact: compactInspector) { outlineTarget = $0 }.equatable()
+        DocumentOutline(text: doc.text, compact: compactInspector) {
+            outlineTarget = DocumentJump(path: doc.path, block: $0)
+        }.equatable()
     }
 
     /// Keep document navigation native, with a stable scroll target for each parsed heading.
@@ -540,13 +548,20 @@ struct Inspector: View {
                 Color.clear.frame(height: 1).id(-1).accessibilityHidden(true)
                 MarkdownView(text: doc.text, lazyBlocks: true).equatable().padding(.vertical, 4)
             }
-            .id(doc.path)
-            .onChange(of: outlineTarget) { _, target in
-                guard let target else { return }
-                proxy.scrollTo(target, anchor: .top)
+            .onChange(of: outlineTarget, initial: true) { _, target in
+                guard let target, target.path == doc.path else { return }
+                proxy.scrollTo(target.block, anchor: .top)
                 outlineTarget = nil
             }
-            .environment(\.openURL, OpenURLAction { url in ws.openArtifactLink(url) ? .handled : .systemAction })
+            .id(doc.path)
+            .environment(\.openURL, OpenURLAction { url in
+                let handled = ws.openArtifactLink(url, originatingArtifact: doc.path) { artifact, fragment in
+                    guard let block = MarkdownBlocks.headingID(in: artifact.text, fragment: fragment) else { return false }
+                    outlineTarget = DocumentJump(path: artifact.path, block: block)
+                    return true
+                }
+                return handled ? .handled : .systemAction
+            })
         }
     }
 

@@ -745,6 +745,8 @@ for line in sys.stdin:
                         elif "mock computer interaction recovery quiet" not in text:
                             event_item(thread, turn, dict(computer, status="failed", error={"message": "input_required did not complete within 10 MRTR rounds"}))
                         if "mock computer interaction recovery natural recovery" in text:
+                            event_item(thread, turn, {"type": "commandExecution", "id": f"natural-check-{turn['id']}",
+                                "status": "completed", "command": "fixture independent verification", "exitCode": 0})
                             event_item(thread, turn, {"type": "agentMessage", "id": f"natural-recovery-{turn['id']}", "text": "Recovered without interruption.\nBlueprint task result: complete"})
                             complete(thread, turn, "completed")
                 elif "fixture repeated progress" in text:
@@ -863,7 +865,8 @@ for line in sys.stdin:
                         "status": "completed", "command": "mock workflow helper", "exitCode": 1})
                     complete(thread, turn, "failed")
                 elif ("mock immediate build" in text or "build & install reviewfixture (local.blueprint.review-fixture)." in text
-                      or "build & install blueprint (local.blueprint.desktop)." in text or early):
+                      or "build & install blueprint (local.blueprint.desktop)." in text
+                      or (prompt.startswith("Implement the current Blueprint specification") and (folder / "complete-specification-build").exists()) or early):
                     event_item(thread, turn, {"type": "commandExecution", "id": "fixture-inspect-" + turn["id"],
                         "status": "completed", "command": "read fixture context", "exitCode": 0})
                     event_item(thread, turn, {"type": "mcpToolCall", "id": "fixture-tool-" + turn["id"], "server": "cua_repl", "tool": "js",

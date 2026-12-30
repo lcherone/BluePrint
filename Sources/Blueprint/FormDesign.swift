@@ -648,6 +648,11 @@ struct ConversationWindow {
         end = upper == total ? nil : upper
     }
 
+    /// Keep the retained anchor in the same part of the bounded window after history changes.
+    mutating func restore(_ index: Int, precedingRows: Int, total: Int) {
+        end = min(total, max(0, index - precedingRows) + capacity)
+    }
+
     /// Hold the current window while the reader is reviewing history as new messages arrive.
     mutating func freeze(total: Int) {
         if end == nil { end = total }

@@ -17,6 +17,7 @@ import Network
             checkBuildActivityFeed()
             await checkBackgroundActivityProjection()
             try await checkRetainedActivityDisclosures()
+            await checkActivityReadingAnchor()
         checkBuildCompletionReport()
             checkSnapshotPaths()
             try await checkSnapshotTimeout()
@@ -28,27 +29,90 @@ import Network
         try await checkWebKit()
     }
 
+    /// Verify partially clipped anchors survive append and retention and fail closed when removed.
+    @MainActor private static func checkActivityReadingAnchor() async {
+        let project = UUID()
+        let events = (0..<24).map { "Command · completed\nfixture row \($0)" }
+        let initial = await BuildActivityFeed().projected(events, excludingSummary: nil,
+                                                          history: .init(projectID: project, discardedCount: 0))!.feed
+        let rows = initial.displayRows(compact: false, includingEarlier: true, expanded: [])
+        let frames = Dictionary(uniqueKeysWithValues: rows.enumerated().map { index, row in
+            (initial.presentationID(for: row.id), CGRect(x: 0, y: index * 40, width: 300, height: 40))
+        })
+        let viewport = CGRect(x: 0, y: 247, width: 300, height: 200)
+        guard let anchor = BuildActivityReadingAnchor.capture(frames: frames, viewport: viewport) else {
+            preconditionFailure("Expected the partially visible activity row")
+        }
+        precondition(anchor.id == .event(6) && anchor.offset == -7 && anchor.precedingRows == 6)
+        precondition(anchor.scrollOffset(in: frames) == 247)
+        let updated = await initial.projected(Array(events.dropFirst(3)) + ["Command · completed\nappended"], excludingSummary: nil,
+                                              history: .init(projectID: project, discardedCount: 3))!.feed
+        let retained = updated.displayRows(compact: false, includingEarlier: true, expanded: [])
+        let index = retained.firstIndex { updated.presentationID(for: $0.id) == anchor.id }!
+        var window = ConversationWindow(capacity: 16)
+        window.restore(index - retained.startIndex, precedingRows: anchor.precedingRows, total: retained.count)
+        precondition(window.range(total: retained.count) == 0..<16)
+        precondition(window.range(total: retained.count + 4) == 0..<16)
+        precondition(anchor.scrollOffset(in: [anchor.id: CGRect(x: 0, y: 120, width: 300, height: 40)]) == 127)
+
+        let trimmed = await updated.projected(Array(events.dropFirst(7)), excludingSummary: nil,
+                                               history: .init(projectID: project, discardedCount: 7))!.feed
+        precondition(!trimmed.displayRows(compact: false, includingEarlier: true, expanded: [])
+            .contains { trimmed.presentationID(for: $0.id) == anchor.id })
+        precondition(anchor.scrollOffset(in: [:]) == nil)
+        precondition(BuildActivityReadingAnchor.capture(frames: frames, viewport: .zero) == nil)
+        print("Build activity reading anchor passed")
+    }
+
     /// Verify trace IDs survive reevaluation and change on reopening or switching projects.
     @MainActor private static func checkBuildVisibilityTrace() {
-        var events: [BuildTimingTrace.Marker] = []
-        BuildTimingTrace.reentryCapture = { _, marker, _ in events.append(marker) }
+        var markers: [BuildTimingTrace.Marker] = []
+        var ids: [UInt64] = []
+        BuildTimingTrace.reentryCapture = { id, marker, _ in
+            markers.append(marker)
+            ids.append(id)
+        }
         defer {
             BuildTimingTrace.observeVisibleBuild(project: nil)
             BuildTimingTrace.reentryCapture = nil
         }
         let project = UUID()
+        // Toolbar opens Build, and reevaluation preserves the visible interval.
         BuildTimingTrace.observeVisibleBuild(project: project)
         let first = BuildTimingTrace.returnID
         BuildTimingTrace.observeVisibleBuild(project: project)
         precondition(first != 0 && BuildTimingTrace.returnID == first)
+        BuildTimingTrace.mark(.buildBodyEvaluation)
+        // Picker leaves Build and returns to the same project.
         BuildTimingTrace.observeVisibleBuild(project: nil)
         precondition(BuildTimingTrace.returnID == 0)
+        BuildTimingTrace.mark(.activityCheckpoint)
         BuildTimingTrace.observeVisibleBuild(project: project)
-        let reopened = BuildTimingTrace.returnID
-        precondition(reopened > first)
+        let returned = BuildTimingTrace.returnID
+        precondition(returned > first)
+        // Closing and reopening the inspector keeps Build selected.
+        var expectedMarkers: [BuildTimingTrace.Marker] = [.returnInput, .buildBodyEvaluation, .returnEnd, .returnInput]
+        var expectedIDs = [first, first, first, returned]
+        for _ in 0..<2 {
+            let closing = BuildTimingTrace.returnID
+            BuildTimingTrace.observeVisibleBuild(project: nil)
+            BuildTimingTrace.observeVisibleBuild(project: nil)
+            precondition(BuildTimingTrace.returnID == 0)
+            BuildTimingTrace.mark(.activityCheckpoint)
+            BuildTimingTrace.observeVisibleBuild(project: project)
+            let reopened = BuildTimingTrace.returnID
+            precondition(reopened > closing)
+            expectedMarkers += [.returnEnd, .returnInput]
+            expectedIDs += [closing, reopened]
+        }
+        let previous = BuildTimingTrace.returnID
         BuildTimingTrace.observeVisibleBuild(project: UUID())
-        precondition(BuildTimingTrace.returnID > reopened)
-        precondition(events == [.returnInput, .returnEnd, .returnInput, .returnEnd, .returnInput])
+        let switched = BuildTimingTrace.returnID
+        precondition(switched > previous)
+        BuildTimingTrace.observeVisibleBuild(project: nil)
+        precondition(markers == expectedMarkers + [.returnEnd, .returnInput, .returnEnd])
+        precondition(ids == expectedIDs + [previous, switched, switched])
+        print("Verified Build visibility marker order, fresh return IDs and hidden activity isolation")
     }
 
     /// Verify the selected region and annotations are flattened into the same image at its native dimensions.

@@ -33,6 +33,11 @@ import Combine
         """)
         precondition(blocks.map(\.kind) == ["heading", "prose", "quote", "divider", "list", "table", "prose", "code"])
         precondition(blocks[1].body == "#ordinary hash text")
+        let headingDocument = "## Café & Navigation\n\n## Café & Navigation\n\n```md\n# Hidden\n```"
+        let headings = MarkdownBlocks.parse(headingDocument).filter { $0.kind == "heading" }
+        precondition(MarkdownBlocks.headingID(in: headingDocument, fragment: "café--navigation") == headings[0].id)
+        precondition(MarkdownBlocks.headingID(in: headingDocument, fragment: "café--navigation-1") == headings[1].id)
+        precondition(MarkdownBlocks.headingID(in: headingDocument, fragment: "hidden") == nil)
         precondition(blocks[2].body == "A quote\nacross lines")
         let list = MarkdownBlocks.listItems(blocks[4].body)
         precondition(list.count == 2 && list[0].marker == "9." && list[0].text.contains("continues on another line") && list[1].marker == "10.")
