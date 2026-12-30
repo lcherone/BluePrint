@@ -82,6 +82,7 @@ struct Message: Codable, Identifiable {
     var changedFiles: [String]?
     var recordedAt: Date? = Date()
     var developmentTurnID: String?
+    var productTestUpdate: Bool?
     /// Actual recorded result, independent of the requested scope; absent in older records.
     var developmentOutcome: String?
     var developmentActivityWarning: Bool?
@@ -2182,7 +2183,7 @@ struct WorkbookCoverage: Codable, Equatable {
         \(inventory)
         Supporting reference paths (preserve and inspect relevant references):
         \(supporting)
-        \(statusInstruction) Confirm outstanding work against the current documents and code.
+        \(statusInstruction) Confirm outstanding work against the current documents and code. Treat .blueprint/test-findings.md as an attributed Test record. Implement only entries explicitly marked Outstanding confirmed work, and keep the managed document intact. Proposed, observation, dismissed and resolved entries do not authorize development; verify actual fixes through the Test retest lifecycle.
         In the final report, include exactly one plain-text line for each submitted Markdown path, before the task/routine result marker, in this format:
         Blueprint workbook: {"path":".blueprint/example.md","status":"remaining","detail":"Specific sections inspected, delivered and verified, and outstanding work or uncertainty."}
         Status must be one of reference (context, decisions, historical or deferred material reviewed), verified (all in-scope active requirements satisfied with concrete supporting evidence), remaining (any active requirements or checks outstanding), or review (ambiguous or unreadable). For mixed documents choose remaining or review if any in-scope requirement is unresolved. These are attributed agent reports; do not claim evidence you did not obtain. Include concrete check results and references in detail. A missing or conflicting entry leaves coverage unresolved.
@@ -4003,13 +4004,11 @@ enum ProjectStore {
             let old = try Data(contentsOf: destination)
             if (try? JSONDecoder().decode([Project].self, from: old)) == nil {
                 let backup = location.appendingPathComponent("projects-recovery-\(UUID().uuidString).json")
-                try old.write(to: backup, options: .atomic)
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
+                try writePrivateFile(old, to: backup)
             }
         }
         let data = try JSONEncoder().encode(projects)
-        try data.write(to: destination, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+        try writePrivateFile(data, to: destination)
         return ProjectStoreStamp.read(destination)
     }
 
@@ -4067,12 +4066,28 @@ enum ProjectStore {
             let old = try Data(contentsOf: path)
             if String(data: old, encoding: .utf8) == nil {
                 let backup = location.appendingPathComponent("planner-recovery-\(UUID().uuidString).md")
-                try old.write(to: backup, options: .atomic)
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
+                try writePrivateFile(old, to: backup)
             }
         }
-        try text.write(to: path, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+        try writePrivateFile(Data(text.utf8), to: path)
+    }
+
+    /// Stage a private write beside its destination so atomic replacement stays inside the store's directory.
+    private static func writePrivateFile(_ data: Data, to path: URL) throws {
+        let temporary = path.deletingLastPathComponent().appendingPathComponent(".blueprint-write-\(UUID().uuidString)")
+        let descriptor = Darwin.open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: temporary)
+        }
+        try handle.write(contentsOf: data)
+        try handle.close()
+        _ = try checkedItem(path, type: .typeRegular)
+        guard Darwin.rename(temporary.path, path.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 }
 

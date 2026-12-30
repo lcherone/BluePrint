@@ -2,6 +2,11 @@ import Foundation
 
 @main struct RelayResponsivenessChecks {
     @MainActor static func main() async throws {
+        if CommandLine.arguments.contains("--sustained-only") {
+            try await checkSustainedDelivery()
+            return
+        }
+        try await checkSustainedDelivery()
         let explicit = try Relay.codexPath(configured: "/usr/bin/true")
         precondition(explicit == "/usr/bin/true")
         for invalid in ["/", "/tmp/blueprint-nonexistent-codex-\(UUID())", "relative-executable"] {
@@ -208,4 +213,91 @@ import Foundation
         precondition(failed, "A failed durable write must prevent development submission")
         print("Coalesced project-store ordering and final flush checks passed")
     }
+
+    /// Drive a real pipe faster than a deliberately busy event consumer can drain it.
+    @MainActor static func checkSustainedDelivery() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let helper = directory.appendingPathComponent("sustained-helper")
+        let fixture = """
+        #!/usr/bin/env python3
+        import json, sys, time
+        def emit(**frame):
+            print(json.dumps(frame), flush=True)
+        for line in sys.stdin:
+            request = json.loads(line)
+            method = request.get("method")
+            if method == "initialize":
+                emit(id=request["id"], result="ok")
+            elif method == "burst":
+                for index in range(24000):
+                    if index == 12000:
+                        emit(id=700, method="item/commandExecution/requestApproval")
+                        emit(id=request["id"], result="accepted")
+                    emit(method="fixture/event", sequence=index, payload="x" * 4096)
+                    if index % 24 == 23:
+                        time.sleep(.004)
+                emit(method="turn/completed", sent=time.clock_gettime(time.CLOCK_MONOTONIC))
+                break
+        """
+        try fixture.write(to: helper, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
+        let relay = Relay(helper: helper, codex: "fixture")
+        defer {
+            relay.onEvent = nil
+            relay.stop()
+        }
+        try await relay.start()
+        var received = 0
+        var approvals = 0
+        var terminals = 0
+        var exits = 0
+        var peakIncoming = 0
+        var terminalLatency = 0.0
+        var maximumHeartbeat = 0.0
+        relay.onEvent = { event in
+            peakIncoming = max(peakIncoming, relay.queuedFrameCount + 1)
+            switch event["method"] as? String {
+            case "fixture/event":
+                precondition(event["sequence"] as? Int == received)
+                received += 1
+                let deadline = ProcessInfo.processInfo.systemUptime + 0.0005
+                while ProcessInfo.processInfo.systemUptime < deadline {}
+            case "item/commandExecution/requestApproval":
+                precondition(received == 12000 && event["id"] as? Int == 700)
+                approvals += 1
+            case "turn/completed":
+                precondition(received == 24000 && approvals == 1)
+                terminals += 1
+                terminalLatency = Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000 - (event["sent"] as! Double)
+            default:
+                precondition(event["localEvent"] as? String == "serverExited" && terminals == 1)
+                exits += 1
+            }
+        }
+        let start = ProcessInfo.processInfo.systemUptime
+        let heartbeat = Task {
+            var previous = start
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(10)) }
+                catch { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                maximumHeartbeat = max(maximumHeartbeat, now - previous)
+                previous = now
+            }
+        }
+        defer { heartbeat.cancel() }
+        let reply = try await relay.request("burst") as? String
+        precondition(reply == "accepted" && received >= 12000 && terminals == 0)
+        while exits == 0 && ProcessInfo.processInfo.systemUptime - start < 40 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(received == 24000 && approvals == 1 && terminals == 1 && exits == 1)
+        precondition(peakIncoming <= 20, "Sustained pipe reads queued more than one fixture batch")
+        print(String(format: "Sustained relay: %d ordered events, peak queue %d, terminal %.1f ms, max heartbeat %.1f ms, total %.2f s",
+                     received, peakIncoming, terminalLatency * 1000, maximumHeartbeat * 1000,
+                     ProcessInfo.processInfo.systemUptime - start))
+    }
+
 }

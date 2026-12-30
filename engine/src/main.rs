@@ -351,7 +351,85 @@ fn stage_file(
     result
 }
 
-/// Atomically replace data relative to a pinned directory, checking the observed content fingerprint.
+#[cfg(test)]
+thread_local! {
+    static BEFORE_ARTIFACT_COMMIT: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static AFTER_ARTIFACT_CAPTURE: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Move a directory entry without overwriting any entry at the destination.
+fn rename_exclusive(parent: &fs::File, from: &CString, to: &CString) -> io::Result<()> {
+    let fd = parent.as_raw_fd();
+    if unsafe { libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_EXCL) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Capture the actual entry at commit before validating the revision to discard.
+/// An exclusive rollback preserves both entries if an editor recreates the path.
+fn commit_existing_artifact(
+    root: &SelectedRoot,
+    relative: &str,
+    parent: &fs::File,
+    name: &CString,
+    expected: &Value,
+    replacement: Option<&CString>,
+) -> Result<()> {
+    let mut nonce = [0u64; 2];
+    unsafe { libc::arc4random_buf(nonce.as_mut_ptr().cast(), std::mem::size_of_val(&nonce)) };
+    let prefix = format!(".blueprint-recovery-{:016x}{:016x}", nonce[0], nonce[1]);
+    let mut recovery_name = prefix.into_bytes();
+    let suffix = b".backup";
+    if recovery_name.len() + 1 + name.as_bytes().len() + suffix.len() <= 255 {
+        recovery_name.push(b'-');
+        recovery_name.extend_from_slice(name.as_bytes());
+    }
+    recovery_name.extend_from_slice(suffix);
+    let recovery = CString::new(recovery_name)?;
+
+    rename_exclusive(parent, name, &recovery)
+        .map_err(|error| format!("Concurrent edit conflict at {relative}: {error}"))?;
+    #[cfg(test)]
+    AFTER_ARTIFACT_CAPTURE.with(|hook| hook.borrow_mut().take().map(|run| run()));
+    let recovery_path =
+        Path::new(relative).with_file_name(std::ffi::OsStr::from_bytes(recovery.as_bytes()));
+    let result = (|| -> Result<()> {
+        let captured = read_pinned(parent, &recovery)?
+            .map(|bytes| json!(hash(&bytes)))
+            .unwrap_or(Value::Null);
+        if captured != *expected {
+            return Err("Captured revision differs from the expected revision".into());
+        }
+        verify_parent_identity(root, relative, parent)?;
+        if let Some(staged) = replacement {
+            rename_exclusive(parent, staged, name)?;
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        return match rename_exclusive(parent, &recovery, name) {
+            Ok(()) => Err(format!("Concurrent edit conflict at {relative}: {error}").into()),
+            Err(rollback) => Err(format!(
+                "Concurrent edit conflict at {relative}: {error}. Restore failed ({rollback}). Captured entry retained as {} in the original directory.",
+                recovery_path.display()
+            ).into()),
+        };
+    }
+
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), recovery.as_ptr(), 0) } < 0 {
+        return Err(format!(
+            "Committed {relative}, but could not remove recovery entry {}: {}",
+            recovery_path.display(),
+            io::Error::last_os_error()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Publish replacement data relative to a pinned directory after checking its expected revision.
 fn replace_pinned(
     root: &SelectedRoot,
     relative: &str,
@@ -378,35 +456,18 @@ fn replace_pinned(
             return Err("Concurrent edit conflict".into());
         }
         verify_parent_identity(root, relative, &parent)?;
-        // On macOS, an originally absent file must still be absent at the atomic rename.
-        let status = if expected.is_null() {
-            unsafe {
-                libc::renameatx_np(
-                    parent.as_raw_fd(),
-                    temp_name.as_ptr(),
-                    parent.as_raw_fd(),
-                    name.as_ptr(),
-                    libc::RENAME_EXCL,
-                )
-            }
+        #[cfg(test)]
+        BEFORE_ARTIFACT_COMMIT.with(|hook| hook.borrow_mut().take().map(|run| run()));
+        if expected.is_null() {
+            rename_exclusive(&parent, temp_name, &name)?;
         } else {
-            unsafe {
-                libc::renameat(
-                    parent.as_raw_fd(),
-                    temp_name.as_ptr(),
-                    parent.as_raw_fd(),
-                    name.as_ptr(),
-                )
-            }
-        };
-        if status < 0 {
-            return Err(io::Error::last_os_error().into());
+            commit_existing_artifact(root, relative, &parent, &name, expected, Some(temp_name))?;
         }
         Ok(())
     })
 }
 
-/// Atomically replace an artifact only when its previously observed hash matches.
+/// Save an artifact only when its previously observed hash matches.
 fn write_artifact(
     root: &SelectedRoot,
     relative: &str,
@@ -453,9 +514,9 @@ fn remove_artifact(root: &SelectedRoot, relative: &str, expected: &Value) -> Res
         return Err("External edit conflict".into());
     }
     verify_parent_identity(root, relative, &parent)?;
-    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    #[cfg(test)]
+    BEFORE_ARTIFACT_COMMIT.with(|hook| hook.borrow_mut().take().map(|run| run()));
+    commit_existing_artifact(root, relative, &parent, &name, expected, None)?;
     Ok(json!(true))
 }
 
@@ -1615,6 +1676,103 @@ mod tests {
             "Rejected staged writes must clean up their own temporary file"
         );
         assert!(!project.join(relative).exists());
+    }
+
+    /// Write externally after the last pathname validation and before the commit syscall.
+    fn edit_in_commit_window(undo: bool) {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = SelectedRoot::open(fixture.path()).unwrap();
+        let relative = ".blueprint/example.md";
+        let saved = write_artifact(&root, relative, &Value::Null, "original").unwrap();
+        let path = root.path.join(relative);
+        let (ready, start) = mpsc::channel();
+        let (finished, resume) = mpsc::channel();
+        let editor_path = path.clone();
+        let editor = thread::spawn(move || {
+            start.recv().unwrap();
+            fs::write(editor_path, "concurrent user bytes").unwrap();
+            finished.send(()).unwrap();
+        });
+        BEFORE_ARTIFACT_COMMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                ready.send(()).unwrap();
+                resume.recv().unwrap();
+            }));
+        });
+        let result = if undo {
+            remove_artifact(&root, relative, &saved["hash"])
+        } else {
+            write_artifact(&root, relative, &saved["hash"], "replacement")
+        };
+        editor.join().unwrap();
+        let observed = fs::read_to_string(&path);
+        assert!(
+            result.is_err() && observed.as_deref().ok() == Some("concurrent user bytes"),
+            "commit returned {result:?}, final file {observed:?}"
+        );
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn save_commit_window_preserves_concurrent_edit() {
+        edit_in_commit_window(false);
+    }
+
+    #[test]
+    fn undo_commit_window_preserves_concurrent_edit() {
+        edit_in_commit_window(true);
+    }
+
+    #[test]
+    fn commit_conflict_retains_capture_if_editor_recreates_path() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = SelectedRoot::open(fixture.path()).unwrap();
+        let relative = ".blueprint/example.md";
+        let saved = write_artifact(&root, relative, &Value::Null, "original").unwrap();
+        let path = root.path.join(relative);
+        let edited = path.clone();
+        BEFORE_ARTIFACT_COMMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || fs::write(edited, "first edit").unwrap()));
+        });
+        let recreated = path.clone();
+        AFTER_ARTIFACT_CAPTURE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::write(recreated, "second edit").unwrap()
+            }));
+        });
+        let error = write_artifact(&root, relative, &saved["hash"], "replacement").unwrap_err();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second edit");
+        let mut entries = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|entry| entry != &path);
+        let recovery = entries.next().unwrap();
+        assert!(error
+            .to_string()
+            .contains(recovery.file_name().unwrap().to_str().unwrap()));
+        assert_eq!(fs::read_to_string(recovery).unwrap(), "first edit");
+        assert!(entries.next().is_none());
+    }
+
+    #[test]
+    fn commit_window_symlink_is_restored_without_following_it() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = SelectedRoot::open(fixture.path()).unwrap();
+        let relative = ".blueprint/example.md";
+        let saved = write_artifact(&root, relative, &Value::Null, "original").unwrap();
+        let path = root.path.join(relative);
+        let outside = root.path.join("outside");
+        fs::write(&outside, "outside bytes").unwrap();
+        let (link, target) = (path.clone(), outside.clone());
+        BEFORE_ARTIFACT_COMMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(target, link).unwrap();
+            }));
+        });
+        assert!(remove_artifact(&root, relative, &saved["hash"]).is_err());
+        assert_eq!(fs::read_link(path).unwrap(), outside);
+        assert_eq!(fs::read_to_string(outside).unwrap(), "outside bytes");
     }
 
     #[test]

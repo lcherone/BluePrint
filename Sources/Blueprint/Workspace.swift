@@ -221,7 +221,11 @@ import Combine
         didSet { BuildTimingTrace.mark(.startingBuildWrite) }
     }
     var error: String?
-    var approval: Approval?
+    private var pendingApproval: Approval?
+    var approval: Approval? {
+        get { hasActiveProductTest && !testingProduct ? nil : pendingApproval }
+        set { pendingApproval = newValue }
+    }
     private(set) var computerUseDecisions: [String: String] = [:]
     private(set) var buildLogRetention = BuildHistory.defaultRetention
     /// Present requests that need a user decision, including failed automatic responses.
@@ -229,7 +233,7 @@ import Combine
         if approvalError == nil, let approval, automaticApproval(for: approval) != nil { return nil }
         return approval
     }
-    var pendingApprovalCount: Int { (approval == nil ? 0 : 1) + approvalQueue.count }
+    var pendingApprovalCount: Int { hasActiveProductTest && !testingProduct ? 0 : (approval == nil ? 0 : 1) + approvalQueue.count }
     private(set) var submittingApproval = false
     private(set) var approvalError: String?
     var tab = "Specification"
@@ -273,6 +277,39 @@ import Combine
             if buildStopStatus != status { buildStopStatus = status }
         }
     }
+    #if BLUEPRINT_WORKSPACE_FOCUSED
+    @ObservationIgnored private var productTestStagingFixture: ((URL) throws -> Void)?
+    #endif
+    private var productTestActiveID: UUID?
+    private var productTestProjectID: UUID?
+    private var productTestPreparingSnapshot = false
+    private var productTestSubmitting = false
+    private var productTestStopping = false
+    private var productTestInterruptSent = false
+    private var productTestDeferredTerminal: String?
+    private var productTestWatch = TurnWatch()
+    private var productTestWorkbookTask: Task<Void, Never>?
+    private var productTestNotices: [UUID: String] = [:]
+    private var activeProductTestActivity = ""
+    private var activeProductTestSpecialists: [SpecialistActivity] = []
+
+    private var hasActiveProductTest: Bool { productTestActiveID != nil }
+    private var productTestProjectIndex: Int? {
+        guard hasActiveProductTest else { return nil }
+        return projects.firstIndex { $0.id == productTestProjectID }
+    }
+    private var activeProductTest: ProductTestRun? {
+        guard let i = productTestProjectIndex else { return nil }
+        return projects[i].productTestRuns?.last(where: { $0.id == productTestActiveID })
+    }
+    var productTestNotice: String? { selected.flatMap { productTestNotices[$0] } }
+    var productTestActivity: String { testingProduct ? activeProductTestActivity : "" }
+    var productTestSpecialists: [SpecialistActivity] { testingProduct ? activeProductTestSpecialists : [] }
+    var testingProduct: Bool { hasActiveProductTest && productTestProjectID == selected }
+    var stoppingProductTest: Bool { testingProduct && productTestStopping }
+    var productTestStopNeedsRetry: Bool { stoppingProductTest && !productTestInterruptSent && activeProductTest?.turnID != nil }
+    var latestProductTest: ProductTestRun? { project?.productTestRuns?.last }
+    var productTestFindings: [ProductTestFinding] { project?.productTestFindings ?? [] }
     private(set) var specialists: [SpecialistActivity] = [] {
         didSet { BuildTimingTrace.mark(.specialistsWrite) }
     }
@@ -469,7 +506,9 @@ import Combine
     var canComposeRequest: Bool {
         connected && projectPersistenceError == nil && queueAcceptanceID == nil && planningRecommendationTaskID == nil && !optimisingWorkbook && !preparingToQuit && !signingIn && !loginPending && !checkingAllowance && planningScopeReady && !openingProject && !startingBuild && !startingPlan && !planning && !imageGenerating && !applyingArtifact && !importingAttachments && !capturingAttachment
     }
-    var busy: Bool { planningRecommendationTaskID != nil || optimisingWorkbook || cleaningTemporaryFiles || queueAcceptanceID != nil || preparingToQuit || loadingProjects || privateStoreError != nil || signingIn || loginPending || checkingAllowance || planning || building || imageGenerating || startingPlan || startingBuild || applyingArtifact || importingAttachments || capturingAttachment || reconciling || openingProject }
+    var busy: Bool { hasActiveProductTest || !canSwitchProjects }
+    var canSwitchProjects: Bool { !productTestPreparingSnapshot && !projectSwitchBlocked }
+    private var projectSwitchBlocked: Bool { productTestWorkbookTask != nil || planningRecommendationTaskID != nil || optimisingWorkbook || cleaningTemporaryFiles || queueAcceptanceID != nil || preparingToQuit || loadingProjects || privateStoreError != nil || signingIn || loginPending || checkingAllowance || planning || building || imageGenerating || startingPlan || startingBuild || applyingArtifact || importingAttachments || capturingAttachment || reconciling || openingProject }
 
     /// Initialize the workspace with the local app store and bundled transport by default.
     init(relay: Relay? = nil, storeLocation: URL = ProjectStore.directory, preferences: UserDefaults = .standard, store: ProjectStoreWriter? = nil, openLoginURL: ((URL) -> Bool)? = nil, computerRecoveryDelay: Duration = .seconds(30), computerQuietDelay: Duration = .seconds(90)) {
@@ -528,6 +567,12 @@ import Combine
                     intent.discardUnpublishedStaging()
                     projects[i].ideaStudio?.creation = nil
                 }
+                historyChanged = true
+            }
+            if let offset = projects[i].productTestRuns?.indices.last,
+               let run = projects[i].productTestRuns?[offset], run.status.inProgress {
+                projects[i].productTestRuns?[offset].status = run.submissionPending || run.turnID != nil ? .uncertain : .interrupted
+                projects[i].productTestRuns?[offset].summary = "Blueprint reopened before the Test run ended. Review saved results before starting another test."
                 historyChanged = true
             }
             if BuildHistory.trim(&projects[i], to: buildLogRetention) { historyChanged = true }
@@ -612,7 +657,7 @@ import Combine
 
     /// Prevent cleanup while a development turn is active or its terminal state is unknown.
     var canCleanTemporaryFiles: Bool {
-        guard !busy, let project, project.buildSubmissionPending != true else { return false }
+        guard !busy, let project, project.buildSubmissionPending != true, latestProductTest?.status != .uncertain else { return false }
         let status = project.buildStatus.lowercased()
         return status != "building" && !status.contains("still active") && !status.contains("disconnected") && status != "history unavailable"
     }
@@ -622,7 +667,13 @@ import Combine
         guard selected == projectID, canCleanTemporaryFiles else { return ["Wait for development and history reconciliation to finish."] }
         cleaningTemporaryFiles = true
         defer { cleaningTemporaryFiles = false; scheduleQueuedDevelopment() }
-        return await Task.detached(priority: .utility) { TemporaryStorage.clean(entries) }.value
+        let retained = Set(productTestFindings.compactMap(\.snapshotScreenshotRun).map {
+            TemporaryStorage.runFolder(project: projectID, run: $0).path
+        })
+        let protected = entries.filter { retained.contains($0.path) }
+        let eligible = entries.filter { !retained.contains($0.path) }
+        let failures = await Task.detached(priority: .utility) { TemporaryStorage.clean(eligible) }.value
+        return failures + protected.map { "\($0.name): contains a screenshot awaiting review or publication." }
     }
 
     /// Connect to Codex using managed ChatGPT authentication only.
@@ -677,6 +728,7 @@ import Combine
                 await self.checkLiveDevelopmentTurn()
                 await self.checkLivePlanningTurn()
                 await self.checkLiveImageTurn()
+                await self.checkLiveProductTestTurn()
             }
         }
     }
@@ -1055,7 +1107,7 @@ import Combine
 
     /// Switch the active project and reload its portable artifacts.
     func select(_ id: UUID?) {
-        guard !busy, id != selected else { return }
+        guard canSwitchProjects, id != selected else { return }
         if let id {
             guard let target = projects.firstIndex(where: { $0.id == id }) else { return }
             if projects[target].removedFromWorkspace == true { projects[target].removedFromWorkspace = nil }
@@ -1093,7 +1145,10 @@ import Combine
         }
         openingProject = true
         Task {
-            defer { openingProject = false }
+            defer {
+                openingProject = false
+                if productTestNotice == nil { scheduleProductTestWorkbook() }
+            }
             do { try await bindProject(project) }
             catch { connected = false; status = "Project unavailable · reconnect"; report(error) }
         }
@@ -1232,6 +1287,7 @@ import Combine
             projects[i].improvementWorkItems?[offset].status = item.status == .completed ? .pending : .suggested
         }
         persist()
+        if projects[i].productTestFindings?.contains(where: { $0.id == id }) == true { markProductTestWorkbookPending() }
         return true
     }
 
@@ -1281,6 +1337,10 @@ import Combine
                 approvedRoutines: [], shortTitle: item.title, scopeRevision: queueScopeRevision)
             task.needsRecommendationPlan = true
             projects[i].developmentQueue = (projects[i].developmentQueue ?? []) + [task]
+            if let finding = projects[i].productTestFindings?.firstIndex(where: { $0.id == id }) {
+                projects[i].productTestFindings?[finding].approved = true
+                projects[i].productTestWorkbookPending = true
+            }
             accepted = true
         }
         guard accepted else { return false }
@@ -1489,6 +1549,7 @@ import Combine
         historyPolling?.cancel()
         discardStagedInferenceMessage()
         if planning { finishPlan("interrupted") }
+        if hasActiveProductTest { finishProductTest("disconnected", reason: "Blueprint closed before test termination was confirmed.") }
         if building { finishBuild("interrupted", reason: "Blueprint was closed while development was active.") }
         if imageGenerating {
             if let i = index, projects[i].messages.last?.status == "pending" {
@@ -2666,7 +2727,8 @@ import Combine
         let documents = artifacts.filter { $0.isMarkdown }.map(\.path)
         let objective = brief == nil && !documents.isEmpty ? "Implement the current Blueprint specification in the selected workspace." : "Work in the selected workspace."
         let coverage = brief == nil ? "\n" + WorkbookCoverage.instruction(artifacts, supportingFiles: supportingWorkbookFiles) : ""
-        let references = "\n" + PlannerContext.developmentRouting(artifacts, topic: brief ?? "", selected: selectedArtifact) + coverage + "\n"
+        let testRecordPolicy = documents.contains(ProductTestWorkbook.path) ? "\nKeep the generated .blueprint/test-findings.md intact. Record implementation evidence in the relevant requirements or status document. Files named test-findings-external-edits-*.md are historical evidence.\n" : ""
+        let references = "\n" + PlannerContext.developmentRouting(artifacts, topic: brief ?? "", selected: selectedArtifact) + coverage + testRecordPolicy + "\n"
         let warning = artifactWarnings.isEmpty ? "" : " \(artifactWarnings.count) artifact(s) could not be read during the last scan; confirm relevant requirements before proceeding.\n" + PlannerContext.bounded(artifactWarnings.joined(separator: "\n"), bytes: 2000)
         let task = brief.map { "\nFor this turn, implement only this explicitly requested scope:\n" + $0 } ?? " Implement the confirmed requirements."
         let sourceContext = originalRequest.map {
@@ -3499,6 +3561,10 @@ import Combine
 
     /// Schedule the next task after both planning and development have finished.
     private func scheduleQueuedDevelopment() {
+        if !busy, connected, project?.productTestWorkbookPending == true, productTestNotice == nil {
+            scheduleProductTestWorkbook()
+            if productTestWorkbookTask != nil { return }
+        }
         if let pending = pendingWorkbookStatus, selected == pending.projectID, connected, !busy,
            projectPersistenceError == nil {
             pendingWorkbookStatus = nil
@@ -3523,7 +3589,7 @@ import Combine
         }
         guard connected, !busy, projectPersistenceError == nil,
               let project, project.workbookApplication == nil, project.developmentQueuePaused != true, hasWaitingDevelopmentTasks,
-              queueDispatchID == nil, planningRecommendationTaskID == nil else { return }
+              queueDispatchID == nil, planningRecommendationTaskID == nil, productTestWorkbookTask == nil else { return }
         let projectID = project.id
         Task { [weak self] in
             guard let self, self.selected == projectID else { return }
@@ -3533,7 +3599,7 @@ import Combine
 
     /// Dispatch through the existing writer, allowance, history and approval boundary.
     private func dispatchQueuedDevelopment() async {
-        guard !busy, let i = index, let task = projects[i].developmentQueue?.first,
+        guard !busy, productTestWorkbookTask == nil, let i = index, let task = projects[i].developmentQueue?.first,
               projects[i].workbookApplication == nil, projects[i].developmentQueuePaused != true, queueDispatchID == nil else { return }
         if let nextOnly = queueRunOnceID, nextOnly != task.id {
             queueRunOnceID = nil
@@ -4467,6 +4533,11 @@ import Combine
 
     /// Present actual server requests serially and pause routine time while awaiting a decision.
     private func enqueueApproval(_ request: Approval) {
+        if hasActiveProductTest {
+            if pendingApproval == nil { approvalError = nil; pendingApproval = request } else { approvalQueue.append(request) }
+            activeProductTestActivity = "Waiting for your input"
+            return
+        }
         buildWatch.record()
         if approval == nil { approvalError = nil; approval = request } else { approvalQueue.append(request) }
         pauseRoutineTime()
@@ -4485,6 +4556,10 @@ import Combine
     private func advanceApprovalQueue() {
         approvalError = nil
         approval = approvalQueue.isEmpty ? nil : approvalQueue.removeFirst()
+        if hasActiveProductTest {
+            if pendingApproval == nil && !productTestStopping { activeProductTestActivity = "Reviewing the product…" }
+            return
+        }
         if approval == nil, !stopBuildRequested {
             updateActivity(computerInteractionStall == nil ? "Working…" : "Computer Use stalled · checking for recovery")
             resumeRoutineTime()
@@ -4507,6 +4582,7 @@ import Combine
 
     /// Resolve the applicable project policy or remembered application choice for a supported request.
     private func automaticApproval(for request: Approval) -> (allow: Bool, reason: String)? {
+        if hasActiveProductTest { return nil }
         if let app = request.computerApp {
             if project?.developmentApprovals?.allowComputerUse == true {
                 return (true, "project policy")
@@ -4535,13 +4611,15 @@ import Combine
 
     /// Return the user’s actual approval or question response to the development server.
     func answerApproval(_ allow: Bool, requestID: UUID, answers: [String: String] = [:], remember: Bool = false, automaticReason: String? = nil) async {
-        guard building, !submittingApproval, let approval, approval.id == requestID, let projectID = selected else { return }
+        guard building || testingProduct, !submittingApproval, let approval, approval.id == requestID, let projectID = selected else { return }
+        let testRunID = testingProduct ? productTestActiveID : nil
+        if testRunID != nil && (productTestStopping || (approval.computerApp == nil && approval.method != "item/tool/requestUserInput")) { return }
         // Once Stop is pending, do not send a queued decision until the interrupt resolves or can be retried.
-        guard !stopBuildRequested || (!buildInterruptSent && buildTurn != nil) else { return }
+        guard testingProduct || !stopBuildRequested || (!buildInterruptSent && buildTurn != nil) else { return }
         submittingApproval = true; approvalError = nil
         defer {
             submittingApproval = false
-            if self.approval?.id != requestID { answerAutomaticApproval() }
+            if self.pendingApproval?.id != requestID { answerAutomaticApproval() }
         }
         do {
             let response = try approval.response(allow: allow, answers: answers)
@@ -4553,18 +4631,20 @@ import Combine
                 }
             }
             try await relay.send(["id": approval.requestID, "result": response])
-            if remember, let app = approval.computerApp {
+            if remember, testRunID == nil, let app = approval.computerApp {
                 computerUseDecisions[app] = allow ? "accept" : "decline"
                 preferences.set(computerUseDecisions, forKey: "computerUseDecisions")
             }
             if let message = approval.historyMessage(for: response), let i = projects.firstIndex(where: { $0.id == projectID }) {
                 flushBuildActivity()
-                projects[i].events.append(redacted(automaticReason.map { message + "\nAutomatic decision from " + $0 } ?? message)); persist()
+                if let testRunID {
+                    if productTestActiveID == testRunID { appendProductTestDiagnostic(message) }
+                } else { projects[i].events.append(redacted(automaticReason.map { message + "\nAutomatic decision from " + $0 } ?? message)); persist() }
             }
-            guard self.approval?.id == requestID else { return }
+            guard self.pendingApproval?.id == requestID else { return }
             advanceApprovalQueue()
         } catch {
-            if self.approval?.id == requestID { approvalError = redacted(error.localizedDescription) }
+            if self.pendingApproval?.id == requestID { approvalError = redacted(error.localizedDescription) }
             else { report(error) }
         }
     }
@@ -4926,6 +5006,7 @@ import Combine
                 projects[i].improvementSequenceStatus = state.capitalized
             }
         }
+        if let i = index, projects[i].productTestFindings?.isEmpty == false { projects[i].productTestWorkbookPending = true }
         routineLastPassConfirmed = false
         pendingPasses = []; activePass = nil; latestImprovementUpdate = ""; developmentBrief = nil; buildRunID = nil; submittingBuildTurn = false; submittedDevelopmentTurn = false; buildInterruptSent = false; deferredBuildTerminals.removeAll()
         buildWatch = TurnWatch()
@@ -4996,12 +5077,14 @@ import Combine
                 persist()
             }
             finishPlan("disconnected"); clearPlannerSession(); finishBuild("disconnected", reason: event["reason"] as? String ?? "The Codex connection closed without a termination reason.")
+            if hasActiveProductTest { finishProductTest("disconnected", reason: event["reason"] as? String) }
             if let reason = event["reason"] as? String, !reason.isEmpty { error = redacted(reason) }
             if imageGenerating { Task { await finishImage("disconnected") } }
             relay.stop(); return
         }
         guard let method = event["method"] as? String else { return }
         let params = event["params"] as? JSON ?? [:]
+        if receiveProductTestEvent(event, method: method, params: params) { return }
         if method == "thread/tokenUsage/updated" {
             guard let usage = ThreadTokenUsage(params) else { return }
             if planning, TurnRouting.accepts(params, thread: planThread, turn: planTurn, previous: previousPlanTurn, submitting: submittingPlanTurn),
@@ -5797,5 +5880,877 @@ import Combine
             } catch { message = error.localizedDescription }
         }
         try? await relay.send(["id": requestID, "result": ["success": success, "contentItems": [["type": "inputText", "text": message]]]], connectionID: connectionID)
+    }
+}
+
+// MARK: - Product testing
+
+extension Workspace {
+    /// A new review requires a stable project and no unresolved review submission.
+    var canStartProductTest: Bool {
+        connected && !busy && !isIdea && projectScope.isReady && projectPersistenceError == nil &&
+            project?.workbookApplication == nil && latestProductTest?.status != .uncertain
+    }
+
+    /// Retain the project's testing preferences independently of its development routines.
+    func saveProductTestConfiguration(_ configuration: ProductTestConfiguration) {
+        guard !testingProduct, let i = index, !projects[i].isIdea else { return }
+        projects[i].productTestConfiguration = configuration
+        persist()
+    }
+
+    #if BLUEPRINT_WORKSPACE_FOCUSED
+    /// Inject a fixture mutation at the final pre-handoff boundary.
+    func setProductTestStagingFixture(_ inject: ((URL) throws -> Void)?) {
+        productTestStagingFixture = inject
+    }
+    #endif
+
+    /// Begin a distinct, subscription-backed review against a disposable copy of the selected project.
+    func startProductTest(_ configuration: ProductTestConfiguration, continuing: Bool = false) async {
+        guard canStartProductTest, let i = index, let project else { return }
+        let projectID = project.id
+        if let error = configuration.exclusionError { productTestNotices[projectID] = error; return }
+        guard configuration.valid else { return }
+        guard configuration.mode != .retest || productTestFindings.contains(where: { !$0.resolved }) else { return }
+        guard !hasWaitingDevelopmentTasks || project.developmentQueuePaused == true else {
+            productTestNotices[projectID] = "Pause the development queue or let its waiting work finish before testing."
+            return
+        }
+        let previous = latestProductTest
+        let run = ProductTestRun(configuration: configuration, revision: revision, findings: productTestFindings,
+                                 continuing: continuing ? previous?.checks : nil)
+        let id = run.id
+        productTestProjectID = projectID
+        productTestActiveID = id
+        productTestPreparingSnapshot = true
+        productTestStopping = false
+        productTestInterruptSent = false
+        productTestDeferredTerminal = nil
+        productTestWatch = TurnWatch()
+        activeProductTestSpecialists = []
+        productTestNotices[projectID] = nil
+        activeProductTestActivity = "Checking included usage…"
+        tab = "Test"
+        projects[i].productTestConfiguration = configuration
+        projects[i].productTestRuns = Array(((projects[i].productTestRuns ?? []) + [run]).suffix(10))
+        persist()
+        var unverifiedSnapshot: URL?
+        defer {
+            if let folder = unverifiedSnapshot { try? FileManager.default.removeItem(at: folder) }
+        }
+        do {
+            try await checkAllowance()
+            guard productTestActiveID == id else { return }
+            guard !productTestStopping else { finishProductTest("interrupted"); return }
+            await reconcile()
+            guard productTestActiveID == id else { return }
+            guard !productTestStopping else { finishProductTest("interrupted"); return }
+            guard let current = self.project, !current.buildStatus.contains("still active"), current.buildStatus != "History unavailable" else {
+                throw BlueprintError(message: "The previous development turn is unconfirmed. Reconcile it before testing.")
+            }
+            guard await refresh(force: true), connected, projectScope.isReady else {
+                throw BlueprintError(message: "Could not read the current project workbook.")
+            }
+            try await flushProjectCheckpoint()
+            guard productTestActiveID == id else { return }
+            guard !productTestStopping else { finishProductTest("interrupted"); return }
+            let reviewedRequirements = artifacts.filter(\.isMarkdown)
+            let reviewedRevision = revision
+            updateProductTestRun { $0.revision = reviewedRevision }
+            activeProductTestActivity = "Preparing an isolated project snapshot…"
+            let sourceRoot = project.root
+            let snapshot = try await Task.detached(priority: .userInitiated) {
+                try Self.copyProductTestSnapshot(projectID: projectID, runID: id, root: sourceRoot, exclusions: configuration.exclusions)
+            }.value
+            let folder = snapshot.folder
+            unverifiedSnapshot = folder
+            guard productTestActiveID == id else { return }
+            updateProductTestRun { current in
+                current.snapshotFingerprint = snapshot.fingerprint
+                current.artifactFingerprint = snapshot.artifactFingerprint
+                current.copiedFiles = snapshot.files
+                if continuing && (previous?.revision != reviewedRevision || previous?.snapshotFingerprint != snapshot.fingerprint) {
+                    current.checks = current.checks.map { ProductTestCheck(id: $0.id, title: $0.title) }
+                }
+            }
+            guard !productTestStopping else { finishProductTest("interrupted"); return }
+            guard await refresh(force: true), revision == reviewedRevision else {
+                throw BlueprintError(message: "The workbook changed during snapshot preparation. Retry against its current revision.")
+            }
+            #if BLUEPRINT_WORKSPACE_FOCUSED
+            try productTestStagingFixture?(folder)
+            #endif
+            let evidence = try await Task.detached(priority: .userInitiated) {
+                try snapshot.verify()
+                let stagedRequirements = reviewedRequirements.filter { artifact in
+                    let url = folder.appendingPathComponent(artifact.path)
+                    return (try? Data(contentsOf: url)) == Data(artifact.text.utf8)
+                }
+                return ProductTestRequirementEvidence(revision: reviewedRevision, artifacts: stagedRequirements)
+            }.value
+            guard productTestActiveID == id else { return }
+            guard !productTestStopping else { finishProductTest("interrupted"); return }
+            updateProductTestRun { $0.requirementEvidence = evidence }
+            try requireCurrentAllowance()
+            productTestPreparingSnapshot = false
+            unverifiedSnapshot = nil
+            activeProductTestActivity = "Connecting specialist review session…"
+            var config = inferenceBudget.config
+            config["features.multi_agent_v2"] = true
+            config["agents.max_concurrent_threads_per_session"] = configuration.agentLimit
+            config["sandbox_workspace_write.exclude_tmpdir_env_var"] = true
+            config["sandbox_workspace_write.exclude_slash_tmp"] = true
+            var params: JSON = ["cwd": folder.path, "sandbox": "workspace-write", "approvalPolicy": "on-request", "approvalsReviewer": "user",
+                                "modelProvider": "openai", "runtimeWorkspaceRoots": [folder.path], "allowProviderModelFallback": false,
+                                "config": config, "developerInstructions": "Dedicated product review. Only use the disposable test snapshot and synthetic fixtures. Do not change product source, workbook, user data or installed apps. Do not seek broader filesystem, network or command permissions. Only interact with explicitly reviewed applications. Report findings and precise coverage; no implementation."]
+            let chosenModel = developmentModel
+            if !chosenModel.isEmpty { params["model"] = chosenModel }
+            let response = try await relay.request("thread/start", params) as? JSON
+            guard productTestActiveID == id else { return }
+            guard !productTestStopping else { finishProductTest("interrupted"); return }
+            guard let thread = SessionBoundary.developmentThread(response, root: folder.path),
+                  let sandbox = response?["sandbox"] as? JSON,
+                  sandbox["excludeTmpdirEnvVar"] as? Bool == true, sandbox["excludeSlashTmp"] as? Bool == true,
+                  chosenModel.isEmpty || response?["model"] as? String == chosenModel else {
+                throw BlueprintError(message: "Codex did not confirm the isolated test workspace and restricted writable temporary roots. The review did not start.")
+            }
+            updateProductTestRun { $0.threadID = thread }
+            guard let currentRun = activeProductTest, let owner = productTestProjectIndex else { return }
+            let prompt = ProductTestReport.prompt(run: currentRun, findings: projects[owner].productTestFindings ?? [], instructions: project.instructions)
+            try requireCurrentAllowance()
+            updateProductTestRun { $0.submissionPending = true; $0.status = .running }
+            try await flushProjectCheckpoint()
+            guard productTestActiveID == id else { return }
+            guard !productTestStopping else { finishProductTest("interrupted"); return }
+            productTestSubmitting = true
+            activeProductTestActivity = "Discovering product areas and assigning specialists…"
+            var turnParams: JSON = ["threadId": thread, "input": [["type": "text", "text": prompt]]]
+            if let model = response?["model"] as? String, let catalog = models.first(where: { $0.id == model }) {
+                turnParams["effort"] = catalog.efforts.contains(developmentReasoning) ? developmentReasoning : catalog.developmentEffort(recovering: false)
+            }
+            let result = try await relay.request("turn/start", turnParams) as? JSON
+            guard productTestActiveID == id else { return }
+            productTestSubmitting = false
+            guard let submitted = result?["turn"] as? JSON, let turn = submitted["id"] as? String else {
+                finishProductTest("disconnected", reason: "Test submission could not be confirmed."); return
+            }
+            if let existing = activeProductTest?.turnID, existing != turn {
+                finishProductTest("disconnected", reason: "Test turn identity changed during submission."); return
+            }
+            updateProductTestRun { $0.turnID = turn; $0.submissionPending = false }
+            productTestWatch.record()
+            if let terminal = productTestDeferredTerminal {
+                finishProductTest(terminal)
+            } else if let state = submitted["status"] as? String, ["completed", "failed", "interrupted"].contains(state) {
+                for item in submitted["items"] as? [JSON] ?? [] { recordProductTestItem(item) }
+                finishProductTest(state)
+            } else if productTestStopping { await interruptProductTest(runID: id) }
+        } catch {
+            guard productTestActiveID == id else { return }
+            let uncertain = productTestSubmitting || activeProductTest?.turnID != nil
+            productTestSubmitting = false
+            finishProductTest(uncertain ? "disconnected" : productTestStopping ? "interrupted" : "failed", reason: error.localizedDescription)
+        }
+    }
+
+    /// Build a new disposable snapshot for every review, including continued reviews.
+    nonisolated private static func copyProductTestSnapshot(projectID: UUID, runID: UUID, root: String, exclusions: [String]) throws -> ProductTestSnapshot {
+        let scratch = try TemporaryStorage.prepare(project: projectID, run: runID)
+        return try ProductTestSnapshot.prepare(source: URL(fileURLWithPath: root), scratch: scratch, exclusions: exclusions)
+    }
+
+    /// Stop the review without starting development or discarding recorded findings.
+    func stopProductTest() async {
+        guard testingProduct, let id = productTestActiveID else { return }
+        await interruptProductTest(runID: id)
+    }
+
+    /// Send Stop only to the identified review, including budget expiry in the background.
+    private func interruptProductTest(runID: UUID) async {
+        guard let run = activeProductTest, run.id == runID, let projectID = productTestProjectID else { return }
+        productTestStopping = true
+        activeProductTestActivity = "Stopping…"
+        if testingProduct && hasWaitingDevelopmentTasks { pauseDevelopmentQueue() }
+        guard !productTestInterruptSent, let thread = run.threadID, let turn = run.turnID else { return }
+        productTestInterruptSent = true
+        do {
+            _ = try await relay.request("turn/interrupt", ["threadId": thread, "turnId": turn], timeout: .seconds(5))
+            guard productTestActiveID == runID else { return }
+            productTestWatch.record()
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(8))
+                guard let self, self.productTestActiveID == runID, self.activeProductTest?.turnID == turn else { return }
+                self.productTestInterruptSent = false
+                self.activeProductTestActivity = "Stop unconfirmed. Retry Stop or check saved status."
+            }
+        } catch {
+            if productTestActiveID == runID {
+                productTestInterruptSent = false
+                activeProductTestActivity = "Stop unconfirmed. Retry Stop or check saved status."
+                productTestNotices[projectID] = redacted(error.localizedDescription)
+            }
+        }
+    }
+
+    /// Check the actual terminal history of a quiet or previously unconfirmed review.
+    func recoverProductTest(manual: Bool = true) async {
+        if manual && hasActiveProductTest && !testingProduct { return }
+        let wasActive = hasActiveProductTest
+        guard connected, let run = wasActive ? activeProductTest : latestProductTest,
+              let projectID = wasActive ? productTestProjectID : selected,
+              run.status == .uncertain || wasActive, !productTestSubmitting, let thread = run.threadID else { return }
+        let current = {
+            if wasActive { return self.productTestProjectID == projectID && self.productTestActiveID == run.id }
+            return !self.busy && self.selected == projectID && self.latestProductTest?.id == run.id &&
+                self.latestProductTest?.status == .uncertain
+        }
+        do {
+            let latest = try await latestTurn(thread: thread, timeout: .seconds(5))
+            guard current() else { return }
+            if latest == nil, run.turnID == nil, run.status == .uncertain {
+                activateRecoveredProductTest(run, projectID: projectID)
+                finishProductTest("interrupted", reason: "Saved server history confirmed no test turn was created.")
+                return
+            }
+            guard let latest, let turn = latest["id"] as? String, run.turnID == nil || run.turnID == turn,
+                  let state = latest["status"] as? String else {
+                if manual { productTestNotices[projectID] = "The saved review could not be identified. No new review was submitted." }
+                return
+            }
+            var evidence: ProductTestRequirementEvidence?
+            if run.requirementEvidence?.revision != run.revision, let hashes = run.requirementHashes {
+                let verified = await refresh(force: true)
+                guard current() else { return }
+                if verified, revision == run.revision {
+                    let sources = artifacts.filter { artifact in
+                        guard let hash = artifact.hash else { return false }
+                        return hashes[artifact.path] == hash
+                    }
+                    evidence = ProductTestRequirementEvidence(revision: run.revision, artifacts: sources)
+                }
+            }
+            guard ["completed", "failed", "interrupted"].contains(state) else {
+                if manual {
+                    if !wasActive && state == "inProgress" {
+                        activateRecoveredProductTest(run, projectID: projectID)
+                        updateProductTestRun {
+                            $0.turnID = turn; $0.status = .running; $0.submissionPending = false
+                            if let evidence { $0.requirementEvidence = evidence }
+                        }
+                        activeProductTestActivity = "Recovered active review. Stop or wait for completion."
+                        productTestWatch.record()
+                    } else { productTestNotices[projectID] = "The review has not reached a confirmed terminal state." }
+                }
+                return
+            }
+            let items = try await history(thread: thread, turn: turn, stillCurrent: current) { $0 }
+            guard current() else { return }
+            if !wasActive { activateRecoveredProductTest(run, projectID: projectID) }
+            if let evidence { updateProductTestRun { $0.requirementEvidence = evidence } }
+            updateProductTestRun { $0.turnID = turn; $0.submissionPending = false }
+            for item in items { recordProductTestItem(item) }
+            finishProductTest(state)
+        } catch {
+            if current() { productTestNotices[projectID] = redacted(error.localizedDescription) }
+        }
+    }
+
+    /// Only a completed partial review with rejected resolutions is eligible for saved-report recovery.
+    var canReapplyProductTestRetests: Bool {
+        canStartProductTest && latestProductTest?.status == .partial && latestProductTest?.rejectedRetestKeys.isEmpty == false
+    }
+
+    /// Revalidate rejected resolutions from the exact completed managed turn without submitting another review.
+    func reapplyProductTestRetests() async {
+        guard canReapplyProductTestRetests, let projectID = selected, let run = latestProductTest,
+              let thread = run.threadID, let turn = run.turnID else { return }
+        let rejected = run.rejectedRetestKeys
+        let connection = relay.connectionID
+        applyingArtifact = true
+        defer {
+            applyingArtifact = false
+            scheduleProductTestWorkbook()
+            scheduleQueuedDevelopment()
+        }
+        let current = {
+            self.connected && self.relay.connectionID == connection && self.selected == projectID && self.latestProductTest?.id == run.id
+        }
+        do {
+            guard let latest = try await latestTurn(thread: thread, timeout: .seconds(5)), current(),
+                  latest["id"] as? String == turn, latest["status"] as? String == "completed" else {
+                throw BlueprintError(message: "The exact completed review could not be confirmed. Saved findings are unchanged.")
+            }
+            let pages: [[ProductTestReport.Record]] = try await history(thread: thread, turn: turn, stillCurrent: current) { item in
+                guard item["type"] as? String == "agentMessage", let text = item["text"] as? String else { return nil }
+                return ProductTestReport.parse(self.redacted(text)).records
+            }
+            guard current(), let i = index else { return }
+            var checks: [String: ProductTestReport.Check] = [:]
+            var retests: [String: ProductTestReport.Retest] = [:]
+            for record in pages.flatMap({ $0 }) {
+                switch record {
+                case .check(let check) where check.id.hasPrefix("retest-") && rejected.contains(String(check.id.dropFirst("retest-".count))):
+                    checks[check.id] = check
+                case .retest(let retest) where rejected.contains(retest.key): retests[retest.key] = retest
+                default: break
+                }
+            }
+            let recoverable = rejected.sorted().compactMap { key -> (ProductTestReport.Check, ProductTestReport.Retest)? in
+                guard let check = checks["retest-" + key], let retest = retests[key], retest.result == "resolved", check.status == .passed else { return nil }
+                return (check, retest)
+            }
+            guard !recoverable.isEmpty else { throw BlueprintError(message: "No complete passed retest records were found in the saved review.") }
+            activateRecoveredProductTest(run, projectID: projectID)
+            for (check, retest) in recoverable {
+                applyProductTestRecord(.check(check))
+                applyProductTestRecord(.retest(retest))
+            }
+            applyProductTestRetests()
+            updateProductTestRun { $0.status = $0.coverageComplete ? .completed : .partial }
+            if let repaired = activeProductTest, let offset = projects[i].messages.firstIndex(where: { $0.developmentTurnID == turn && $0.productTestUpdate == true }) {
+                projects[i].messages[offset].text = "**Product test · \(repaired.status.label)**\n\n\(repaired.coverageLabel) · \(repaired.findingIDs.count) findings · \(repaired.specialistCount ?? 0) reported specialists\n\n\(repaired.summary)"
+            }
+            productTestActiveID = nil
+            productTestProjectID = nil
+            productTestNotices[projectID] = nil
+            persist()
+            try await flushProjectCheckpoint()
+        } catch {
+            if current() { productTestNotices[projectID] = redacted(error.localizedDescription) }
+        }
+    }
+
+    /// Restore ownership before applying any saved review events.
+    private func activateRecoveredProductTest(_ run: ProductTestRun, projectID: UUID) {
+        productTestProjectID = projectID
+        productTestActiveID = run.id
+        activeProductTestSpecialists = []
+    }
+
+    /// Enforce the optional review budget and recover quiet terminal notifications without a new inference request.
+    private func checkLiveProductTestTurn() async {
+        guard let run = activeProductTest, run.status == .running else { return }
+        if !productTestStopping, run.configuration.minutes > 0,
+           Date().timeIntervalSince(run.startedAt) >= Double(run.configuration.minutes) * 60 {
+            await interruptProductTest(runID: run.id)
+        }
+        if !productTestSubmitting, productTestWatch.shouldCheck() { await recoverProductTest(manual: false) }
+    }
+
+    /// Update the durable current run using the same per-project store as development.
+    private func updateProductTestRun(_ change: (inout ProductTestRun) -> Void) {
+        guard let i = productTestProjectIndex,
+              let offset = projects[i].productTestRuns?.firstIndex(where: { $0.id == productTestActiveID }) else { return }
+        if var run = projects[i].productTestRuns?[offset] {
+            change(&run)
+            projects[i].productTestRuns?[offset] = run
+            persist()
+        }
+    }
+
+    /// Capture public specialist lifecycle and tool diagnostics only for the exact Test turn.
+    private func receiveProductTestEvent(_ event: JSON, method: String, params: JSON) -> Bool {
+        guard let projectID = productTestProjectID, let run = activeProductTest, let thread = run.threadID,
+              params["threadId"] as? String == thread else { return false }
+        if method == "serverRequest/resolved", let id = params["requestId"] {
+            approvalQueue.removeAll { $0.matchesServerRequest(id) }
+            if pendingApproval?.matchesServerRequest(id) == true { advanceApprovalQueue() }
+            return true
+        }
+        guard TurnRouting.accepts(params, thread: thread, turn: run.turnID, previous: nil, submitting: productTestSubmitting) else { return true }
+        productTestWatch.record()
+        if run.turnID == nil, let turn = (params["turn"] as? JSON)?["id"] as? String ?? params["turnId"] as? String {
+            updateProductTestRun { $0.turnID = turn; $0.submissionPending = false }
+        }
+        if let requestID = event["id"] {
+            if !productTestStopping, method == "mcpServer/elicitation/request", let request = Approval.computerUse(requestID: requestID, params: params) {
+                if pendingApproval?.matchesServerRequest(requestID) != true && !approvalQueue.contains(where: { $0.matchesServerRequest(requestID) }) { enqueueApproval(request) }
+            } else if !productTestStopping, method == "item/tool/requestUserInput" {
+                enqueueApproval(Approval(requestID: requestID, description: "The Test agent needs input about its isolated test environment.", method: method, questions: params["questions"] as? [JSON] ?? []))
+            } else {
+                // The reviewer may exercise applications with explicit approval, but cannot expand the snapshot's filesystem or network boundary.
+                let connection = relay.connectionID
+                let request = Approval(requestID: requestID, description: "Additional permissions are outside this isolated test review.", method: method, permissions: params["permissions"] as? JSON, decisions: params["availableDecisions"] as? [String])
+                let response = try? request.response(allow: false, answers: [:])
+                Task {
+                    if let response { try? await relay.send(["id": requestID, "result": response], connectionID: connection) }
+                    else { try? await relay.send(["id": requestID, "error": ["code": -32601, "message": "Permission expansion is unavailable during Test"]], connectionID: connection) }
+                }
+                appendProductTestDiagnostic("Declined permission expansion · \(method)")
+            }
+            return true
+        }
+        if method == "turn/started", let turn = (params["turn"] as? JSON)?["id"] as? String {
+            updateProductTestRun { $0.turnID = turn; $0.submissionPending = false }
+            if productTestStopping { Task { await interruptProductTest(runID: run.id) } }
+        }
+        if let item = params["item"] as? JSON, method == "item/started" || method == "item/completed" {
+            let previousSpecialists = activeProductTestSpecialists
+            SpecialistActivity.apply(item, to: &activeProductTestSpecialists, redacting: redacted)
+            if activeProductTestSpecialists.count != previousSpecialists.count {
+                updateProductTestRun { $0.specialistCount = activeProductTestSpecialists.count }
+            }
+            if method == "item/started", !productTestStopping, pendingApproval == nil {
+                if item["type"] as? String == "reasoning" { activeProductTestActivity = "Reviewing product evidence…" }
+                else if let label = BuildActivity.liveLabel(item: item, redacting: redacted) { activeProductTestActivity = label }
+            }
+            if method == "item/completed" { recordProductTestItem(item) }
+        }
+        if method == "turn/completed", let terminal = params["turn"] as? JSON {
+            if let turn = terminal["id"] as? String { updateProductTestRun { $0.turnID = turn; $0.submissionPending = false } }
+            for item in terminal["items"] as? [JSON] ?? [] { recordProductTestItem(item) }
+            let state = terminal["status"] as? String ?? "failed"
+            let reason = (terminal["error"] as? JSON)?["message"] as? String
+            if let reason { productTestNotices[projectID] = redacted(reason) }
+            if productTestSubmitting { productTestDeferredTerminal = state }
+            else { finishProductTest(state, reason: reason) }
+        }
+        return true
+    }
+
+    /// Store bounded, replay-safe test diagnostics and parse only completed public messages.
+    private func recordProductTestItem(_ item: JSON) {
+        guard let id = item["id"] as? String, let run = activeProductTest,
+              !run.recordedItems.contains(id), let type = item["type"] as? String,
+              !["reasoning", "userMessage"].contains(type) else { return }
+        updateProductTestRun { $0.recordedItems = Array(($0.recordedItems + [id]).suffix(2000)) }
+        if type == "agentMessage", let text = item["text"] as? String {
+            let parsed = ProductTestReport.parse(redacted(text))
+            for record in parsed.records { applyProductTestRecord(record) }
+            let narrative = ActivityText.agentNarrative(parsed.narrative)
+            if !narrative.isEmpty {
+                updateProductTestRun { $0.summary = String(narrative.prefix(12_000)) }
+            }
+        } else if let text = eventText(item) { appendProductTestDiagnostic(text) }
+    }
+
+    /// Keep only a small, readable tail of Test activity; detailed history remains with Codex.
+    private func appendProductTestDiagnostic(_ text: String) {
+        updateProductTestRun { $0.diagnostics = Array(($0.diagnostics + [String(redacted(text).prefix(4000))]).suffix(min(100, buildLogRetention))) }
+    }
+
+    /// Apply validated report records without turning an unsolicited improvement into an approved requirement.
+    private func applyProductTestRecord(_ record: ProductTestReport.Record) {
+        guard let i = productTestProjectIndex, let run = activeProductTest, let turn = run.turnID else { return }
+        switch record {
+        case .baseline(let text):
+            updateProductTestRun { $0.baseline = text }
+        case .check(let report):
+            updateProductTestRun { current in
+                var check = ProductTestCheck(id: report.id, title: report.title, status: report.status, method: report.method, evidence: report.evidence ?? "",
+                    artifactFingerprint: report.artifactFingerprint, acceptance: report.acceptance)
+                if current.configuration.mode == .full, ["experience", "visual", "accessibility", "functionality", "performance"].contains(check.id),
+                   check.status == .passed, check.method == .source || check.method == .observation {
+                    check.status = .blocked
+                    check.evidence += " Runtime or automated interaction evidence is still required."
+                }
+                if let offset = current.checks.firstIndex(where: { $0.id == report.id }) {
+                    if current.checks[offset].status == .pending || report.status != .pending { current.checks[offset] = check }
+                } else if current.checks.count < 1000 { current.checks.append(check) }
+            }
+        case .finding(let report):
+            var findings = projects[i].productTestFindings ?? []
+            // Retests address this same key. A shared display title cannot identify a recurrence.
+            let existing = findings.firstIndex { $0.key == report.key }
+            if run.configuration.mode == .retest, let existing, findings[existing].runID != run.id,
+               run.artifactIdentity?.matchesFingerprint(report.artifactFingerprint) != true || report.method == .observation {
+                // An unverified restatement is not evidence that an existing issue recurred.
+                return
+            }
+            var finding = ProductTestFinding(key: report.key, title: report.title, discipline: report.discipline, area: report.area, category: report.category,
+                priority: report.priority, method: report.method, observed: report.observed, expected: report.expected, evidence: report.evidence, action: report.action,
+                acceptance: report.acceptance, requirementPath: report.requirementPath, requirementSection: report.requirementSection, requirementQuote: report.requirementQuote,
+                runID: run.id, revision: run.revision, sourceTurn: turn)
+            finding.snapshotFingerprint = run.snapshotFingerprint
+            if report.method != .observation, let artifact = run.artifactIdentity, artifact.matchesFingerprint(report.artifactFingerprint) {
+                finding.observedArtifact = artifact
+            }
+            if [.defect, .incomplete].contains(report.category), report.method != .observation,
+               let path = report.requirementPath, let section = report.requirementSection, let quote = report.requirementQuote,
+               run.requirementEvidence?.confirms(path: path, section: section, quote: quote, revision: run.revision) == true {
+                finding.confirmedRequirement = true
+            }
+            if let existing {
+                let prior = findings[existing]
+                finding.id = prior.id; finding.key = prior.key; finding.approved = prior.approved
+                finding.resolved = prior.resolved && (report.method == .observation || prior.runID == run.id)
+                finding.previousEvidence = prior.previousEvidence
+                if finding.resolved {
+                    finding.observedArtifact = prior.observedArtifact
+                    finding.resolvedArtifactFingerprint = prior.resolvedArtifactFingerprint
+                } else if finding.observedArtifact == nil, finding.acceptance == prior.acceptance {
+                    finding.observedArtifact = prior.observedArtifact
+                }
+                finding.screenshotPath = prior.screenshotPath
+                finding.snapshotScreenshot = prior.snapshotScreenshot; finding.snapshotScreenshotRun = prior.snapshotScreenshotRun
+                finding.reviewedScreenshotDigest = prior.reviewedScreenshotDigest
+                if prior.evidence != finding.evidence {
+                    finding.previousEvidence = Array((prior.previousEvidence + [prior.evidence]).suffix(5))
+                }
+                findings[existing] = finding
+            } else { findings.append(finding) }
+            if let screenshot = report.screenshot, screenshot.hasPrefix(".blueprint/assets/test-evidence/"),
+               screenshot.hasSuffix(".png"), screenshot.split(separator: "/", omittingEmptySubsequences: false).allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) {
+                finding.snapshotScreenshot = screenshot; finding.snapshotScreenshotRun = run.id
+                finding.reviewedScreenshotDigest = nil
+                if let offset = findings.firstIndex(where: { $0.id == finding.id }) { findings[offset] = finding }
+            }
+            projects[i].productTestFindings = findings
+            if finding.canImplement { upsertTestRecommendation(finding, projectIndex: i) }
+            updateProductTestRun { if !$0.findingIDs.contains(finding.id) { $0.findingIDs.append(finding.id) } }
+            markProductTestWorkbookPending(projectIndex: i)
+        case .retest(let report):
+            guard projects[i].productTestFindings?.contains(where: { $0.key == report.key }) == true else { return }
+            updateProductTestRun { current in
+                var pending = current.pendingRetests ?? []
+                pending.removeAll { $0.key == report.key }
+                pending.append(report)
+                current.pendingRetests = pending
+            }
+        }
+    }
+
+    /// Apply retest results only after the final public records establish the actual baseline and acceptance check.
+    private func applyProductTestRetests() {
+        guard let i = productTestProjectIndex, let run = activeProductTest, let turn = run.turnID else { return }
+        for report in run.pendingRetests ?? [] {
+            guard let offset = projects[i].productTestFindings?.firstIndex(where: { $0.key == report.key }),
+                  var finding = projects[i].productTestFindings?[offset], finding.runID != run.id else { continue }
+            let checkID = "retest-" + report.key
+            if report.result == "resolved" {
+                let check = run.checks.first { $0.id == checkID }
+                guard !run.baseline.isEmpty,
+                      let tested = run.artifactIdentity,
+                      finding.observedArtifact.map({ tested.isChange(from: $0) }) ?? true,
+                      tested.matchesFingerprint(report.artifactFingerprint), tested.matchesFingerprint(check?.artifactFingerprint),
+                      check?.acceptance == finding.acceptance,
+                      report.method == .runtime || report.method == .automated,
+                      check?.status == .passed, check?.method == report.method else {
+                    updateProductTestRun { current in
+                        var blocked = check ?? ProductTestCheck(id: checkID, title: finding.title, method: report.method)
+                        blocked.status = .blocked
+                        blocked.evidence += "\n\n\(ProductTestReport.retestRejectionPrefix) a verified current artifact and matching passed acceptance check are required, with a comparable changed artifact where the original identity is known."
+                        if let position = current.checks.firstIndex(where: { $0.id == checkID }) { current.checks[position] = blocked }
+                        else { current.checks.append(blocked) }
+                    }
+                    continue
+                }
+            }
+            finding.previousEvidence = Array((finding.previousEvidence + [finding.evidence]).suffix(5))
+            finding.evidence = report.evidence; finding.method = report.method; finding.runID = run.id; finding.revision = run.revision; finding.sourceTurn = turn
+            finding.snapshotFingerprint = run.snapshotFingerprint
+            if report.result == "resolved" {
+                finding.resolved = true
+                finding.resolvedArtifactFingerprint = run.artifactIdentity?.fingerprint
+                if finding.observedArtifact == nil {
+                    finding.evidence += " The original artifact identity is unavailable; the recorded acceptance check passed on the verified current artifact."
+                }
+            } else if report.result == "open" {
+                finding.resolved = false
+                finding.resolvedArtifactFingerprint = nil
+                if report.method != .observation, let artifact = run.artifactIdentity, artifact.matchesFingerprint(report.artifactFingerprint) {
+                    finding.observedArtifact = artifact
+                }
+            }
+            projects[i].productTestFindings?[offset] = finding
+            if let item = projects[i].improvementWorkItems?.firstIndex(where: { $0.id == finding.id }),
+               projects[i].improvementWorkItems?[item].status != .dismissed, !projects[i].hasQueuedRecommendation(finding.id) {
+                if report.result == "resolved" { projects[i].improvementWorkItems?[item].status = .completed }
+                else if report.result == "open", projects[i].improvementWorkItems?[item].status == .completed { projects[i].improvementWorkItems?[item].status = .pending }
+            }
+            updateProductTestRun { if !$0.findingIDs.contains(finding.id) { $0.findingIDs.append(finding.id) } }
+            markProductTestWorkbookPending(projectIndex: i)
+        }
+        updateProductTestRun { $0.pendingRetests = nil }
+    }
+
+    /// Keep specialist findings linked to existing review and serial implementation controls.
+    private func upsertTestRecommendation(_ finding: ProductTestFinding, projectIndex i: Int) {
+        var items = projects[i].improvementWorkItems ?? []
+        if let offset = items.firstIndex(where: { $0.id == finding.id }) {
+            var item = items[offset]
+            if var suggestion = item.suggestion {
+                if !suggestion.sourceTurns.contains(finding.sourceTurn) { suggestion.sourceTurns = Array((suggestion.sourceTurns + [finding.sourceTurn]).suffix(10)) }
+                suggestion.reason = finding.reason
+                suggestion.proposedAction = finding.proposedAction
+                suggestion.evidenceTurn = finding.sourceTurn
+                item.suggestion = suggestion
+                item.detail = finding.proposedAction
+            }
+            if item.prioritySetByUser != true { item.priority = finding.priority }
+            if !finding.resolved, item.status == .completed, !projects[i].hasQueuedRecommendation(finding.id) { item.status = .pending }
+            items[offset] = item
+        } else {
+            var item = ImprovementWorkItem(title: finding.title)
+            item.id = finding.id
+            item.status = .suggested
+            item.priority = finding.priority
+            item.detail = finding.proposedAction
+            item.suggestion = .init(scope: .review, reason: finding.reason, proposedAction: finding.proposedAction,
+                                    sourceTurns: [finding.sourceTurn], evidenceTurn: finding.sourceTurn, firstReportedAt: Date())
+            items.append(item)
+        }
+        projects[i].improvementWorkItems = items
+    }
+
+    /// Finish the actual Test session and preserve unfinished coverage for deliberate retesting or recovery.
+    private func finishProductTest(_ state: String, reason: String? = nil) {
+        guard let id = productTestActiveID, let i = productTestProjectIndex else { return }
+        if state == "completed" || state == "interrupted" { applyProductTestRetests() }
+        guard let run = activeProductTest else { return }
+        let finalStatus: ProductTestRun.Status
+        switch state {
+        case "completed": finalStatus = run.coverageComplete ? .completed : .partial
+        case "interrupted": finalStatus = .interrupted
+        case "disconnected": finalStatus = run.submissionPending || run.turnID != nil ? .uncertain : .interrupted
+        default: finalStatus = .failed
+        }
+        updateProductTestRun {
+            $0.status = finalStatus; $0.finishedAt = Date()
+            if finalStatus != .uncertain { $0.submissionPending = false }
+            if let reason, !reason.isEmpty { $0.summary = redacted(reason) + ($0.summary.isEmpty ? "" : "\n\n" + $0.summary) }
+            if $0.summary.isEmpty { $0.summary = "\($0.coverageLabel). Review the recorded coverage and findings." }
+        }
+        let finished = activeProductTest ?? run
+        if let turn = finished.turnID, !projects[i].messages.contains(where: { $0.developmentTurnID == turn }) {
+            var update = Message(role: "development", text: "**Product test · \(finalStatus.label)**\n\n\(finished.coverageLabel) · \(finished.findingIDs.count) findings · \(finished.specialistCount ?? 0) reported specialists\n\n\(finished.summary)", developmentTurnID: turn)
+            update.productTestUpdate = true
+            projects[i].messages.append(update)
+        }
+        productTestActiveID = nil
+        productTestProjectID = nil
+        productTestPreparingSnapshot = false
+        activeProductTestSpecialists = []
+        productTestSubmitting = false; productTestStopping = false; productTestInterruptSent = false; productTestDeferredTerminal = nil
+        activeProductTestActivity = ""
+        approval = nil; approvalQueue.removeAll(); approvalError = nil
+        persist()
+        if selected == projects[i].id { scheduleProductTestWorkbook() }
+        if finalStatus != .uncertain, projects[i].productTestFindings?.contains(where: { $0.snapshotScreenshotRun == id }) != true {
+            let projectID = projects[i].id
+            Task.detached(priority: .utility) { TemporaryStorage.cleanCompletedRun(project: projectID, run: id) }
+        }
+        scheduleQueuedDevelopment()
+    }
+
+    /// Record that private findings need to be reflected in the portable workbook.
+    private func markProductTestWorkbookPending(projectIndex: Int? = nil) {
+        guard let i = projectIndex ?? index else { return }
+        projects[i].productTestWorkbookPending = true
+        persist()
+        if selected == projects[i].id { scheduleProductTestWorkbook() }
+    }
+
+    /// Coalesce completed specialist reports into a single revision-checked writer operation.
+    private func scheduleProductTestWorkbook() {
+        guard productTestWorkbookTask == nil, !applyingArtifact, !building, !preparingToQuit, !optimisingWorkbook,
+              connected, projectScope.isReady, projectPersistenceError == nil, project?.productTestWorkbookPending == true else { return }
+        let projectID = selected
+        productTestWorkbookTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.productTestWorkbookTask = nil; self.scheduleQueuedDevelopment() }
+            guard self.selected == projectID else { return }
+            await self.syncProductTestWorkbook()
+        }
+    }
+
+    /// Retry a pending safe workbook merge after external edits or reconnect.
+    func syncProductTestWorkbook(preservingExternalEdits: Bool = false) async {
+        guard !applyingArtifact, !building, !preparingToQuit, !optimisingWorkbook, connected, projectScope.isReady,
+              let projectID = selected, let i = index, projects[i].workbookApplication == nil else { return }
+        guard projects[i].productTestWorkbookPending == true else { return }
+        if let draft = projects[i].specificationDraft, [ProductTestWorkbook.path, ".blueprint/index.md"].contains(draft.original.path), draft.text != draft.original.text {
+            productTestNotices[projectID] = "Save or resolve your specification draft before recording Test findings."
+            return
+        }
+        applyingArtifact = true
+        defer { applyingArtifact = false }
+        productTestNotices[projectID] = nil
+        do {
+            guard await refresh(force: true), artifactWarnings.isEmpty, selected == projectID else {
+                throw BlueprintError(message: "Cannot refresh the workbook. Findings are retained privately for retry.")
+            }
+            let existing = artifacts.first { $0.path == ProductTestWorkbook.path }
+            var archivePath: String?
+            if let existing, !ProductTestWorkbook.isManaged(existing.text) {
+                guard preservingExternalEdits else { throw BlueprintError(message: ProductTestWorkbook.externalEditNotice) }
+                let path = ProductTestWorkbook.externalEditsPath(existing.text)
+                if let archived = artifacts.first(where: { $0.path == path }) {
+                    guard archived.text == existing.text else { throw BlueprintError(message: "The preserved external edits file has changed. Findings are retained privately for review.") }
+                } else {
+                    let result = try await relay.local("write", ["path": path, "expected": NSNull(), "text": existing.text]) as? JSON
+                    guard let hash = result?["hash"] as? String else { throw BlueprintError(message: "Preserving external Test edits was not confirmed.") }
+                    recordChange(Artifact(path: path, text: "", hash: nil), after: hash, projectID: projectID)
+                }
+                archivePath = path
+            }
+            try await saveProductTestScreenshots(projectID: projectID)
+            let findings = productTestFindings
+            let items = project?.improvementWorkItems ?? []
+            let text = ProductTestWorkbook.render(findings, items: items)
+            let indexPath = ".blueprint/index.md"
+            let indexDocument = artifacts.first { $0.path == indexPath }
+            let base = indexDocument?.text ?? "# Project workbook\n"
+            var updated = base
+            if !base.contains("(test-findings.md)") {
+                updated += "\n\n- [Test findings](test-findings.md)\n"
+            }
+            if let archivePath, !base.contains("(\((archivePath as NSString).lastPathComponent))") {
+                updated += "\n- [Historical external edits to Test findings](\((archivePath as NSString).lastPathComponent))\n"
+            }
+            if updated != base {
+                let before = indexDocument ?? Artifact(path: indexPath, text: "", hash: nil)
+                let result = try await relay.local("write", ["path": before.path, "expected": before.hash as Any? ?? NSNull(), "text": updated]) as? JSON
+                guard let hash = result?["hash"] as? String else { throw BlueprintError(message: "Test findings index update was not confirmed.") }
+                recordChange(before, after: hash, projectID: projectID)
+            }
+            if existing?.text != text {
+                let before = existing ?? Artifact(path: ProductTestWorkbook.path, text: "", hash: nil)
+                let result = try await relay.local("write", ["path": before.path, "expected": before.hash as Any? ?? NSNull(), "text": text]) as? JSON
+                guard let hash = result?["hash"] as? String else { throw BlueprintError(message: "Test findings write was not confirmed.") }
+                recordChange(before, after: hash, projectID: projectID)
+            }
+            guard selected == projectID, let current = index else { return }
+            projects[current].productTestWorkbookPending = ProductTestWorkbook.render(productTestFindings, items: project?.improvementWorkItems ?? []) != text
+            persist()
+            try await flushProjectCheckpoint()
+            _ = await refresh(force: true)
+        } catch { productTestNotices[projectID] = redacted(error.localizedDescription) }
+    }
+
+    /// The exact normalized pixels shown in the private review sheet.
+    struct ProductTestScreenshotReview: Identifiable {
+        let projectID: UUID
+        let id: UUID
+        let run: UUID
+        let path: String
+        let data: Data
+
+        var digest: String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+    }
+
+    /// Read and normalize the pending capture without copying it into the portable project.
+    func reviewProductTestScreenshot(_ id: UUID) async -> ProductTestScreenshotReview? {
+        guard let projectID = selected, let finding = productTestFindings.first(where: { $0.id == id }) else { return nil }
+        return await loadProductTestScreenshot(finding, projectID: projectID)
+    }
+
+    var canDecideProductTestScreenshot: Bool { !applyingArtifact && !testingProduct && !preparingToQuit }
+
+    /// Accept only the displayed capture for this project and finding.
+    func approveProductTestScreenshot(_ review: ProductTestScreenshotReview) {
+        guard canDecideProductTestScreenshot, selected == review.projectID, let i = index,
+              let offset = projects[i].productTestFindings?.firstIndex(where: {
+                  $0.id == review.id && $0.snapshotScreenshotRun == review.run && $0.snapshotScreenshot == review.path
+              }) else { return }
+        projects[i].productTestFindings?[offset].reviewedScreenshotDigest = review.digest
+        markProductTestWorkbookPending(projectIndex: i)
+    }
+
+    /// Discard a pending capture while preserving any earlier portable evidence.
+    func discardProductTestScreenshot(_ finding: ProductTestFinding, projectID: UUID) {
+        guard canDecideProductTestScreenshot, selected == projectID, let i = index, let run = finding.snapshotScreenshotRun,
+              let offset = projects[i].productTestFindings?.firstIndex(where: {
+                  $0.id == finding.id && $0.snapshotScreenshotRun == run && $0.snapshotScreenshot == finding.snapshotScreenshot
+              }) else { return }
+        projects[i].productTestFindings?[offset].snapshotScreenshot = nil
+        projects[i].productTestFindings?[offset].snapshotScreenshotRun = nil
+        projects[i].productTestFindings?[offset].reviewedScreenshotDigest = nil
+        persist()
+        cleanUnusedProductTestScreenshotRun(run, projectIndex: i)
+    }
+
+    /// Validate scope and image bounds before reading or displaying a private capture.
+    private func loadProductTestScreenshot(_ finding: ProductTestFinding, projectID: UUID) async -> ProductTestScreenshotReview? {
+        guard let path = finding.snapshotScreenshot, let run = finding.snapshotScreenshotRun,
+              path.hasPrefix(".blueprint/assets/test-evidence/"), path.hasSuffix(".png"),
+              path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return nil }
+        let id = finding.id
+        return await Task.detached(priority: .utility) {
+            let folder = TemporaryStorage.runFolder(project: projectID, run: run)
+            let root = folder.appendingPathComponent("project").resolvingSymlinksInPath()
+            let expected = TemporaryStorage.root.resolvingSymlinksInPath()
+                .appendingPathComponent(folder.lastPathComponent).appendingPathComponent("project")
+            guard root.path == expected.path,
+                  let original = RasterImage.scopedImageData(root.appendingPathComponent(path), root: root.path),
+                  RasterImage.referenceURL(original.base64EncodedString()) != nil,
+                  let data = RasterImage.png(original),
+                  RasterImage.referenceURL(data.base64EncodedString()) != nil else { return nil }
+            return ProductTestScreenshotReview(projectID: projectID, id: id, run: run, path: path, data: data)
+        }.value
+    }
+
+    /// Release a completed snapshot only after every pending screenshot has been handled.
+    private func cleanUnusedProductTestScreenshotRun(_ run: UUID, projectIndex: Int) {
+        let project = projects[projectIndex]
+        guard run != productTestActiveID, project.productTestRuns?.first(where: { $0.id == run })?.status != .uncertain,
+              project.productTestFindings?.contains(where: { $0.snapshotScreenshotRun == run }) != true else { return }
+        let projectID = project.id
+        Task.detached(priority: .utility) { TemporaryStorage.cleanCompletedRun(project: projectID, run: run) }
+    }
+
+    /// Import only the exact normalized image explicitly cleared in Test.
+    private func saveProductTestScreenshots(projectID: UUID) async throws {
+        let pending = productTestFindings.filter { $0.reviewedScreenshotDigest != nil }
+        if !pending.isEmpty { try await flushProjectCheckpoint() }
+        for finding in pending {
+            guard let run = finding.snapshotScreenshotRun, let digest = finding.reviewedScreenshotDigest else { continue }
+            let review = await loadProductTestScreenshot(finding, projectID: projectID)
+            guard selected == projectID, let i = index, let offset = projects[i].productTestFindings?.firstIndex(where: {
+                $0.id == finding.id && $0.snapshotScreenshotRun == run && $0.snapshotScreenshot == finding.snapshotScreenshot &&
+                $0.reviewedScreenshotDigest == digest
+            }) else { continue }
+            guard let review, review.digest == digest else {
+                projects[i].productTestFindings?[offset].reviewedScreenshotDigest = nil
+                productTestNotices[projectID] = "The screenshot changed or is unavailable. Review the current capture before publishing."
+                persist()
+                continue
+            }
+            let data = review.data
+            let destination = ".blueprint/assets/test-evidence/\(finding.id.uuidString.lowercased())-\(digest.prefix(16)).png"
+            let existing = artifacts.first { $0.path == destination }
+            if existing?.hash != digest {
+                guard existing == nil else { throw BlueprintError(message: "A Test screenshot changed outside Blueprint. Its contents were preserved.") }
+                let result = try await relay.local("image", ["path": destination, "encoded": data.base64EncodedString(), "expected": NSNull()]) as? JSON
+                guard result?["hash"] as? String == digest else { throw BlueprintError(message: "Test screenshot write was not confirmed.") }
+                recordChange(Artifact(path: destination, text: "", hash: nil), after: digest, projectID: projectID)
+            }
+            guard selected == projectID, let current = index, let target = projects[current].productTestFindings?.firstIndex(where: {
+                $0.id == finding.id && $0.snapshotScreenshotRun == run && $0.snapshotScreenshot == finding.snapshotScreenshot &&
+                $0.reviewedScreenshotDigest == digest
+            }) else { continue }
+            projects[current].productTestFindings?[target].screenshotPath = destination
+            projects[current].productTestFindings?[target].snapshotScreenshot = nil
+            projects[current].productTestFindings?[target].snapshotScreenshotRun = nil
+            projects[current].productTestFindings?[target].reviewedScreenshotDigest = nil
+            persist()
+            try await flushProjectCheckpoint()
+            cleanUnusedProductTestScreenshotRun(run, projectIndex: current)
+        }
+    }
+
+    /// Approve an actionable finding through the existing recommendation queue.
+    func approveProductTestFindings(_ ids: [UUID]) {
+        guard let i = index, canApproveRecommendations else { return }
+        let eligible = ids.filter { id in
+            productTestFindings.contains(where: { $0.id == id && $0.canImplement && !$0.resolved }) &&
+            projects[i].improvementWorkItems?.contains(where: { $0.id == id && canQueueRecommendationForAutomaticPlanning($0) }) == true
+        }
+        guard !eligible.isEmpty else { return }
+        _ = approveSuggestions(eligible)
+    }
+
+    /// Persist the same dismissal decision in the Test workbook and recommendation list.
+    func dismissProductTestFinding(_ id: UUID, dismissed: Bool) {
+        _ = setSuggestionDismissed(id, dismissed: dismissed)
+    }
+
+    /// Reveal the actual findings document in Specification.
+    func revealProductTestFindings() {
+        guard artifacts.contains(where: { $0.path == ProductTestWorkbook.path }) else { return }
+        tab = "Specification"
+        selectedArtifact = ProductTestWorkbook.path
+        revealInspectorRequest = UUID()
     }
 }

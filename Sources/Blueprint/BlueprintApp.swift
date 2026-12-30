@@ -549,7 +549,7 @@ struct MainView: View {
                                     if active { RoundedRectangle(cornerRadius: 9).strokeBorder(BlueprintForm.focus.opacity(0.20), lineWidth: 1) }
                                 }
                                 .contentShape(Rectangle())
-                            }.buttonStyle(.plain).disabled(ws.busy && ws.selected != project.id)
+                            }.buttonStyle(.plain).disabled(!ws.canSwitchProjects && ws.selected != project.id)
                             .accessibilityAddTraits(ws.selected == project.id ? .isSelected : [])
                             .accessibilityLabel(project.name)
                             .accessibilityValue(active && ws.busy && !ws.building && !ws.startingBuild ? "Busy" : status ?? "")
@@ -1888,7 +1888,15 @@ private struct ConversationPane: View {
                     .accessibilityLabel(showConversationSearch ? "Close conversation search" : "Find in conversation")
                     .keyboardShortcut("f", modifiers: [.command, .shift])
             }
-            if (ws.building || ws.startingBuild) && (!inspector || ws.tab != "Build" || ws.approval != nil) {
+            if ws.testingProduct && (!inspector || ws.tab != "Test" || ws.approval != nil) {
+                Button {
+                    ws.tab = "Test"
+                    inspector = true
+                } label: {
+                    Label(ws.approval != nil ? "Input needed" : "Testing", systemImage: "checklist")
+                        .font(.caption.weight(.medium)).foregroundStyle(BlueprintForm.focus)
+                }.buttonStyle(.borderless).help("Open the current product review")
+            } else if (ws.building || ws.startingBuild) && (!inspector || ws.tab != "Build" || ws.approval != nil) {
                 let status = ws.approval != nil ? "Input needed" : ws.startingBuild ? "Preparing build" : "Building"
                 let symbol = ws.approval != nil ? "exclamationmark.circle" : "hammer"
                 Button {
@@ -2574,13 +2582,13 @@ struct PendingApprovalNotice: View {
     var body: some View {
         Group {
             if ws.pendingApprovalCount > 0 {
-                Label("\(ws.pendingApprovalCount) pending build \(ws.pendingApprovalCount == 1 ? "request" : "requests"). Close this dialog to respond or stop the build.",
+                Label("\(ws.pendingApprovalCount) pending \(ws.testingProduct ? "test" : "build") \(ws.pendingApprovalCount == 1 ? "request" : "requests"). Close this dialog to respond or stop the \(ws.testingProduct ? "test" : "build").",
                       systemImage: "exclamationmark.circle")
                     .font(.callout).foregroundStyle(BlueprintForm.warning)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityElement(children: .combine)
                     .onAppear {
-                        AccessibilityNotification.Announcement("Build needs your input. Close this dialog to respond or stop the build.").post()
+                        AccessibilityNotification.Announcement("\(ws.testingProduct ? "Test" : "Build") needs your input. Close this dialog to respond or stop the current run.").post()
                     }
             }
         }
@@ -2595,7 +2603,7 @@ struct ApprovalView: View {
     @State private var rememberComputerDecision = true
     @FocusState private var reviewFocused: Bool
     /// Follow the build inspector's interruption state while this modal is displayed.
-    private var stoppingBuild: Bool { ws.buildStopStatus == .stopping }
+    private var stoppingBuild: Bool { ws.testingProduct ? ws.stoppingProductTest && !ws.productTestStopNeedsRetry : ws.buildStopStatus == .stopping }
 
     /// Describe the actual request type without implying that permission has been granted.
     private var requestTitle: String {
@@ -2626,7 +2634,7 @@ struct ApprovalView: View {
 
     /// Keep an unconfirmed interruption visibly retryable while the request remains pending.
     private var stopNeedsRetry: Bool {
-        ws.buildStopStatus == .unconfirmed
+        ws.testingProduct ? ws.productTestStopNeedsRetry : ws.buildStopStatus == .unconfirmed
     }
 
     /// Explain requested access before a user decides, retaining the exact server payload for inspection.
@@ -2749,13 +2757,15 @@ struct ApprovalView: View {
                 WorkspaceNotice(message: failure)
             }
             if let app = request.computerApp {
-                Text("Allow the development agent to view and interact with \(app) through Computer Use. Approve only if you intend to grant access to that application.")
+                Text("Allow the \(ws.testingProduct ? "test" : "development") agent to view and interact with \(app) through Computer Use. Approve only if you intend to grant access to that application.")
                     .font(.caption).foregroundStyle(BlueprintForm.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
-                Toggle("Remember this choice for this application", isOn: $rememberComputerDecision)
-                    .disabled(ws.submittingApproval || stoppingBuild)
-                Text("Applies across projects and future launches. You can forget the choice in Settings.")
-                    .font(.caption).foregroundStyle(BlueprintForm.secondaryText)
+                if !ws.testingProduct {
+                    Toggle("Remember this choice for this application", isOn: $rememberComputerDecision)
+                        .disabled(ws.submittingApproval || stoppingBuild)
+                    Text("Applies across projects and future launches. You can forget the choice in Settings.")
+                        .font(.caption).foregroundStyle(BlueprintForm.secondaryText)
+                }
             } else if request.method != "item/tool/requestUserInput", request.allowDecisionAvailable {
                 Text("Approval allows this request to proceed. The command or tool may still fail, and other tools may require their own authorization.")
                     .font(.caption).foregroundStyle(BlueprintForm.secondaryText)
@@ -2769,10 +2779,10 @@ struct ApprovalView: View {
             if stoppingBuild || ws.submittingApproval {
                 HStack {
                     ProgressView().controlSize(.small)
-                    Text(stoppingBuild ? "Stopping build…" : "Sending response…").font(.caption).foregroundStyle(.secondary)
+                    Text(stoppingBuild ? (ws.testingProduct ? "Stopping test…" : "Stopping build…") : "Sending response…").font(.caption).foregroundStyle(.secondary)
                 }.accessibilityElement(children: .combine)
             } else if stopNeedsRetry {
-                Label("Stop is unconfirmed. Retry Stop to interrupt the build.", systemImage: "exclamationmark.triangle")
+                Label("Stop is unconfirmed. Retry Stop to interrupt the \(ws.testingProduct ? "test" : "build").", systemImage: "exclamationmark.triangle")
                     .font(.callout).foregroundStyle(BlueprintForm.warning)
             }
             if !request.allowDecisionAvailable && request.declineDecisionLabel == nil {
@@ -2787,8 +2797,12 @@ struct ApprovalView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             HStack {
-                Button(stopNeedsRetry ? "Retry Stop" : "Stop build") { Task { await ws.interrupt(plan: false) } }
-                    .help("Interrupt the current development turn and remaining improvement passes")
+                Button(stopNeedsRetry ? "Retry Stop" : ws.testingProduct ? "Stop test" : "Stop build") {
+                    Task {
+                        if ws.testingProduct { await ws.stopProductTest() }
+                        else { await ws.interrupt(plan: false) }
+                    }
+                }.help(ws.testingProduct ? "Interrupt the current product review" : "Interrupt the current development turn and remaining improvement passes")
                     .disabled(ws.submittingApproval || stoppingBuild)
                 Spacer()
                 if let declineTitle = request.declineDecisionLabel {
@@ -3050,7 +3064,7 @@ private struct ActiveConversationRow: View, Equatable {
                     BlueprintMark(size: 15).frame(width: 24, height: 24)
                         .background(BlueprintForm.focus.opacity(0.09), in: RoundedRectangle(cornerRadius: 6))
                 }
-                Text(message.role == "user" ? "You" : message.role == "development" ? "Development update" : "Blueprint").font(.callout.weight(.semibold))
+                Text(message.role == "user" ? "You" : message.role == "development" ? (message.productTestUpdate == true ? "Test update" : "Development update") : "Blueprint").font(.callout.weight(.semibold))
                 if message.role == "development", let date = message.recordedAt {
                     Text(date, format: .dateTime.month().day().hour().minute()).font(.caption2).foregroundStyle(.secondary)
                 }
@@ -3155,7 +3169,7 @@ struct MessageView: View, Equatable {
                     BlueprintMark(size: 15).frame(width: 24, height: 24)
                         .background(BlueprintForm.focus.opacity(0.09), in: RoundedRectangle(cornerRadius: 6))
                 }
-                Text(message.role == "user" ? "You" : message.role == "development" ? "Development update" : "Blueprint").font(.callout.weight(.semibold))
+                Text(message.role == "user" ? "You" : message.role == "development" ? (message.productTestUpdate == true ? "Test update" : "Development update") : "Blueprint").font(.callout.weight(.semibold))
                 if message.role == "development", let date = message.recordedAt {
                     Text(date, format: .dateTime.month().day().hour().minute()).font(.caption2).foregroundStyle(.secondary)
                 }
@@ -3264,7 +3278,7 @@ struct FullMessageReader: View {
         let visibleBlocks = pages.indices.contains(page) ? pages[page] : []
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(message.role == "user" ? "Your message" : message.role == "development" ? "Development update" : "Blueprint response").font(.headline)
+                Text(message.role == "user" ? "Your message" : message.role == "development" ? (message.productTestUpdate == true ? "Test update" : "Development update") : "Blueprint response").font(.headline)
                 Spacer()
                 BlueprintCopyButton(title: "Copy message", text: message.text)
                 Button("Done", action: onDone).keyboardShortcut(.cancelAction)

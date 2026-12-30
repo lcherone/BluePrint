@@ -116,15 +116,60 @@ final class RelayWriter: @unchecked Sendable {
     }
 }
 
-/// Parse responses away from the main actor, keeping the byte stream ordered.
+/// Read and decode one pipe chunk at a time, pausing until the main actor drains its frames.
 private final class RelayReader: @unchecked Sendable {
     private let queue = DispatchQueue(label: "blueprint.relay.read", qos: .userInitiated)
+    private let source: DispatchSourceRead
+    private let deliver: ([JSON], Bool) -> Void
     private var decoder = RelayFrameDecoder()
+    private var paused = false
 
-    func consume(_ bytes: Data, deliver: @escaping ([JSON], Bool) -> Void) {
+    init(handle: FileHandle, deliver: @escaping ([JSON], Bool) -> Void) {
+        self.deliver = deliver
+        let descriptor = handle.fileDescriptor
+        source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: queue)
+        source.setCancelHandler { try? handle.close() }
+        source.setEventHandler { [weak self] in self?.read(from: descriptor) }
+        source.activate()
+    }
+
+    deinit { cancel() }
+
+    /// Resume reading only when all frames from the previous chunk have been routed.
+    func resume() {
         queue.async {
-            deliver(self.decoder.consume(bytes), bytes.isEmpty)
+            guard self.paused, !self.source.isCancelled else { return }
+            self.paused = false
+            self.source.resume()
         }
+    }
+
+    /// Release the pipe on its reader queue without waiting on the main actor.
+    func close() {
+        queue.async { self.cancel() }
+    }
+
+    /// Balance suspension even when a connection closes while a batch is pending.
+    private func cancel() {
+        source.cancel()
+        if paused {
+            paused = false
+            source.resume()
+        }
+    }
+
+    /// Bound read-ahead to one chunk plus the decoder's one unfinished frame.
+    private func read(from descriptor: Int32) {
+        var bytes = Data(count: 64 * 1024)
+        let count = bytes.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress, $0.count) }
+        if count < 0 && errno == EINTR { return }
+        let eof = count <= 0
+        bytes.count = max(0, count)
+        let messages = decoder.consume(bytes)
+        guard !messages.isEmpty || eof else { return }
+        paused = true
+        source.suspend()
+        deliver(messages, eof)
     }
 }
 
@@ -151,11 +196,13 @@ private final class RelayReader: @unchecked Sendable {
     private var process: Process?
     private(set) var connectionID: UUID?
     private var writer: RelayWriter?
-    private var outputHandle: FileHandle?
+    private var reader: RelayReader?
     private var pending: [Int: PendingRequest] = [:]
     private var next = 0
     private var incoming: ArraySlice<Incoming> = []
     private var draining = false
+    /// Frames waiting to be routed, excluding the frame currently in its callback.
+    var queuedFrameCount: Int { incoming.count }
     var onEvent: ((JSON) -> Void)?
 
     /// Use the bundled helper by default; tests can supply an isolated transport executable.
@@ -205,21 +252,14 @@ private final class RelayReader: @unchecked Sendable {
         p.standardOutput = stdout
         p.standardError = FileHandle.nullDevice
         writer = try RelayWriter(handle: stdin.fileHandleForWriting)
-        outputHandle = stdout.fileHandleForReading
         process = p
         connectionID = UUID()
-        let reader = RelayReader()
-        stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let bytes = handle.availableData
-            if bytes.isEmpty { handle.readabilityHandler = nil }
-            reader.consume(bytes) { messages, eof in
-                guard !messages.isEmpty || eof else { return }
-                DispatchQueue.main.async {
-                    guard let self, self.process === p else { return }
-                    self.incoming.append(contentsOf: messages.map(Incoming.message))
-                    if eof { self.incoming.append(.ended) }
-                    self.scheduleDrain(for: p)
-                }
+        reader = RelayReader(handle: stdout.fileHandleForReading) { [weak self] messages, eof in
+            DispatchQueue.main.async {
+                guard let self, self.process === p else { return }
+                self.incoming.append(contentsOf: messages.map(Incoming.message))
+                if eof { self.incoming.append(.ended) }
+                self.scheduleDrain(for: p)
             }
         }
         do {
@@ -327,8 +367,11 @@ private final class RelayReader: @unchecked Sendable {
             count += 1
             if count >= 24 || ProcessInfo.processInfo.systemUptime - start > 0.008 { break }
         }
-        if incoming.isEmpty { incoming = []; draining = false }
-        else {
+        if incoming.isEmpty {
+            incoming = []
+            draining = false
+            reader?.resume()
+        } else {
             Self.compactConsumedFrames(&incoming)
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1)) { [weak self] in self?.drain(for: owner) }
         }
@@ -357,8 +400,8 @@ private final class RelayReader: @unchecked Sendable {
     /// Close the helper's input so it can shut down its owned child.
     func stop(reason: String = "Server disconnected") {
         writer?.close()
-        outputHandle?.readabilityHandler = nil
-        outputHandle = nil
+        reader?.close()
+        reader = nil
         writer = nil
         process = nil
         connectionID = nil

@@ -103,7 +103,7 @@ Design a single logical workspace with:
 
 - A narrow, collapsible project/sidebar area with recent projects and new project action.
 - A generous central conversation area for planning, with properly rendered Markdown, code, tables, lists, images and design previews.
-- A compact, collapsible contextual panel with **Specification**, **Designs**, and **Build** tabs. Do not display all metadata simultaneously.
+- A compact, collapsible contextual panel with **Specification**, **Designs**, **Build** and **Test** tabs. Do not display all metadata simultaneously.
 - A simple top toolbar containing project title, connection or build status where useful, an Open in VS Code action, and appropriate build controls.
 
 The chat is the most important element. Allocate space accordingly. Allow the contextual panel to expand for editing documents or reviewing visual designs, and collapse it entirely for focused discussion.
@@ -116,9 +116,9 @@ Make the main conversation feel comparable in quality to a modern general-purpos
 
 While a development agent works, let it identify concrete opportunities and explain what would be useful to do next. Surface recommendations from the current project in the main conversation, with a reason, priority and source evidence. The user can discuss, queue, or review a specific task, or approve a recommendation for automatic planning and serial implementation. Approve all processes the open suggestions in priority order. Relevant queued items can flow into authorized continuous improvement; broader proposals need explicit review. Keep the existing project checklist and workbook aligned with actual results. See [agent-suggested next steps](next-steps.md).
 
-### Proposed Test workspace
+### Test workspace
 
-Plan a fourth inspector tab, **Test**, where a coordinated team of specialist agents exercises the actual project, checks all discovered product areas, investigates defects and identifies improvements across functionality, visual design, branding, user experience, accessibility, engineering and delivery. Automatically record consolidated findings in the living specification, distinguish outstanding confirmed requirements from proposals, and connect reviewed work to the existing development queue and retesting workflow. See the [proposed Test workspace plan](product-testing.md) for scope, coverage, interaction, isolation and delivery phases.
+Provide a fourth inspector tab, **Test**, where a coordinated team of specialist agents exercises the actual project, checks all discovered product areas, investigates defects and identifies improvements across functionality, visual design, branding, user experience, accessibility, engineering and delivery. Automatically record consolidated findings in the living specification, distinguish outstanding confirmed requirements from proposals, and connect reviewed work to the existing development queue and retesting workflow. See the [Test workspace plan and implementation evidence](product-testing.md) for scope, coverage, interaction, isolation and delivery phases.
 
 ## 4. The planning intelligence: the most important feature
 

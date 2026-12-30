@@ -80,6 +80,7 @@ struct Inspector: View {
                 Text("Specification").tag("Specification")
                 Text("Designs").tag("Designs")
                 Text("Build").tag("Build")
+                Text("Test").tag("Test")
             }.pickerStyle(.segmented).tint(BlueprintForm.accent).labelsHidden()
                 .frame(maxWidth: .infinity).padding(.horizontal, 14).padding(.vertical, 12)
             Divider()
@@ -90,6 +91,9 @@ struct Inspector: View {
             switch ws.tab {
             case "Designs": designs
             case "Build": build
+            case "Test": ProductTestInspector(onDiscuss: onDiscussFinding, onViewFinding: { finding in
+                revealTestFinding(finding)
+            })
             default: specification
             }
         }.background(.background)
@@ -577,6 +581,20 @@ struct Inspector: View {
                 }
             }
         }.padding(14).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    /// Follow a stable finding identifier to its corresponding heading in the managed specification.
+    private func revealTestFinding(_ finding: ProductTestFinding) {
+        guard let artifact = ws.artifacts.first(where: { $0.path == ProductTestWorkbook.path }) else { return }
+        var previousHeading: Int?
+        for block in MarkdownBlocks.parse(artifact.text) {
+            if block.kind == "heading" { previousHeading = block.id }
+            if block.body.contains(finding.id.uuidString), let previousHeading {
+                outlineTarget = DocumentJump(path: artifact.path, block: previousHeading)
+                break
+            }
+        }
+        ws.revealProductTestFindings()
     }
 
     /// Jump to a recognized heading without changing the file or its private draft.

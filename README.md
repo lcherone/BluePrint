@@ -98,6 +98,10 @@ You can discuss saved recommendations and add checklist follow-ups in Plan. Chec
 
 *In a live disposable project, Blueprint surfaced a specific contrast problem and a measurable improvement target. Review the finding and choose the next action. See the [next-step workflow](.blueprint/next-steps.md) for its lifecycle and approval behavior.*
 
+### Test the whole product
+
+Open **Test** and choose **Run test** for a coordinated product review. Specialist agents inspect the current project, exercise workflows using isolated test fixtures, and report coverage across functionality, usability, branding, layout, accessibility, reliability, performance and engineering. Review evidence and proposed changes in Test, where findings link to the living specification and existing development queue. Use **Retest** after implementing changes to check the original acceptance criteria. See the [Test workspace](.blueprint/product-testing.md).
+
 ### Configure your improvement team
 
 Open **Build → Configure…** to review the default two automatic improvement passes. The bundled mission prioritizes user experience, visual design, tangible fixes and verification, with dedicated brand and README specialist skills. The focused **Build task** mode lets you choose whether to include routines for an individual request.
@@ -149,7 +153,7 @@ Blueprint starts with private ideas and grows them into real local project folde
 
 Version tags trigger the [release workflow](.github/workflows/release.yml). Downloads are published after the full regression suite on Apple silicon and native build, packaging and compatibility checks on Intel succeed.
 
-To build from source, install Swift 6, Apple development tools, and Rust and Cargo, then run these commands in the source directory.
+To build from source, install Swift 6, Apple development tools, Rust and Cargo, and Python 3, then run these commands in the source directory.
 
 ```sh
 ./scripts/build.sh

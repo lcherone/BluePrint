@@ -1,5 +1,90 @@
 # Current implementation and evidence
 
+## Historical Test reports · 30 December 2026
+
+Blueprint 0.5.10 build 16 was built at 16:43:33 UTC with source fingerprint `08cbb7bbb6fc56ac62efa8299bb028a77bb702657faf05207d67ec5a4141ae77`. The candidate at `dist/Blueprint.app` passed independent strict recursive signature verification.
+
+The view and Workspace product-test suites passed. [Report scope, approval fixture and outstanding native checks](product-testing.md#historical-report-and-current-finding-scope).
+
+## Test finding recovery · 30 December 2026
+
+Blueprint 0.5.10 build 16 was built at 16:39:43 UTC with source fingerprint `58a1d591e058a436cdb7c623eec8077be1bf9e6bcab1eac056643f35d1a08eee`. The candidate at `dist/Blueprint.app` passed independent strict recursive signature verification. Update review and installation remain available through Check for local Blueprint update.
+
+The model, workspace product-test and workspace recovery suites passed. The interrupted fixture recovered both findings against the original tested revision and retained their identities and saved priority on replay. [Implementation and fixture coverage](product-testing.md#interrupted-finding-classification).
+
+## Reviewed local candidate · 30 December 2026
+
+The approved Build & Install helper ran once and exited successfully. `scripts/build.sh` produced Blueprint 0.5.10 build 16 (`local.blueprint.desktop`) at `dist/Blueprint.app` at 16:25:17 UTC, with source fingerprint `9ad64be597965826c0e5fcdbc3fde4040a9c58ce208242cf3a3ac176b3af572e`. Independent strict recursive signature verification passed. The installed application was left running as-is by the workflow. Update review, installation and relaunch remain with the user through Check for local Blueprint update.
+
+`./scripts/test.sh` passed every suite through `workspace-product-test`. Its final native WebKit check exited 133 when the sandboxed preview renderer stopped. The authorized `./scripts/test.sh --webkit-only` rerun passed rendering and network isolation.
+
+## Swift relay sustained event delivery · 30 December 2026
+
+Finding `15A0F1BD-FA9D-4BFD-ACCD-AC30B358D72F` reproduced on the native Swift relay with a disposable helper. The Rust server-output worker forwards each frame synchronously under a shared output lock, but the previous Swift reader drained the pipe into asynchronous decode and main-actor queues without waiting for consumption. The Rust request queue limits apply in the opposite direction.
+
+The Swift reader now decodes off the main actor and pauses its read source after one batch until that batch drains. Each pipe read is limited to 64 KiB. The decoder may still retain one incomplete frame across reads. The existing Rust server-frame limit of 256 MiB and the existing Swift drain time budget still apply. Pipe backpressure preserves transport order without dropping or coalescing frames.
+
+The fixture sends 24,000 numbered events with 4 KiB payloads, pauses 4 ms every 24 frames, and spends 0.5 ms per event on the main actor. An approval and a request reply are interleaved at the midpoint, followed by a turn-completed event and end of file. The regression checks every sequence number, approval placement and count, reply result, terminal placement and count, ordered disconnect, and a maximum of 20 frames in the fixture's delivery batch. `./scripts/test.sh relay transport` passed.
+
+Matched Apple silicon runs of the optimized [relay fixture](../Tests/BlueprintRelayTests/main.swift) ran sequentially with `--sustained-only` after the candidate build and test suites finished. Peak resident memory is Darwin's child-process `wait4` high-water value, excluding the helper. The baseline peak was sampled on enqueue using a disposable instrumented copy. The new peak includes the frame being dispatched and the rest of its batch. Terminal latency runs from the helper's monotonic timestamp immediately before the terminal write to the Swift callback. The main-actor heartbeat requests a 10 ms interval. Results describe the fixture and do not measure installed interface rendering or managed-session performance.
+
+| Measurement | Previous reader | Backpressure |
+| --- | ---: | ---: |
+| Peak resident memory | 114,671,616 bytes (109.4 MiB) | 10,403,840 bytes (9.9 MiB) |
+| Peak main-actor frame backlog | 15,667 | 17 |
+| Terminal-event latency | 9,657.9 ms | 6.8 ms |
+| Longest main-actor heartbeat interval | 21.8 ms | 17.5 ms |
+| Total fixture time | 14.80 s | 12.40 s |
+
+The managed finding remains available for the separate Test retest workflow. The fixture verifies the implementation against its acceptance check without changing the managed finding's historical source report.
+
+The distribution build published Blueprint 0.5.10 build 16 at 16:17:04 UTC with source fingerprint `8e29f64c61d607405c09c2dba6e1a80254d9b38bed592b24be1603c8059299e8`. Strict recursive signature verification passed for `dist/Blueprint.app`. The candidate is ready for **Check for local Blueprint update**.
+
+## Private Test screenshot review · 30 December 2026
+
+New fixture screenshots remain in the private review snapshot until explicitly approved or discarded. Test displays the normalized image at full size, binds approval to its exact bytes, and rechecks that approval before portable import. Blueprint’s temporary-file cleanup preserves pending snapshots, as verified by the same fixture. Existing portable screenshot links and revision-checked workbook writes remain intact. See [Test integration and isolation](product-testing.md#integration-and-isolation).
+
+The focused `./scripts/test.sh workspace-product-test` fixture used only synthetic pixels. It verified that a private capture produced neither a portable file nor a link, a stale approval could not authorize replacement pixels, an external workbook edit blocked even the cleared capture, the approval survived private-state serialization, and retry wrote exactly the sanitized preview bytes. Discarding a later capture preserved the earlier portable file. The native review sheet has not been exercised in the installed application.
+`./scripts/build.sh` published Blueprint 0.5.10 build 16 at `dist/Blueprint.app` at 16:12:35 UTC with source fingerprint `bc17b4cbb0d348ecd6d338ca54db78dc28fe8842711400455e581047bc658aee`. Strict recursive signature verification passed. The candidate awaits **Check for local Blueprint update**.
+
+## Active Test review across projects (30 December 2026)
+
+Project selection can change during an active Test review. The originating project and run retain the live state, requests, findings and terminal report. The selected project presents its own Test state. Background findings are saved to private project state, and the originating project's portable workbook update resumes when that project is selected again. The single active review and uncertain-submission protections remain in force. See [Test navigation](product-testing.md#active-review-across-projects).
+
+The focused two-project Workspace fixture verified the same run and turn across A → B → A, progress and evidence delivered in the background, restored controls and pending request, completion in A while B stayed selected, isolation of B's state and workbook, and a single report after reopening A. Restoring the previous selection guard in a disposable fixture reproduced the blocked switch. `./scripts/test.sh workspace-product-test` passed. `./scripts/test.sh workspace` passed on retry after the first run timed out waiting for the timed-routine approval requests. The managed finding retains its recorded lifecycle pending a native retest after the reviewed update. The candidate shares the installed application's private store.
+
+`./scripts/build.sh` published Blueprint 0.5.10 build 16 at `dist/Blueprint.app` at 15:59:00 UTC with source fingerprint `406de250e602517f9781b0fd29f5857ee1a0000745ac1c5197ccc7370f2650cd`. Strict recursive signature verification passed. The candidate awaits review through Check for local Blueprint update.
+
+## Test requirement citation provenance (30 December 2026)
+
+A new Test finding can inherit confirmed-work eligibility only from an exact quote with an unambiguous path and heading ancestry in the reviewed workbook, in an active requirements section or approved design decision. The review candidate set is checked against the staged Markdown bytes. Historical, superseded, deferred, exploratory and proposed ancestors make a citation ineligible. Missing or mismatched citations retain their evidence and continue through the existing approval workflow. Saved approvals and finding history are preserved. See [Test classification requirements](product-testing.md#findings-and-the-living-specification).
+
+`./scripts/test.sh workspace-product-test` and `./scripts/test.sh workspace` passed. The previous check failed the focused Workspace fixture at the historical citation. The fixture reused wording from the superseded product snapshot and repeated it in an active section, exposing the path-only check. The updated focused suite confirms exact active and approved design citations and rejects historical, proposed, deferred, exploratory, ambiguous, inexact, misattributed and incomplete citations. Unconfirmed fixture reports retain their evidence and appear as requiring product approval. The original managed finding awaits a live retest.
+
+`./scripts/build.sh` published Blueprint 0.5.10 build 16 at `dist/Blueprint.app` at 15:46:55 UTC with source fingerprint `390454c5ba26736283b6749bb5ccb31029fb5e88bfcd4e9fb20a1d902a596fcb`. Strict recursive signature verification passed. The candidate awaits review through Check for local Blueprint update.
+
+## Retest artifact evidence (30 December 2026)
+
+The scoped implementation for `test-retest-accepts-unchanged-snapshot` requires comparable, different product fingerprints and a fresh passed acceptance check tied to the exact finding key, criterion, method and tested fingerprint. Workbook edits cannot supply the product change. Legacy findings retain their recorded evidence and decisions and remain open if their original artifact identity is missing. See [Test requirements](product-testing.md#retest-artifact-evidence).
+
+`./scripts/test.sh workspace-product-test` and `./scripts/test.sh workspace` passed. The focused fixtures reject an unchanged product across distinct runs and workbook edits, a missing baseline including persistence reload, an unidentified or mismatched tested artifact, an unrelated acceptance criterion, a failed acceptance check and source-only coverage. Runtime and automated checks resolve their identified changed artifacts by stable key, including alongside a same-title finding. Reload preserves finding states and both artifact identities. Restoring the old gate in a disposable build reproduced the false resolution at the unchanged-product assertion. The managed finding awaits a live Test retest in the native application.
+
+`./scripts/build.sh` published Blueprint 0.5.10 build 16 at `dist/Blueprint.app` at 15:35:27 UTC with source fingerprint `453fdf04880349da67b26c878caaa3518801e99cebbc99584053f7886cc879ae`. Strict recursive signature verification passed. The candidate awaits review through Check for local Blueprint update.
+
+## Test finding identity (30 December 2026)
+
+The current source already matched incoming findings and retests by exact stable key. The reviewer guidance now ties key reuse to evidence about the same issue. The focused Workspace fixture verified separate same-title records after reload, isolated decisions and evidence, recurrence with a changed title, and separate retests. A disposable build with title fallback restored failed the identity assertion. The original managed finding retains its recorded lifecycle pending live retest. See the [finding identity and retest evidence](product-testing.md#finding-identity-and-retest-matching).
+
+`./scripts/build.sh` published Blueprint 0.5.10 build 16 at `dist/Blueprint.app` at 15:30:32 UTC. Its source fingerprint is `70e10708ba51aeaced10d3cb2aeca1c8c274d28a46c6150a0d80e30fcfdb5295`. Strict recursive signature verification passed. The candidate awaits review through Check for local Blueprint update.
+
+## Test snapshot exclusions (30 December 2026)
+
+Project-specific literal exclusions now prune private files and directories before copying. The reviewer handoff checks the staged inventory and content fingerprint and blocks unsafe links and changed staging. See the [Test requirements and disposable fixture verification](product-testing.md#snapshot-exclusions).
+
+`./scripts/build.sh` published Blueprint 0.5.10 build 16 at `dist/Blueprint.app` at 15:26:36 UTC. The source fingerprint is `47525c2f987ac823aa11145e1d348501f059c7f80e556d5cbc3b1b59a7976e4e`. Strict recursive signature verification passed. The installed app was untouched.
+
+The preceding candidate (15:16:03 UTC), Blueprint 0.5.10 build 16 passed strict recursive signature verification with source fingerprint `f386b0eb7fde9e7374edb5b82bc1a191d66c798476df645ca2beb17de66ee696`. The installed bundle separately reported 14:59:44 UTC at that verification. See the [earlier candidate attempts](#candidate-delivery-attempts-30-december-2026).
+
 ## Workbook lifecycle and optimisation (30 December 2026)
 
 The [workbook lifecycle requirements](product.md#workbook-lifecycle-and-optimisation) now have a dedicated Specification workbook overview and a general-build coverage contract. The helper inventories Markdown (including nested, externally added and alternate-case extensions), supported designs and assets, and metadata for other supporting files. General handoffs refresh before submission, identify each observed Markdown document and require attributed coverage. Unreadable files block general builds. Scoped tasks retain their reviewed scope. A declared complete general turn with outstanding or unreported documents cannot be treated as a fully delivered specification. The app generates a portable managed `workbook-status.md` record after completed general runs, preserving user-edited coverage files and avoiding another inference turn.
@@ -867,6 +952,8 @@ The focused model, Workspace queue, recommendation, Build & Install, proposal an
 The signed local candidate is version 0.5.7 build 12, built at 12:11:09 UTC with source fingerprint `92e6eb314967f020a1f0c9477fa432e36490fee199bbd9c16fa8269ed7c61a8b`. Strict deep signature verification passed. Installation remains subject to the local update review.
 
 
+The [getting-started queue guide](../docs/getting-started.md#manage-the-development-queue) and troubleshooting now describe workbook edits, approved image changes or loss, and invalid reviewed installation targets separately. A documentation walkthrough checked each path against queue policy and dispatch source, including the readable specification requirement for general builds. The requested local candidate was built from the current workspace at 15:53:27 UTC as Blueprint 0.5.10 build 16. Strict recursive signature verification passed.
+
 ## Verification command evidence
 
 [Audit item AUD-04](product-audit-2026-12-30.md#aud-04--improve-accuracy-of-recognized-verification-evidence) is implemented in the shared command classifier, Build activity and routine evidence. Supported shell wrappers and setup are parsed as recorded text. A zero exit counts only when the supported shell structure attributes it to the check. Legacy activity can identify checks but lacks the exit status needed to confirm them.
@@ -980,3 +1067,38 @@ Build activity search now checks for cancellation after the debounce and again a
 The continuation 18 build published the local Blueprint 0.5.10 build 16 candidate at 14:31:32 UTC. Strict recursive signature verification passed on the published bundle. No native session was exercised.
 
 Continuation 19 completed the previously interrupted focused Workspace recommendation check. Approval across workbook edits, automatic implementation and reopening completed recommendations passed. This fixture does not exercise keyboard focus restoration. The one-hour routine's recorded completion and final report delivery have not been independently verified.
+
+## Candidate delivery attempts, 30 December 2026
+
+**Build & Install blocked (14:51:26 UTC).** The development report records two passing focused suites. The helper ran once, signed a staged bundle and exited 1 without publishing because `Sources/Blueprint/Workspace.swift` changed. The previous `dist/Blueprint.app` (0.5.10 build 16, 14:47:46 UTC) passed strict signature verification. No installation, launch or quit occurred. One retry requires fresh review after source stabilises. Earlier candidate descriptions in [state](state.md) are dated evidence, not the current running version.
+
+At 14:59:07 UTC, strict recursive signature verification confirmed that `dist/Blueprint.app` remained version 0.5.10 build 16, dated 14:47:46 UTC. The installed bundle reported the same timestamp. The `build-install` suite passed. The `workspace-build-install` suite passed on retry after a concurrent edit to `ProductTesting.swift` interrupted compilation. The approved helper ran once and exited 1 after signing the staged snapshot. Publication detected changes to `Sources/Blueprint/BlueprintApp.swift` and `Sources/Blueprint/Workspace.swift` and retained the previous candidate. No installation, launch or quit occurred. The next attempt requires fresh review after the source settles.
+
+
+## Test workspace implementation, 30 December 2026
+
+The Test tab and separate product review lifecycle are implemented. See [Test workspace implementation evidence](product-testing.md#implementation-and-verification-30-december-2026) for live managed CLI and actual native target results, native Blueprint fixture interactions, coverage, durable findings, review/approval, retest and remaining acceptance. The user's own live Test generated `.blueprint/test-findings.md`; its recorded findings and lifecycle were preserved. Focused checks on the follow-up fixes for stable distinct findings, confirmed requirement provenance, safe snapshot exclusions, screenshot import, unverified retest rejection, and interruption passed.
+
+`./scripts/build.sh` published Blueprint 0.5.10 build 16 at 15:16:03 UTC, source fingerprint `f386b0eb7fde9e7374edb5b82bc1a191d66c798476df645ca2beb17de66ee696`. Independent strict recursive signature verification and a fresh `build-snapshot.py` source inventory matched the published bundle. Installed metadata at that check reported 14:59:44 UTC. No installation or relaunch was performed for this latest candidate.
+
+The final `./scripts/test.sh` regression completed successfully on the settled source, including all Workspace lifecycle checks, workbook and product-test scenarios, and native WebKit rendering and network isolation. Verification uses the separately signed candidate and disposable fixture evidence described above.
+
+## Historical Test retest recovery and isolated fixtures · 30 December 2026
+
+The 16:30 live retest covered 13 of 24 checks and recorded six passing acceptance checks against the staged source. All prior findings remained unresolved: their original runs lacked an observed product artifact identity. The dedicated Workspace Product Test fixture also failed to complete in the managed writable-snapshot boundary. The external findings document contained implementation annotations, so the generated workbook synchronization correctly identified a conflict.
+
+The repair permits an exact, verified passing acceptance check for a historical finding without an original artifact identity, with an explicit provenance limitation in the resolved evidence. Known original identities still require a comparable changed artifact. An unverified historical restatement cannot replace the existing record during retest. The focused mock fixture verifies stable identity, correct current fingerprint, an unchanged known artifact, missing and mismatched fingerprints, failed and incorrect checks, preserved dismissal, and a legacy resolution despite an unverified duplicate report.
+
+The test runner supplies a disposable scratch root for the focused Workspace fixture. App-private atomic writes stage adjacent to their destination, avoiding macOS Foundation's external replacement-directory requirement. A copied focused fixture passed inside a local macOS sandbox denying network access and all filesystem writes beyond its disposable directory. That test used the production Workspace and Rust relay with a synthetic protocol peer. The ordinary model and focused Workspace suites also passed.
+
+The Test inspector offers **Preserve edits and retry** for an external findings conflict. It archives the exact external text at a content-addressed workbook path and adds a historical index link before updating the generated document using its observed revision. The fixture reproduced the conflict, confirmed an ordinary retry preserved external content, then verified the archived bytes and successful publication. Development prompts direct agents to record implementation evidence outside the managed findings document, and archived copies are excluded from active requirement authority.
+
+The signed candidate is Blueprint 0.5.10 build 16, built at 16:52:49 UTC with source fingerprint `15210f86d044752cd4c002fd830c93cd97229663b8ab54aa5720b5e36a933df3`. Strict recursive signature verification passed.
+
+The full local regression gate passed, including the complete Workspace lifecycle and native WebKit rendering and network isolation. The candidate was installed via the local update flow and automatically relaunched at 16:57:02 UTC. Its installed signature and fingerprint matched the candidate. The live conflict recovery preserved the exact external file with SHA-256 `6314d6cf0336580502a37a459923af402eb9c0d107f73e942e29b4fd0d7edd67`, linked the historical copy in the index and regenerated a valid managed findings checksum. The private pending flag cleared.
+
+The 16:57 managed retest passed 12 of 14 acceptance checks, including all formerly blocked focused Test fixtures. One integration guide issue remained open and the native five-status coverage acceptance was blocked. However, the importer marked all 12 passing retests blocked. Inspection of the exact completed turn confirmed both check and retest records used the same 64-character hexadecimal digest, the stored run used CryptoKit's `SHA256 digest: ` display prefix, and all 12 acceptance strings and methods matched. The revised importer canonicalizes the two valid representations and retains strict matching for missing, malformed or different digest bytes, unchanged known artifacts, and acceptance results. Rejected check evidence is retained. The focused regression simulates a previously rejected prefixed run and replays the corresponding exact completed history without a new turn, retaining the stable finding identity, existing decisions and successful check. It also verifies that a prefixed known original artifact still rejects an unchanged digest.
+
+The final signed 0.5.10 build 16 was produced at 17:05:05 UTC, source fingerprint `1073a4c5d19e62be35bd9b8c6371f0adc6d1ca526fd4286ab9aa95ff9937e304`. The focused Product Test, model, Workspace recovery, Workspace workbook and view suites passed after the digest repair, and the focused Product Test executable again passed the local restricted-write and network-denied sandbox check. After the reviewed app update and relaunch at 17:05:18 UTC, the installed bundle passed strict signature verification and its main executable, Rust engine and Build & Install helper matched the candidate byte-for-byte.
+
+Native **Reapply saved retests** recovered the exact 16:57 managed run (`8020DBEC-E5CC-45A6-8600-2F064A34BCE9`). It remained the third saved run. Coverage changed from 3 of 21 to 15 of 21 (14 passed, 1 issue, 6 blocked). The persistent store records 12 of 14 findings resolved on canonical artifact `975b89102bed45e95a8c2962748eed9cf6c40ff267d607a0ef9348bbfb11e35b`; the generated specification contains 12 resolved statuses with a valid managed checksum, the external archive remains byte-identical, and the workbook pending flag is false. Only the native coverage-summary acceptance and the integration-guide policy finding remain open. Both were already queued for development. Broader native, managed-service, storage/model sandbox and WebKit review-only coverage remains blocked in that isolated review; the local full regression before the digest-only repair passed, including WebKit.

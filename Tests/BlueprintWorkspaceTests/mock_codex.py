@@ -31,12 +31,15 @@ def stored_turn(thread):
             return {"id": record["turnId"], "status": record["status"], "items": record.get("items", [])}
     return None
 
-def fixture_png():
+def fixture_png(private_marker=False):
     """Return a valid tiny synthetic PNG, with no external image generation."""
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
     header = struct.pack(">IIBBBBB", 8, 8, 8, 2, 0, 0, 0)
-    pixels = (b"\0" + bytes([36, 84, 214]) * 8) * 8
+    # The magenta square stands in for sensitive pixels without using real data.
+    pixels = b"".join(b"\0" + b"".join(
+        bytes([240, 0, 150] if private_marker and 2 <= x < 6 and 2 <= y < 6 else [36, 84, 214])
+        for x in range(8)) for y in range(8))
     return base64.b64encode(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
         + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b"")).decode()
 
@@ -142,6 +145,42 @@ def complete(thread, turn, status):
     event("thread/tokenUsage/updated", {"threadId": thread, "turnId": turn["id"],
           "tokenUsage": {"total": usage, "last": usage, "modelContextWindow": 256000}})
     event("turn/completed", {"threadId": thread, "turn": {"id": turn["id"], "status": status}})
+
+def navigable_product_test(thread, turn):
+    """Deliver progress and completion only after the fixture switches projects."""
+    def wait_for(name):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and turn["status"] == "inProgress":
+            if (folder / name).exists():
+                return True
+            time.sleep(0.02)
+        return False
+
+    if not wait_for("test-navigation-progress"):
+        return
+    with state_lock:
+        event_item(thread, turn, {"type": "subAgentActivity", "id": "navigation-specialist", "agentThreadId": "navigation-visual",
+                                 "agentPath": "Navigation specialist", "kind": "started"})
+        check = {"id": "navigation", "title": "Project navigation", "status": "issue", "method": "automated",
+                 "evidence": "Progress delivered while visiting the other project"}
+        finding = {"key": "navigation-fixture", "title": "Project navigation fixture", "discipline": "Functionality",
+                   "area": "Project navigation", "category": "improvement", "priority": "normal", "method": "automated",
+                   "observed": "Synthetic progress", "expected": "Restore the originating review", "evidence": check["evidence"],
+                   "action": "Verify the review", "acceptance": "Return to its project"}
+        item = {"type": "agentMessage", "id": "navigation-report",
+                "text": "Blueprint test check: " + json.dumps(check) + "\nBlueprint test finding: " + json.dumps(finding)}
+        event_item(thread, turn, item)
+        request = "navigation-question"
+        pending[request] = (thread, turn, "test-navigation")
+        question = {"id": "continue", "header": "Continue", "question": "Continue the fixture?", "options": []}
+        send({"id": request, "method": "item/tool/requestUserInput",
+              "params": {"threadId": thread, "turnId": turn["id"], "questions": [question]}})
+    if not wait_for("test-navigation-complete"):
+        return
+    with state_lock:
+        event_item(thread, turn, item)
+        complete(thread, turn, "completed")
+        event("turn/completed", {"threadId": thread, "turn": {"id": turn["id"], "status": "completed"}})
 
 def plan_summary(thread, turn, message):
     event("item/agentMessage/delta", {"threadId": thread, "turnId": turn["id"], "delta": message})
@@ -325,7 +364,7 @@ for line in sys.stdin:
                     bounded_echo = "a" * 2640 + secret_answers[0] + "b" * 24000 + "\nFinal bounded diagnostic"
                     event_item(thread, turn, {"type": "commandExecution", "id": "fixture-bounded-secret-" + turn["id"],
                         "status": "completed", "command": "Synthetic bounded private-value test", "aggregatedOutput": bounded_echo})
-            if kind in ("stale-tool", "stale-queue"):
+            if kind in ("stale-tool", "stale-queue", "test-navigation"):
                 continue
             if kind.startswith("workbook-"):
                 if turn["status"] == "inProgress":
@@ -439,6 +478,31 @@ for line in sys.stdin:
                 "isolatedDynamicTools": bool(params.get("isolatedDynamicTools")), "approvalPolicy": params.get("approvalPolicy", "never"),
                 "approvalsReviewer": params.get("approvalsReviewer", "user"), "cwd": cwd,
                 "thread": {"id": thread, "cwd": cwd, "modelProvider": "openai", "environments": [], "ephemeral": bool(params.get("ephemeral"))}}
+            if params.get("config", {}).get("sandbox_workspace_write.exclude_tmpdir_env_var"):
+                result["sandbox"]["excludeTmpdirEnvVar"] = True
+                result["sandbox"]["excludeSlashTmp"] = params["config"].get("sandbox_workspace_write.exclude_slash_tmp") is True
+                if (folder / "unsafe-test-sandbox").exists():
+                    result["sandbox"]["excludeSlashTmp"] = False
+                snapshot = Path(cwd)
+                control = snapshot / "fixturep.txt"
+                assert (snapshot / "source.txt").read_text().startswith("preserve source")
+                assert "Account forms use 16-point insets." in (snapshot / ".blueprint/product.md").read_text()
+                for excluded in (".npmrc", ".env.fixture", "private-fixture.txt", ".pem", "settings/local state"):
+                    assert not (snapshot / excluded).exists(), excluded
+                assert control.read_text() == "safe literal control"
+                custom = snapshot / "fixture[private].txt"
+                if (snapshot / "default-policy-control.txt").exists():
+                    assert custom.read_text() == "safe second-project control"
+                else:
+                    assert not custom.exists()
+                for file in snapshot.rglob("*"):
+                    if file.is_file():
+                        content = file.read_bytes()
+                        assert not any(marker in content for marker in (
+                            b"synthetic-credential-7d91", b"synthetic-private-state-a36e", b"synthetic-env-10ff"))
+                count_path = folder / "test-thread-count"
+                count_path.write_text(str(1 + (int(count_path.read_text()) if count_path.exists() else 0)))
+                (folder / "test-thread-params.json").write_text(json.dumps(params))
             hold = folder / "hold-development-thread"
             if not read_only and hold.exists():
                 hold.unlink()
@@ -507,7 +571,14 @@ for line in sys.stdin:
             thread = params["threadId"]
             prompt = " ".join(item.get("text", "") for item in params.get("input", []))
             intent_path = folder / "assert-intent-path"
-            if threads.get(thread) == "workspaceWrite" and intent_path.exists():
+            product_test = prompt.startswith("BLUEPRINT PRODUCT TEST REVIEW")
+            if product_test and intent_path.exists():
+                records = json.loads(Path(intent_path.read_text()).read_text())
+                if not any(record.get("productTestRuns") and record["productTestRuns"][-1].get("threadID") == thread
+                           and record["productTestRuns"][-1].get("submissionPending") is True for record in records):
+                    send({"id": identifier, "error": {"code": -32000, "message": "Fixture did not observe durable test submission intent"}})
+                    continue
+            elif threads.get(thread) == "workspaceWrite" and intent_path.exists():
                 records = json.loads(Path(intent_path.read_text()).read_text())
                 expected_revision = None
                 if prompt.startswith(("Work in the selected workspace.", "Implement the current Blueprint specification")):
@@ -529,7 +600,134 @@ for line in sys.stdin:
                 turn["workbookPaths"] = [json.loads(line) for line in inventory.splitlines() if line.startswith('"')]
             turns[thread] = turn
             text = prompt.rsplit("\nUser: ", 1)[-1].lower()
-            if threads.get(thread) in ("readOnly", "image"):
+            if product_test:
+                (folder / "product-test-prompt.txt").write_text(prompt)
+                event("turn/started", {"threadId": thread, "turn": {"id": turn["id"]}})
+                if "fixture test navigation" in prompt:
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    threading.Thread(target=navigable_product_test, args=(thread, turn), daemon=True).start()
+                    continue
+                if "fixture recovery citation" in prompt:
+                    saved = next(record["productTestRuns"][-1] for record in records
+                                 if record.get("productTestRuns") and record["productTestRuns"][-1].get("threadID") == thread)
+                    assert saved["requirementEvidence"]["revision"] == saved["revision"]
+                    items = []
+                    for key, section, quote in [
+                        ("recovery-first", "Confirmed requirements", "Use the original width."),
+                        ("recovery-second", "Confirmed requirements", "Use the original width."),
+                        ("recovery-proposal", "Proposed layout", "Use the proposed width."),
+                    ]:
+                        report = dict(key=key, title=key, discipline="Visual design", area=key, category="defect",
+                                      priority="normal", method="source", observed="Observed", expected="Expected",
+                                      evidence="Synthetic evidence", action="Adjust width", acceptance="Check the width",
+                                      requirementPath=".blueprint/recovery.md", requirementSection=[section], requirementQuote=quote)
+                        items.append(dict(type="agentMessage", id=key, text="Blueprint test finding: " + json.dumps(report)))
+                    (folder / "stored-turn-state.json").write_text(json.dumps(
+                        dict(threadId=thread, turnId=turn["id"], status="completed", items=items)))
+                    interrupt = "Additional review instructions: fixture recovery citation interrupt" in prompt
+                    for item in items[:1] if interrupt else items:
+                        event_item(thread, turn, item)
+                    if interrupt:
+                        reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    else:
+                        complete(thread, turn, "completed")
+                        reply(identifier, {"turn": {"id": turn["id"], "status": "completed"}})
+                    continue
+                if "fixture hold test" in prompt:
+                    reply(identifier, {"turn": {"id": turn["id"], "status": "inProgress"}})
+                    continue
+                test_params = json.loads((folder / "test-thread-params.json").read_text())
+                snapshot = Path(test_params["cwd"])
+                assert (snapshot / "source.txt").read_text().startswith("preserve source")
+                assert not (snapshot / ".npmrc").exists()
+                assert not (snapshot / "private-fixture.txt").exists()
+                (snapshot / "fixture-output.txt").write_text("test-only output")
+                event_item(thread, turn, {"type": "subAgentActivity", "id": "fixture-test-agent-" + turn["id"],
+                    "agentThreadId": "fixture-visual-agent", "agentPath": "Visual specialist", "kind": "started"})
+                reports = [] if "fixture unverified retest" in prompt else ["Blueprint test baseline: " + json.dumps("Disposable fixture, representative app view")]
+                if "Review mode: Retest" in prompt:
+                    key = "other-form-insets" if "fixture retest other form" in prompt else "form-insets"
+                    if "fixture legacy baseline" in prompt or "fixture legacy missing tested identity" in prompt:
+                        key = "export-feature"
+                    fingerprint = next(line.split(": ", 1)[1].rstrip(".") for line in prompt.splitlines()
+                                       if line.startswith("Product artifact fingerprint (staged files outside .blueprint): "))
+                    method = "automated" if key == "other-form-insets" else "runtime"
+                    if "fixture source retest" in prompt:
+                        method = "source"
+                    result = {"key": key, "result": "resolved", "method": method,
+                              "evidence": f"Verified {key} on changed fixture", "artifactFingerprint": fingerprint}
+                    check = {"id": "retest-" + key, "title": "Form insets", "status": "passed", "method": method,
+                             "evidence": f"Replayed {key} using the staged fixture and observed the expected insets.",
+                             "artifactFingerprint": fingerprint, "acceptance": "Exercise the account form"}
+                    if "fixture missing tested identity" in prompt or "fixture legacy missing tested identity" in prompt:
+                        result.pop("artifactFingerprint")
+                    if "fixture wrong artifact" in prompt:
+                        check["artifactFingerprint"] = "0" * 64
+                    if "fixture wrong acceptance" in prompt:
+                        check["acceptance"] = "Open an unrelated form"
+                    if "fixture failed acceptance" in prompt:
+                        check["status"] = "issue"
+                    if "fixture legacy baseline" in prompt:
+                        # A redundant historical finding without current provenance cannot displace the retest.
+                        restatement = {"key": key, "title": "Export feature", "discipline": "Visual design", "area": "Account form",
+                                       "category": "feature", "priority": "normal", "method": "source", "observed": "Historical issue",
+                                       "expected": "Expected product behavior", "evidence": "Earlier evidence only", "action": "Improve the account form",
+                                       "acceptance": "Exercise the account form"}
+                        reports.append("Blueprint test finding: " + json.dumps(restatement))
+                    reports += ["Blueprint test retest: " + json.dumps(result), "Blueprint test check: " + json.dumps(check)]
+                    if key != "export-feature":
+                        reports += ["Blueprint test check: " + json.dumps({"id": "retest-export-feature", "title": "Export feature", "status": "blocked", "method": "observation", "evidence": "Not implemented"})]
+                else:
+                    reports += ["Blueprint test check: " + json.dumps({"id": "visual", "title": "Visual design and layout", "status": "issue", "method": "runtime", "evidence": "Fixture account form uses 12pt"}),
+                        "Blueprint test check: " + json.dumps({"id": "account-form", "title": "Account form", "status": "blocked", "method": "observation", "evidence": "Fixture missing settings state"})]
+                    cases = [("form-insets", "Form insets", "defect"), ("export-feature", "Export feature", "feature")]
+                    if "fixture independent titles" in prompt:
+                        cases = [("other-form-insets", "Form insets", "improvement")]
+                    elif "fixture renamed title" in prompt:
+                        cases = [("form-insets", "Revised form insets", "defect")]
+                    for key, title, category in cases:
+                        finding = {"key": key, "title": title, "discipline": "Visual design", "area": "Account form", "category": category,
+                                   "priority": "normal", "method": "runtime", "observed": "Fixture behavior", "expected": "Expected product behavior",
+                                   "evidence": "Synthetic fixture evidence", "action": "Improve the account form", "acceptance": "Exercise the account form"}
+                        if key != "export-feature":
+                            finding["artifactFingerprint"] = next(line.split(": ", 1)[1].rstrip(".") for line in prompt.splitlines()
+                                                                 if line.startswith("Product artifact fingerprint (staged files outside .blueprint): "))
+                        if key == "other-form-insets":
+                            finding.update({"area": "Different account form", "evidence": "Separate synthetic issue"})
+                        elif title == "Revised form insets":
+                            finding["evidence"] = "Updated original fixture evidence"
+                        if category == "defect":
+                            finding.update({"requirementPath": ".blueprint/product.md", "requirementQuote": "Account forms use 16-point insets."})
+                            finding["requirementSection"] = ["Product", "Confirmed requirements"] if "fixture requirement provenance" in prompt else ["Confirmed requirements"]
+                            screenshot = snapshot / ".blueprint/assets/test-evidence/form.png"
+                            screenshot.parent.mkdir(parents=True, exist_ok=True)
+                            screenshot.write_bytes(base64.b64decode(fixture_png(private_marker=True)))
+                            screenshot.with_name("sanitized.png").write_bytes(base64.b64decode(fixture_png()))
+                            finding["screenshot"] = ".blueprint/assets/test-evidence/form.png"
+                        reports.append("Blueprint test finding: " + json.dumps(finding))
+                    if "fixture requirement provenance" in prompt:
+                        for key, section, quote in [
+                            ("historical", ["Product", "Historical implementation snapshot (20 December 2026)"], "The requirements below remain the product intent."),
+                            ("proposal", ["Product", "Confirmed requirements", "Proposed settings"], "Settings forms use 24-point insets."),
+                            ("exploratory", ["Product", "Approved design decisions", "Exploratory design"], "Account cards use orange borders."),
+                            ("wrong-path", ["Product", "Confirmed requirements"], "Account forms use 16-point insets."),
+                            ("wrong-section", ["Product", "Approved design decisions"], "Account forms use 16-point insets."),
+                            ("inexact", ["Product", "Confirmed requirements"], "Account forms use 18-point insets."),
+                            ("missing-section", None, "Account forms use 16-point insets."),
+                            ("approved-design", ["Product", "Approved design decisions"], "Account cards use cobalt borders."),
+                            ("active-duplicate", ["Product", "Confirmed requirements", "Current delivery"], "The requirements below remain the product intent."),
+                        ]:
+                            citation = {"key": key, "title": key, "category": "defect", "method": "source",
+                                        "requirementPath": ".blueprint/missing.md" if key == "wrong-path" else ".blueprint/product.md",
+                                        "requirementSection": section, "requirementQuote": quote}
+                            reports.append("Blueprint test finding: " + json.dumps({**finding, **citation}))
+                    reports += ["```", "Blueprint test finding: " + json.dumps({"key": "invalid"}), "```"]
+                item = {"type": "agentMessage", "id": "fixture-test-report-" + turn["id"], "text": "\n".join(reports + ["Fixture review report."])}
+                event_item(thread, turn, item)
+                event("item/completed", {"threadId": thread, "turnId": turn["id"], "item": item})
+                complete(thread, turn, "completed")
+                reply(identifier, {"turn": {"id": turn["id"], "status": "completed"}})
+            elif threads.get(thread) in ("readOnly", "image"):
                 if threads.get(thread) == "readOnly":
                     (folder / "planning-prompt.txt").write_text(prompt)
                 # Replay a known stale turn before the new one when explicitly requested.

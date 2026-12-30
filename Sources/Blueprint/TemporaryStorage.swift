@@ -3,7 +3,14 @@ import Darwin
 
 /// Project-scoped disposable development data and explicitly reviewed older candidates.
 enum TemporaryStorage {
-    static let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+    static let root: URL = {
+        #if BLUEPRINT_WORKSPACE_FOCUSED
+        if let fixtureRoot = ProcessInfo.processInfo.environment["BLUEPRINT_TEST_SCRATCH_ROOT"] {
+            return URL(fileURLWithPath: fixtureRoot, isDirectory: true)
+        }
+        #endif
+        return URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+    }()
 
     struct Entry: Identifiable, Sendable {
         let path: String

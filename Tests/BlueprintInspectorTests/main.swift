@@ -12,6 +12,7 @@ import Network
         }
         if arguments != ["--webkit"] {
             checkDesignSelection()
+            checkProductTestCoverageSummary()
             checkBuildActivity()
             checkBuildVisibilityTrace()
             checkBuildActivityFeed()
@@ -27,6 +28,31 @@ import Network
             if arguments == ["--pure"] { return }
         }
         try await checkWebKit()
+    }
+
+    /// Verify the overview accounts for every check and follows the selected report.
+    private static func checkProductTestCoverageSummary() {
+        var historical = ProductTestRun(configuration: .init(), revision: "historical", findings: [])
+        historical.checks = ProductTestCheck.Status.allCases.map { status in
+            ProductTestCheck(id: status.rawValue, title: status.label, status: status)
+        }
+        var latest = ProductTestRun(configuration: .init(), revision: "latest", findings: [])
+        latest.checks = historical.checks.filter { $0.status != .inapplicable }
+        let runs = [historical, latest]
+
+        let historicalReport = ProductTestReviewSelection(runs: runs, selectedID: historical.id)!.run
+        let breakdown = historicalReport.coverageBreakdownLabel
+        precondition(historicalReport.coverageLabel == "3 of 5 checks covered")
+        precondition(breakdown == "1 passed · 1 with issues · 1 blocked · 1 outstanding · 1 inapplicable")
+        let counts = breakdown.components(separatedBy: " · ").compactMap {
+            $0.split(separator: " ").first.flatMap { Int($0) }
+        }
+        precondition(counts.count == 5 && counts.reduce(0, +) == historicalReport.checks.count)
+
+        let latestReport = ProductTestReviewSelection(runs: runs, selectedID: latest.id)!.run
+        precondition(latestReport.coverageLabel == "2 of 4 checks covered")
+        precondition(latestReport.coverageBreakdownLabel == "1 passed · 1 with issues · 1 blocked · 1 outstanding · 0 inapplicable")
+        print("Test overview accounts for every check in historical and latest reports")
     }
 
     /// Verify partially clipped anchors survive append and retention and fail closed when removed.

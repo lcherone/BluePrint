@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Combine
 import Observation
 import Synchronization
@@ -1578,7 +1579,7 @@ import Synchronization
         guard CommandLine.arguments.count == 4 else {
             throw BlueprintError(message: "Expected helper, mock server and Workspace case")
         }
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("blueprint-workspace-focused-" + UUID().uuidString)
+        let directory = TemporaryStorage.root.appendingPathComponent("blueprint-workspace-focused-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let root = directory.appendingPathComponent("Project")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -1600,8 +1601,14 @@ import Synchronization
             try JSONSerialization.data(withJSONObject: ["threadId": "fixture-report-recovery", "turnId": "fixture-new-turn", "status": "completed"])
                 .write(to: directory.appendingPathComponent("stored-turn-state.json"), options: .atomic)
         }
-        try ProjectStore.save([project], to: state)
-        try state.appendingPathComponent("projects.json").path.write(to: directory.appendingPathComponent("assert-intent-path"), atomically: true, encoding: .utf8)
+        var projects = [project]
+        if CommandLine.arguments[3] == "product-test" {
+            let other = directory.appendingPathComponent("Other")
+            try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+            projects.append(Project(name: "Other", root: other.path))
+        }
+        try ProjectStore.save(projects, to: state)
+        try state.appendingPathComponent("projects.json").path.write(to: directory.appendingPathComponent("assert-intent-path"), atomically: false, encoding: .utf8)
         let defaultsName = "local.blueprint.focused." + UUID().uuidString
         let preferences = UserDefaults(suiteName: defaultsName)!
         defer { preferences.removePersistentDomain(forName: defaultsName) }
@@ -1623,6 +1630,8 @@ import Synchronization
             try await verifyTaskDelivery(workspace: workspace, directory: directory)
         case "workbook":
             try await verifyWorkbookLifecycle(workspace: workspace, directory: directory, store: store)
+        case "product-test":
+            try await verifyProductTest(workspace: workspace, directory: directory, state: state, store: store)
         case "queue":
             try await verifyDevelopmentQueue(workspace: workspace, directory: directory)
             try await verifyQueuePersistenceFailure(workspace: workspace, directory: directory, store: store)
@@ -1650,6 +1659,664 @@ import Synchronization
         default:
             throw BlueprintError(message: "Unknown Workspace case: " + CommandLine.arguments[3])
         }
+    }
+
+    /// Exercise isolated review, real event routing, durable findings, workbook conflicts and retest linkage.
+    /// Verify that a background review keeps its identity, controls and results through project selection.
+    @MainActor private static func verifyActiveTestNavigation(workspace: Workspace, directory: URL, original: UUID, other: Project,
+                                                              configuration: ProductTestConfiguration, findingsDocument: URL) async throws {
+        let otherWorkbook = URL(fileURLWithPath: other.root).appendingPathComponent(".blueprint")
+        let otherProduct = otherWorkbook.appendingPathComponent("product.md")
+        let otherBytes = try Data(contentsOf: otherProduct)
+        let requests = directory.appendingPathComponent("turn-request-count")
+        var navigation = configuration
+        navigation.instructions = "fixture test navigation"
+        await workspace.startProductTest(navigation)
+        guard let run = workspace.latestProductTest, let turn = run.turnID else {
+            throw BlueprintError(message: "Expected a running navigation fixture")
+        }
+        let requestCount = try Data(contentsOf: requests)
+        workspace.select(other.id)
+        try await until("switch to project B during Test") { workspace.selected == other.id && workspace.canSwitchProjects }
+        precondition(!workspace.testingProduct && workspace.latestProductTest == nil && workspace.productTestFindings.isEmpty)
+        precondition(workspace.productTestActivity.isEmpty && workspace.productTestSpecialists.isEmpty && workspace.productTestNotice == nil)
+        precondition(!workspace.canStartProductTest && workspace.busy)
+        await workspace.stopProductTest()
+        await workspace.startProductTest(configuration)
+
+        try Data().write(to: directory.appendingPathComponent("test-navigation-progress"))
+        try await until("progress saved to project A while B is selected") {
+            workspace.projects.first { $0.id == original }?.productTestRuns?.last?.checks.contains { $0.id == "navigation" } == true
+        }
+        precondition(workspace.selected == other.id && workspace.approval == nil && workspace.pendingApprovalCount == 0)
+        precondition(workspace.productTestFindings.isEmpty && workspace.latestProductTest == nil)
+        workspace.select(original)
+        try await until("restore A's live run and exact approval") {
+            workspace.selected == original && workspace.canSwitchProjects && workspace.testingProduct && workspace.approval != nil
+        }
+        precondition(workspace.latestProductTest?.id == run.id && workspace.latestProductTest?.turnID == turn)
+        precondition(workspace.latestProductTest?.checkedCount == run.checkedCount + 1 && workspace.productTestSpecialists.count == 1)
+        precondition(workspace.productTestFindings.contains { $0.runID == run.id && $0.key == "navigation-fixture" })
+        let approval = workspace.approval!.id
+        workspace.select(other.id)
+        try await until("second switch to project B during Test") { workspace.selected == other.id && workspace.canSwitchProjects }
+        let decision = directory.appendingPathComponent("decision-test-navigation.json")
+        await workspace.answerApproval(true, requestID: approval, answers: ["continue": "wrong project"])
+        precondition(!FileManager.default.fileExists(atPath: decision.path))
+        workspace.select(original)
+        try await until("restore the same scoped request") { workspace.selected == original && workspace.canSwitchProjects }
+        precondition(workspace.approval?.id == approval)
+        await workspace.answerApproval(true, requestID: approval, answers: ["continue": "yes"])
+        try await until("review control reached the originating turn") { FileManager.default.fileExists(atPath: decision.path) }
+        workspace.select(other.id)
+        try await until("select B before completion") { workspace.selected == other.id && workspace.canSwitchProjects }
+        try Data().write(to: directory.appendingPathComponent("test-navigation-complete"))
+        try await until("project A terminates in the background") { workspace.canStartProductTest }
+        precondition(workspace.selected == other.id && workspace.latestProductTest == nil && workspace.productTestFindings.isEmpty)
+        precondition(workspace.project?.messages.isEmpty == true)
+        let finalOtherBytes = try Data(contentsOf: otherProduct)
+        let finalRequestCount = try Data(contentsOf: requests)
+        precondition(finalOtherBytes == otherBytes && finalRequestCount == requestCount)
+        precondition(!FileManager.default.fileExists(atPath: otherWorkbook.appendingPathComponent("test-findings.md").path))
+
+        workspace.select(original)
+        try await until("reopen A's finished review and sync its workbook") {
+            workspace.selected == original && workspace.canStartProductTest && workspace.project?.productTestWorkbookPending == false
+        }
+        precondition(workspace.latestProductTest?.id == run.id && workspace.latestProductTest?.status == .partial)
+        precondition(workspace.project?.messages.filter { $0.developmentTurnID == turn && $0.productTestUpdate == true }.count == 1)
+        precondition(workspace.productTestFindings.filter { $0.key == "navigation-fixture" && $0.runID == run.id }.count == 1)
+        let findings = try String(contentsOf: findingsDocument, encoding: .utf8)
+        precondition(findings.contains("Progress delivered while visiting the other project"))
+    }
+
+    @MainActor private static func verifyProductTest(workspace: Workspace, directory: URL, state: URL, store: ProjectStoreWriter) async throws {
+        let root = URL(fileURLWithPath: workspace.project!.root)
+        let workbook = root.appendingPathComponent(".blueprint")
+        try FileManager.default.createDirectory(at: workbook, withIntermediateDirectories: true)
+        let source = root.appendingPathComponent("source.txt")
+        try "preserve source".write(to: source, atomically: false, encoding: .utf8)
+        try "# Confirmed requirements\n\nAccount forms use 16-point insets.\n".write(to: workbook.appendingPathComponent("product.md"), atomically: false, encoding: .utf8)
+        try "synthetic registry configuration".write(to: root.appendingPathComponent(".npmrc"), atomically: false, encoding: .utf8)
+        try "synthetic local-only content".write(to: root.appendingPathComponent("private-fixture.txt"), atomically: false, encoding: .utf8)
+        let historical = Artifact(path: ".blueprint/history.md", text: "# Historical implementation snapshot\n\nAccount forms use 16-point insets.", hash: nil)
+        let active = Artifact(path: ".blueprint/current.md", text: "# Confirmed requirements\n\nAccount forms use 16-point insets.", hash: nil)
+        precondition(!ProductTestReport.confirmsRequirement(path: historical.path, section: ["Historical implementation snapshot"], quote: "Account forms use 16-point insets.", artifacts: [historical]))
+        precondition(ProductTestReport.confirmsRequirement(path: active.path, section: ["Confirmed requirements"], quote: "Account forms use 16-point insets.", artifacts: [active]))
+        let archived = Artifact(path: ProductTestWorkbook.externalEditsPath(active.text), text: active.text, hash: nil)
+        precondition(!ProductTestReport.confirmsRequirement(path: archived.path, section: ["Confirmed requirements"], quote: "Account forms use 16-point insets.", artifacts: [archived]))
+        let sections = Artifact(path: ".blueprint/sections.md", text: """
+        # Product
+
+        ## Confirmed requirements
+
+        Account forms use 16-point insets.
+
+        ### Deferred work
+
+        #### Confirmed requirements
+
+        Guest forms use 24-point insets.
+
+        ## Confirmed requirements
+
+        Account forms use 18-point insets.
+
+        ## Design selection
+
+        Selected design: [Studio](studio.html).
+
+        Selected design: [Brand Board](brand-board.html).
+
+        ## Notes
+
+        **Status:** Confirmed requirement
+
+        Switching panels preserves the editor draft.
+        """, hash: nil)
+        precondition(!ProductTestReport.confirmsRequirement(path: sections.path, section: ["Product", "Confirmed requirements"], quote: "Account forms use 16-point insets.", artifacts: [sections]))
+        precondition(!ProductTestReport.confirmsRequirement(path: sections.path, section: ["Product", "Confirmed requirements", "Deferred work", "Confirmed requirements"], quote: "Guest forms use 24-point insets.", artifacts: [sections]))
+        precondition(!ProductTestReport.confirmsRequirement(path: sections.path, section: ["Product", "Design selection"], quote: "Selected design: [Studio](studio.html).", artifacts: [sections]))
+        precondition(ProductTestReport.confirmsRequirement(path: sections.path, section: ["Product", "Design selection"], quote: "Selected design: [Brand Board](brand-board.html).", artifacts: [sections]))
+        precondition(ProductTestReport.confirmsRequirement(path: sections.path, section: ["Product", "Notes"], quote: "Switching panels preserves the editor draft.", artifacts: [sections]))
+        let manager = FileManager.default
+        let credential = root.appendingPathComponent("fixture[private].txt")
+        let nested = root.appendingPathComponent("settings/local state/nested")
+        try manager.createDirectory(at: nested, withIntermediateDirectories: true)
+        let privateArtifact = nested.appendingPathComponent("state.txt")
+        let credentialMarker = "synthetic-credential-7d91"
+        let stateMarker = "synthetic-private-state-a36e"
+        try credentialMarker.write(to: credential, atomically: false, encoding: .utf8)
+        try stateMarker.write(to: privateArtifact, atomically: false, encoding: .utf8)
+        try "safe literal control".write(to: root.appendingPathComponent("fixturep.txt"), atomically: false, encoding: .utf8)
+        try "synthetic-env-10ff".write(to: root.appendingPathComponent(".env.fixture"), atomically: false, encoding: .utf8)
+        var configuration = ProductTestConfiguration()
+        configuration.snapshotExclusions = "private-fixture.txt\nfixture[private].txt\nsettings/local state"
+        await workspace.startProductTest(configuration)
+        try await until("test terminal and workbook write", timeout: 20) {
+            !workspace.testingProduct && workspace.project?.productTestWorkbookPending == false
+        }
+        precondition(workspace.latestProductTest?.status == .partial)
+        precondition(workspace.latestProductTest?.checks.count == 11 && workspace.latestProductTest?.checkedCount == 1)
+        let findings = workspace.productTestFindings
+        precondition(findings.count == 2 && workspace.project?.improvementWorkItems?.count == 2)
+        workspace.setImprovementPriority(findings.first { $0.key == "form-insets" }!.id, priority: .high)
+        precondition(findings.first { $0.key == "form-insets" }?.confirmedRequirement == true)
+        precondition(workspace.latestProductTest?.specialistCount == 1)
+        let screenshotFinding = findings.first { $0.key == "form-insets" }!
+        let portableEvidence = workbook.appendingPathComponent("assets/test-evidence")
+        let document = workbook.appendingPathComponent("test-findings.md")
+        let privateText = try String(contentsOf: document, encoding: .utf8)
+        precondition(screenshotFinding.screenshotPath == nil && screenshotFinding.reviewedScreenshotDigest == nil)
+        precondition(!privateText.contains("[Screenshot]") && !privateText.contains("form.png"))
+        precondition(!manager.fileExists(atPath: portableEvidence.path))
+        let privateReview = await workspace.reviewProductTestScreenshot(screenshotFinding.id)
+        guard let privateReview else { throw BlueprintError(message: "Expected a private synthetic screenshot") }
+        let scratch = TemporaryStorage.runFolder(project: privateReview.projectID, run: privateReview.run)
+        let temporaryEntries = TemporaryStorage.scan(project: privateReview.projectID, projectRoot: root.path, name: root.lastPathComponent).entries
+        let screenshotEntries = temporaryEntries.filter { $0.path == scratch.path }
+        precondition(screenshotEntries.count == 1, "Expected \(scratch.path) in \(temporaryEntries.map(\.path)) from \(TemporaryStorage.root.path)")
+        let cleanup = await workspace.cleanTemporaryFiles(screenshotEntries, projectID: privateReview.projectID)
+        precondition(cleanup.count == 1 && cleanup[0].contains("awaiting review"))
+        let privateFile = scratch.appendingPathComponent("project").appendingPathComponent(privateReview.path)
+        let sanitized = try Data(contentsOf: privateFile.deletingLastPathComponent().appendingPathComponent("sanitized.png"))
+        try sanitized.write(to: privateFile)
+        workspace.approveProductTestScreenshot(privateReview)
+        try await until("changed screenshot requires a fresh review") {
+            workspace.productTestNotice?.contains("screenshot changed") == true && workspace.canStartProductTest
+        }
+        precondition(!manager.fileExists(atPath: portableEvidence.path))
+        let fresh = await workspace.reviewProductTestScreenshot(screenshotFinding.id)
+        guard let fresh, fresh.digest != privateReview.digest else { throw BlueprintError(message: "Expected different sanitized pixels") }
+
+        try "External screenshot review conflict".write(to: document, atomically: false, encoding: .utf8)
+        workspace.approveProductTestScreenshot(fresh)
+        try await until("reviewed screenshot awaits workbook recovery") {
+            workspace.productTestNotice?.contains("external edits") == true && workspace.canStartProductTest
+        }
+        let conflict = try String(contentsOf: document, encoding: .utf8)
+        precondition(conflict == "External screenshot review conflict" && !manager.fileExists(atPath: portableEvidence.path))
+        let checkpoint: Result<Void, Error> = await withCheckedContinuation { continuation in
+            store.flushProjects { continuation.resume(returning: $0) }
+        }
+        try checkpoint.get()
+        let savedScreenshot = ProjectStore.load(from: state).first { $0.id == privateReview.projectID }?
+            .productTestFindings?.first { $0.id == privateReview.id }
+        precondition(savedScreenshot?.reviewedScreenshotDigest == fresh.digest && savedScreenshot?.screenshotPath == nil)
+        try privateText.write(to: document, atomically: false, encoding: .utf8)
+        await workspace.syncProductTestWorkbook()
+        try await until("sanitized screenshot and finding published after retry") {
+            workspace.project?.productTestWorkbookPending == false && workspace.canStartProductTest
+        }
+        let screenshotPath = workspace.productTestFindings.first { $0.id == privateReview.id }!.screenshotPath!
+        let published = root.appendingPathComponent(screenshotPath)
+        let portableFiles = try manager.contentsOfDirectory(atPath: portableEvidence.path)
+        let publishedBytes = try Data(contentsOf: published)
+        precondition(portableFiles == [published.lastPathComponent] && publishedBytes == fresh.data && publishedBytes != privateReview.data)
+        precondition(RasterImage.thumbnail(published, maximumPixels: 128, root: root.path) != nil)
+        precondition(findings.first { $0.key == "export-feature" }?.confirmedRequirement == false)
+        let text = try String(contentsOf: document, encoding: .utf8)
+        precondition(ProductTestWorkbook.isManaged(text) && text.contains("Outstanding confirmed work") && text.contains("Proposed; requires product approval") && text.contains("[Screenshot]"))
+        let indexText = try String(contentsOf: workbook.appendingPathComponent("index.md"), encoding: .utf8)
+        precondition(indexText.contains("(test-findings.md)"))
+        let after = try String(contentsOf: source, encoding: .utf8)
+        precondition(after == "preserve source" && !FileManager.default.fileExists(atPath: root.appendingPathComponent("fixture-output.txt").path))
+        precondition(workspace.project?.buildThread == nil && workspace.project?.buildRevision == nil)
+        let settings = try json(directory.appendingPathComponent("test-thread-params.json"))
+        precondition(settings["cwd"] as? String != root.path && (settings["config"] as? JSON)?["agents.max_concurrent_threads_per_session"] as? Int == 10)
+        let featureID = findings.first { $0.key == "export-feature" }!.id
+        workspace.dismissProductTestFinding(featureID, dismissed: true)
+        try await until("dismissal synced") { workspace.project?.productTestWorkbookPending == false && workspace.canStartProductTest }
+        try "External workbook edit".write(to: document, atomically: false, encoding: .utf8)
+        await workspace.startProductTest(configuration)
+        do {
+            try await until("external workbook conflict preserved", timeout: 10) { !workspace.testingProduct && workspace.productTestNotice?.contains("external edits") == true }
+        } catch {
+            throw BlueprintError(message: "Test conflict state: active=\(workspace.testingProduct) status=\(workspace.latestProductTest?.status.label ?? "none") pending=\(workspace.project?.productTestWorkbookPending == true) notice=\(workspace.productTestNotice ?? "none") report=\(workspace.latestProductTest?.summary ?? "none")")
+        }
+        let external = try String(contentsOf: document, encoding: .utf8)
+        precondition(external == "External workbook edit" && workspace.project?.productTestWorkbookPending == true)
+        precondition(workspace.productTestFindings.map(\.id) == findings.map(\.id))
+        precondition(workspace.project?.improvementWorkItems?.first { $0.id == featureID }?.status == .dismissed)
+        await workspace.syncProductTestWorkbook()
+        let retainedExternal = try String(contentsOf: document, encoding: .utf8)
+        precondition(retainedExternal == external)
+        let archivedEdits = root.appendingPathComponent(ProductTestWorkbook.externalEditsPath(external))
+        precondition(!manager.fileExists(atPath: archivedEdits.path))
+        await workspace.syncProductTestWorkbook(preservingExternalEdits: true)
+        let archivedText = try String(contentsOf: archivedEdits, encoding: .utf8)
+        let currentIndex = try String(contentsOf: workbook.appendingPathComponent("index.md"), encoding: .utf8)
+        precondition(archivedText == external && currentIndex.contains(archivedEdits.lastPathComponent))
+        try await until("conflicted workbook recovered") { workspace.project?.productTestWorkbookPending == false && workspace.canStartProductTest }
+        let replacement = workspace.productTestFindings.first { $0.id == privateReview.id }!
+        precondition(replacement.screenshotPath == screenshotPath && replacement.snapshotScreenshotRun != nil)
+        workspace.discardProductTestScreenshot(replacement, projectID: privateReview.projectID)
+        precondition(workspace.productTestFindings.first { $0.id == privateReview.id }?.snapshotScreenshotRun == nil)
+        let preservedEvidence = try Data(contentsOf: published)
+        precondition(preservedEvidence == fresh.data)
+        print("Test screenshots stay private through changed pixels and workbook conflict; approved sanitized bytes publish on retry and prior evidence survives discard")
+
+        var unverified = configuration; unverified.mode = .retest; unverified.instructions = "fixture unverified retest"
+        await workspace.startProductTest(unverified)
+        try await until("unverified retest remains open", timeout: 20) { !workspace.testingProduct && workspace.canStartProductTest }
+        precondition(workspace.productTestFindings.first { $0.key == "form-insets" }?.resolved == false)
+        precondition(workspace.latestProductTest?.checks.first { $0.id == "retest-form-insets" }?.status == .blocked)
+        var retest = configuration; retest.mode = .retest
+        let projectIndex = workspace.projects.firstIndex { $0.id == workspace.selected }!
+        let baselineIndex = workspace.productTestFindings.firstIndex { $0.key == "form-insets" }!
+        let originalArtifact = workspace.productTestFindings[baselineIndex].observedArtifact!
+        let unchangedArtifact = ProductTestArtifactIdentity.canonicalFingerprint(originalArtifact.fingerprint)
+        precondition(unchangedArtifact != nil)
+        workspace.projects[projectIndex].productTestFindings?[baselineIndex].observedArtifact = ProductTestArtifactIdentity(
+            fingerprint: "SHA256 digest: " + unchangedArtifact!, exclusions: originalArtifact.exclusions)
+        let baselineFinding = workspace.productTestFindings[baselineIndex]
+        try "# Workbook-only change\n".write(to: workbook.appendingPathComponent("retest-notes.md"), atomically: false, encoding: .utf8)
+        await workspace.startProductTest(retest)
+        try await until("unchanged product retest rejected") { workspace.canStartProductTest }
+        precondition(workspace.latestProductTest?.id != baselineFinding.runID)
+        precondition(workspace.latestProductTest?.artifactFingerprint == unchangedArtifact)
+        precondition(workspace.latestProductTest?.checks.first { $0.id == "retest-form-insets" }?.status == .blocked)
+        precondition(workspace.productTestFindings.first { $0.key == "form-insets" } == baselineFinding)
+
+        let legacySave: Result<Void, Error> = await withCheckedContinuation { continuation in
+            store.flushProjects { continuation.resume(returning: $0) }
+        }
+        try legacySave.get()
+        let legacy = ProjectStore.load(from: state).first { $0.id == workspace.selected }?
+            .productTestFindings?.first { $0.key == "export-feature" }
+        precondition(legacy?.snapshotFingerprint != nil && legacy?.observedArtifact == nil && legacy?.resolved == false)
+        try "preserve source with fix".write(to: source, atomically: false, encoding: .utf8)
+        for (scenario, key) in [
+            ("legacy missing tested identity", "export-feature"), ("missing tested identity", "form-insets"),
+            ("wrong artifact", "form-insets"), ("wrong acceptance", "form-insets"),
+            ("failed acceptance", "form-insets"), ("source retest", "form-insets")
+        ] {
+            var rejected = retest
+            rejected.instructions = "fixture " + scenario
+            await workspace.startProductTest(rejected)
+            try await until("retest rejected: " + scenario) { workspace.canStartProductTest }
+            precondition(workspace.latestProductTest?.artifactFingerprint != unchangedArtifact)
+            precondition(workspace.latestProductTest?.checks.first { $0.id == "retest-" + key }?.status == .blocked, scenario)
+            precondition(workspace.productTestFindings.first { $0.key == "form-insets" } == baselineFinding, scenario)
+            precondition(workspace.productTestFindings.first { $0.key == "export-feature" } == legacy, scenario)
+        }
+        var legacyRetest = retest
+        legacyRetest.instructions = "fixture legacy baseline"
+        await workspace.startProductTest(legacyRetest)
+        try await until("legacy acceptance verified on current artifact") { workspace.canStartProductTest && workspace.project?.productTestWorkbookPending == false }
+        let verifiedLegacy = workspace.productTestFindings.first { $0.key == "export-feature" }!
+        precondition(verifiedLegacy.id == legacy?.id && verifiedLegacy.resolved && verifiedLegacy.observedArtifact == nil)
+        precondition(verifiedLegacy.resolvedArtifactFingerprint == workspace.latestProductTest?.artifactFingerprint)
+        precondition(verifiedLegacy.evidence.contains("original artifact identity is unavailable"))
+        precondition(workspace.latestProductTest?.checks.first { $0.id == "retest-export-feature" }?.status == .passed)
+        precondition(workspace.productTestFindings.first { $0.key == "form-insets" } == baselineFinding)
+        precondition(workspace.project?.improvementWorkItems?.first { $0.id == featureID }?.status == .dismissed)
+        // Simulate a saved pre-normalization report rejected despite matching digest bytes.
+        let rejectedRunIndex = workspace.project!.productTestRuns!.count - 1
+        let rejectedCheckIndex = workspace.latestProductTest!.checks.firstIndex { $0.id == "retest-export-feature" }!
+        let legacyIndex = workspace.productTestFindings.firstIndex { $0.key == "export-feature" }!
+        workspace.projects[projectIndex].productTestRuns?[rejectedRunIndex].artifactFingerprint = "SHA256 digest: " + verifiedLegacy.resolvedArtifactFingerprint!
+        workspace.projects[projectIndex].productTestRuns?[rejectedRunIndex].status = .partial
+        workspace.projects[projectIndex].productTestRuns?[rejectedRunIndex].checks[rejectedCheckIndex].status = .blocked
+        workspace.projects[projectIndex].productTestRuns?[rejectedRunIndex].checks[rejectedCheckIndex].evidence = ProductTestReport.retestRejectionPrefix
+        workspace.projects[projectIndex].productTestFindings?[legacyIndex] = legacy!
+        let turnRequests = directory.appendingPathComponent("turn-request-count")
+        let requestCount = try Data(contentsOf: turnRequests)
+        precondition(workspace.canReapplyProductTestRetests)
+        await workspace.reapplyProductTestRetests()
+        try await until("saved legacy resolution reapplied") { workspace.canStartProductTest && workspace.project?.productTestWorkbookPending == false }
+        let requestCountAfter = try Data(contentsOf: turnRequests)
+        precondition(requestCountAfter == requestCount)
+        precondition(workspace.productTestFindings.first { $0.key == "export-feature" } == verifiedLegacy)
+        precondition(workspace.latestProductTest?.checks.first { $0.id == "retest-export-feature" }?.status == .passed)
+        precondition(workspace.latestProductTest?.rejectedRetestKeys.isEmpty == true)
+        precondition(workspace.productTestFindings.first { $0.key == "form-insets" } == baselineFinding)
+        await workspace.startProductTest(retest)
+        try await until("retest results synced", timeout: 20) { !workspace.testingProduct && workspace.project?.productTestWorkbookPending == false }
+        let fixed = workspace.productTestFindings.first { $0.key == "form-insets" }
+        precondition(fixed?.resolved == true && fixed?.id == findings.first { $0.key == "form-insets" }?.id)
+        precondition(workspace.latestProductTest?.status == .partial)
+        // A boundary violation must be rejected before sending another inference turn.
+        try await until("test workspace ready after retest") { workspace.canStartProductTest }
+        let marker = directory.appendingPathComponent("unsafe-test-sandbox")
+        try Data().write(to: marker)
+        let countBefore = try String(contentsOf: directory.appendingPathComponent("turn-request-count"), encoding: .utf8)
+        await workspace.startProductTest(configuration)
+        precondition(workspace.latestProductTest?.status == .failed)
+        let countAfter = try String(contentsOf: directory.appendingPathComponent("turn-request-count"), encoding: .utf8)
+        precondition(countBefore == countAfter)
+        try FileManager.default.removeItem(at: marker)
+        try await until("test workspace ready after rejected boundary") { workspace.canStartProductTest }
+        var held = configuration; held.instructions = "fixture hold test"
+        await workspace.startProductTest(held)
+        precondition(workspace.testingProduct)
+        await workspace.stopProductTest()
+        try await until("test interrupted", timeout: 15) { !workspace.testingProduct }
+        precondition(workspace.latestProductTest?.status == .interrupted && workspace.productTestFindings.count == 2)
+        try await until("test workspace ready after Stop") { workspace.canStartProductTest }
+        let original = workspace.productTestFindings.first { $0.key == "form-insets" }!
+        var independent = configuration; independent.instructions = "fixture independent titles"
+        await workspace.startProductTest(independent)
+        try await until("same-title distinct findings persisted", timeout: 20) { !workspace.testingProduct && workspace.project?.productTestWorkbookPending == false }
+        let sameTitle = workspace.productTestFindings.filter { $0.title == "Form insets" }
+        precondition(sameTitle.count == 2, "Each stable key must retain its own same-title record")
+        let other = sameTitle.first { $0.key == "other-form-insets" }!
+        precondition(other.id != original.id && other.evidence == "Separate synthetic issue")
+        precondition(other.previousEvidence.isEmpty && !other.resolved && other.screenshotPath == nil)
+        precondition(sameTitle.contains(original))
+        precondition(workspace.project?.improvementWorkItems?.first { $0.id == other.id }?.priority == .normal)
+        precondition(workspace.project?.improvementWorkItems?.first { $0.id == other.id }?.status == .suggested)
+        let identitySave: Result<Void, Error> = await withCheckedContinuation { continuation in store.flushProjects { continuation.resume(returning: $0) } }
+        try identitySave.get()
+        let reloaded = ProjectStore.load(from: state).first { $0.id == workspace.selected }!
+        precondition(reloaded.productTestFindings == workspace.productTestFindings)
+        precondition(reloaded.improvementWorkItems?.first { $0.id == original.id }?.priority == .high)
+
+        try "preserve source with other fix".write(to: source, atomically: false, encoding: .utf8)
+        try await until("ready to retest the other key") { workspace.canStartProductTest }
+        var otherRetest = retest; otherRetest.instructions = "fixture retest other form"
+        await workspace.startProductTest(otherRetest)
+        try await until("other key retested") { !workspace.testingProduct && workspace.project?.productTestWorkbookPending == false }
+        let retestedOther = workspace.productTestFindings.first { $0.key == other.key }!
+        precondition(retestedOther.id == other.id && retestedOther.resolved && retestedOther.previousEvidence == [other.evidence])
+        precondition(retestedOther.evidence == "Verified other-form-insets on changed fixture")
+        precondition(workspace.latestProductTest?.findingIDs == [other.id])
+        precondition(workspace.productTestFindings.first { $0.key == original.key } == original)
+        try await until("ready for renamed finding") { workspace.canStartProductTest }
+        var renamed = configuration; renamed.instructions = "fixture renamed title"
+        await workspace.startProductTest(renamed)
+        try await until("renamed finding persisted") { !workspace.testingProduct && workspace.project?.productTestWorkbookPending == false }
+        let updated = workspace.productTestFindings.first { $0.key == original.key }!
+        precondition(updated.id == original.id && updated.title == "Revised form insets")
+        precondition(updated.evidence == "Updated original fixture evidence" && updated.previousEvidence.contains(original.evidence))
+        precondition(workspace.project?.improvementWorkItems?.first { $0.id == original.id }?.priority == .high)
+        precondition(workspace.productTestFindings.first { $0.key == other.key } == retestedOther)
+
+        try "preserve source with both fixes".write(to: source, atomically: false, encoding: .utf8)
+        try await until("ready to retest original key") { workspace.canStartProductTest }
+        await workspace.startProductTest(retest)
+        try await until("original key retested") { !workspace.testingProduct && workspace.project?.productTestWorkbookPending == false }
+        let retestedOriginal = workspace.productTestFindings.first { $0.key == original.key }!
+        precondition(retestedOriginal.id == original.id && retestedOriginal.resolved && retestedOriginal.evidence == "Verified form-insets on changed fixture")
+        precondition(workspace.latestProductTest?.findingIDs == [original.id])
+        precondition(workspace.productTestFindings.first { $0.key == other.key } == retestedOther)
+
+        let retestSave: Result<Void, Error> = await withCheckedContinuation { continuation in
+            store.flushProjects { continuation.resume(returning: $0) }
+        }
+        try retestSave.get()
+        let savedRetest = ProjectStore.load(from: state).first { $0.id == workspace.selected }
+        precondition(savedRetest?.productTestFindings == workspace.productTestFindings)
+        precondition(retestedOriginal.observedArtifact == updated.observedArtifact && retestedOriginal.resolvedArtifactFingerprint != nil)
+        precondition(retestedOther.observedArtifact == other.observedArtifact && retestedOther.resolvedArtifactFingerprint != nil)
+        precondition(retestedOriginal.resolvedArtifactFingerprint == savedRetest?.productTestRuns?.last?.artifactFingerprint)
+        let oldSnapshot = try json(directory.appendingPathComponent("test-thread-params.json"))["cwd"] as? String
+        try await until("test ready to continue") { workspace.canStartProductTest }
+        await workspace.startProductTest(configuration, continuing: true)
+        try await until("continued review uses a verified fresh snapshot") {
+            workspace.latestProductTest?.status == .partial && workspace.canStartProductTest && workspace.project?.productTestWorkbookPending == false
+        }
+        let newSnapshot = try json(directory.appendingPathComponent("test-thread-params.json"))["cwd"] as? String
+        precondition(newSnapshot != nil && oldSnapshot != newSnapshot)
+        let originalProject = workspace.selected!
+        let otherProject = workspace.projects.first { $0.id != originalProject && !$0.isIdea }!
+        let requests = directory.appendingPathComponent("test-thread-count")
+        let previousCount = try String(contentsOf: requests, encoding: .utf8)
+        for invalid in ["/absolute", "C:/absolute", "../escape", "nested/../escape", "nested//empty", ".", "nested/", "bad\0path"] {
+            var malformed = configuration
+            malformed.snapshotExclusions = invalid
+            await workspace.startProductTest(malformed)
+            precondition(workspace.productTestNotice?.contains("literal project-relative") == true)
+        }
+        let alias = root.appendingPathComponent("alias")
+        try manager.createSymbolicLink(at: alias, withDestinationURL: credential)
+        await workspace.startProductTest(configuration)
+        precondition(workspace.latestProductTest?.status == .failed && workspace.latestProductTest?.summary.contains("contains a link") == true)
+        try manager.removeItem(at: alias)
+        try manager.createSymbolicLink(at: alias, withDestinationURL: nested)
+        await workspace.startProductTest(configuration)
+        precondition(workspace.latestProductTest?.status == .failed && workspace.latestProductTest?.summary.contains("contains a link") == true)
+        try manager.removeItem(at: alias)
+        // A hard link outside the excluded path must not bypass the copy policy.
+        try manager.linkItem(at: credential, to: alias)
+        await workspace.startProductTest(configuration)
+        precondition(workspace.latestProductTest?.status == .failed && workspace.latestProductTest?.summary.contains("contains a link") == true)
+        try manager.removeItem(at: alias)
+
+        workspace.setProductTestStagingFixture { folder in
+            try "unexpected fixture file".write(to: folder.appendingPathComponent("unexpected.txt"), atomically: false, encoding: .utf8)
+        }
+        await workspace.startProductTest(configuration, continuing: true)
+        workspace.setProductTestStagingFixture(nil)
+        precondition(workspace.latestProductTest?.status == .failed && workspace.latestProductTest?.summary.contains("snapshot verification failed") == true)
+        let unsafeFolder = TemporaryStorage.runFolder(project: originalProject, run: workspace.latestProductTest!.id).appendingPathComponent("project")
+        precondition(!manager.fileExists(atPath: unsafeFolder.path))
+        precondition((try? String(contentsOf: requests, encoding: .utf8)) == previousCount)
+        precondition((try? String(contentsOf: credential, encoding: .utf8)) == credentialMarker)
+        precondition((try? String(contentsOf: privateArtifact, encoding: .utf8)) == stateMarker)
+
+        let otherRoot = URL(fileURLWithPath: otherProject.root)
+        try "preserve source".write(to: otherRoot.appendingPathComponent("source.txt"), atomically: false, encoding: .utf8)
+        try "safe literal control".write(to: otherRoot.appendingPathComponent("fixturep.txt"), atomically: false, encoding: .utf8)
+        try "safe second-project control".write(to: otherRoot.appendingPathComponent("fixture[private].txt"), atomically: false, encoding: .utf8)
+        try Data().write(to: otherRoot.appendingPathComponent("default-policy-control.txt"))
+        try "synthetic key material".write(to: otherRoot.appendingPathComponent(".pem"), atomically: false, encoding: .utf8)
+        try "synthetic-env-10ff".write(to: otherRoot.appendingPathComponent(".env.fixture"), atomically: false, encoding: .utf8)
+        try "synthetic registry configuration".write(to: otherRoot.appendingPathComponent(".npmrc"), atomically: false, encoding: .utf8)
+        let otherWorkbook = otherRoot.appendingPathComponent(".blueprint")
+        try manager.createDirectory(at: otherWorkbook, withIntermediateDirectories: true)
+        try "# Confirmed requirements\n\nAccount forms use 16-point insets.\n".write(to: otherWorkbook.appendingPathComponent("product.md"), atomically: false, encoding: .utf8)
+        let mixedRequirements = """
+        # Product
+
+        ## Historical implementation snapshot (20 December 2026)
+
+        Superseded as a current-state inventory by state.md.
+
+        The requirements below remain the product intent.
+
+        ## Confirmed requirements
+
+        Account forms use 16-point insets.
+
+        ### Current delivery
+
+        The requirements below remain the product intent.
+
+        ### Proposed settings
+
+        Settings forms use 24-point insets.
+
+        ## Approved design decisions
+
+        Account cards use cobalt borders.
+
+        ### Exploratory design
+
+        Account cards use orange borders.
+        """
+        try mixedRequirements.write(to: otherWorkbook.appendingPathComponent("product.md"), atomically: false, encoding: .utf8)
+        try await verifyActiveTestNavigation(workspace: workspace, directory: directory, original: originalProject,
+                                             other: otherProject, configuration: configuration, findingsDocument: document)
+        workspace.select(otherProject.id)
+        try await until("select default snapshot fixture") { workspace.selected == otherProject.id && workspace.canStartProductTest }
+        precondition(workspace.project?.productTestConfiguration == nil)
+        var focused = ProductTestConfiguration()
+        focused.mode = .focused
+        focused.focus = "Snapshot control files and fixture requirement provenance"
+        await workspace.startProductTest(focused)
+        try await until("focused review with default exclusions") { workspace.latestProductTest?.status == .partial && workspace.canStartProductTest && workspace.project?.productTestWorkbookPending == false }
+        let citationFindings = Dictionary(uniqueKeysWithValues: workspace.productTestFindings.map { ($0.key, $0) })
+        let citationDocument = try String(contentsOf: otherWorkbook.appendingPathComponent("test-findings.md"), encoding: .utf8)
+        for key in ["form-insets", "approved-design", "active-duplicate"] {
+            precondition(citationFindings[key]?.confirmedRequirement == true, key)
+        }
+        for key in ["historical", "proposal", "exploratory", "wrong-path", "wrong-section", "inexact", "missing-section"] {
+            precondition(citationFindings[key]?.confirmedRequirement == false, key)
+            precondition(citationFindings[key]?.evidence == "Synthetic fixture evidence", key)
+            let entry = citationDocument.components(separatedBy: "## ").first { $0.contains("Key: `" + key + "`") }
+            precondition(entry?.contains("Proposed; requires product approval") == true, key)
+        }
+        workspace.select(originalProject)
+        try await until("restore project snapshot exclusions") { workspace.selected == originalProject && workspace.canStartProductTest }
+        precondition(workspace.project?.productTestConfiguration?.snapshotExclusions == configuration.snapshotExclusions)
+        let saved: Result<Void, Error> = await withCheckedContinuation { continuation in store.flushProjects { continuation.resume(returning: $0) } }
+        try saved.get()
+        let persisted = ProjectStore.load(from: state)
+        precondition(persisted.first { $0.id == originalProject }?.productTestConfiguration?.snapshotExclusions == configuration.snapshotExclusions)
+        precondition(persisted.first { $0.id == otherProject.id }?.productTestConfiguration?.snapshotExclusions == nil)
+        try await verifyProductTestRequirementRecovery(workspace: workspace, directory: directory, state: state, store: store)
+        verifyProductTestHistory(workspace)
+        print("Test requirement provenance, snapshot exclusions, project persistence, staging rejection, findings, retest and Stop passed")
+    }
+
+    /// Switch between disjoint report evidence and approve only the intended current record.
+    @MainActor private static func verifyProductTestHistory(_ workspace: Workspace) {
+        let index = workspace.projects.firstIndex { $0.id == workspace.selected }!
+        let olderFinding = workspace.productTestFindings.first { $0.key == "form-insets" }!
+        let findingIndex = workspace.productTestFindings.firstIndex { $0.key == "other-form-insets" }!
+        let recommendationIndex = workspace.project!.improvementWorkItems!.firstIndex {
+            $0.id == workspace.productTestFindings[findingIndex].id
+        }!
+        workspace.projects[index].productTestFindings?[findingIndex].resolved = false
+        workspace.projects[index].improvementWorkItems?[recommendationIndex].status = .suggested
+        let newerFinding = workspace.productTestFindings[findingIndex]
+        var older = ProductTestRun(configuration: .init(), revision: "older", findings: [])
+        older.startedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        older.summary = "Older report evidence"
+        older.findingIDs = [olderFinding.id]
+        var newer = ProductTestRun(configuration: .init(), revision: "newer", findings: [])
+        newer.startedAt = older.startedAt.addingTimeInterval(86_400)
+        newer.summary = "Newer report evidence"
+        newer.checks[0].status = .passed
+        newer.findingIDs = [newerFinding.id]
+        workspace.projects[index].productTestRuns = [older, newer]
+        let runs = workspace.project!.productTestRuns!
+        let history = ProductTestReviewSelection(runs: runs, selectedID: older.id)!
+        precondition(history.isHistorical && history.heading == "Historical report")
+        precondition(history.run == older && history.run.coverageLabel != newer.coverageLabel)
+        precondition(workspace.canApproveRecommendations && !newerFinding.approved && !newerFinding.resolved && newerFinding.canImplement)
+        workspace.approveProductTestFindings([newerFinding.id])
+        workspace.pauseDevelopmentQueue()
+        precondition(workspace.project?.developmentQueue?.map(\.workItemID) == [newerFinding.id])
+        precondition(workspace.productTestFindings.first { $0.id == newerFinding.id }?.approved == true)
+        precondition(workspace.productTestFindings.first { $0.id == olderFinding.id } == olderFinding)
+        precondition(workspace.project?.productTestRuns == runs)
+        let latest = ProductTestReviewSelection(runs: runs, selectedID: newer.id)!
+        precondition(!latest.isHistorical && latest.heading == "Latest report" && latest.run == newer)
+        precondition(ProductTestReviewSelection(runs: runs, selectedID: UUID())?.run == newer)
+        print("Test history switches dated, disjoint report evidence and approves only the selected current finding")
+    }
+
+    /// Replay a partially imported Test report from a fresh private store and separately saved history.
+    @MainActor private static func verifyProductTestRequirementRecovery(
+        workspace: Workspace, directory: URL, state: URL, store: ProjectStoreWriter
+    ) async throws {
+        let projectID = workspace.selected!
+        let root = URL(fileURLWithPath: workspace.project!.root)
+        let workbook = root.appendingPathComponent(".blueprint")
+        let requirement = workbook.appendingPathComponent("recovery.md")
+        let original = "# Confirmed requirements\n\nUse the original width.\n\n# Proposed layout\n\nUse the proposed width.\n"
+        try original.write(to: requirement, atomically: false, encoding: .utf8)
+        let findings = workbook.appendingPathComponent("test-findings.md")
+        let before = try Data(contentsOf: findings)
+        var config = workspace.project?.productTestConfiguration ?? ProductTestConfiguration()
+        config.instructions = "fixture recovery citation control"
+        await workspace.startProductTest(config)
+        do {
+            try await until("uninterrupted requirement reports published") {
+                workspace.canStartProductTest && workspace.project?.productTestWorkbookPending == false
+            }
+        } catch {
+            throw BlueprintError(message: "Uninterrupted citation fixture: status=\(workspace.latestProductTest?.status.label ?? "none") pending=\(workspace.project?.productTestWorkbookPending == true) notice=\(workspace.productTestNotice ?? "none") report=\(workspace.latestProductTest?.summary ?? "none")")
+        }
+        let control = workspace.productTestFindings.filter { $0.key.hasPrefix("recovery-") }
+        precondition(control.count == 3 && control.filter(\.confirmedRequirement).count == 2)
+        let testedRevision = workspace.latestProductTest!.revision
+        let projectIndex = workspace.projects.firstIndex { $0.id == projectID }!
+        let controlIDs = Set(control.map(\.id))
+        workspace.projects[projectIndex].productTestFindings?.removeAll { controlIDs.contains($0.id) }
+        workspace.projects[projectIndex].improvementWorkItems?.removeAll { controlIDs.contains($0.id) }
+        try before.write(to: findings)
+        config.instructions = "fixture recovery citation interrupt"
+        await workspace.startProductTest(config)
+        try await until("first finding changed the tested workbook revision") {
+            workspace.productTestFindings.contains { $0.key == "recovery-first" } &&
+                workspace.revision != testedRevision && workspace.project?.productTestWorkbookPending == false
+        }
+        let run = workspace.latestProductTest!
+        precondition(run.revision == testedRevision && run.status == .running)
+        let first = workspace.productTestFindings.first { $0.key == "recovery-first" }!
+        precondition(first.confirmedRequirement && first.revision == testedRevision)
+        precondition(!workspace.productTestFindings.contains { $0.key == "recovery-second" })
+        workspace.setImprovementPriority(first.id, priority: .high)
+        let saved: Result<Void, Error> = await withCheckedContinuation { continuation in
+            store.flushProjects { continuation.resume(returning: $0) }
+        }
+        try saved.get()
+        let checkpoint = ProjectStore.load(from: state).first { $0.id == projectID }!
+        precondition(checkpoint.productTestRuns?.last?.requirementEvidence == run.requirementEvidence)
+        let encoded = try JSONEncoder().encode(run.requirementEvidence!)
+        precondition(encoded.count <= ProductTestRequirementEvidence.byteLimit)
+        precondition(!String(decoding: encoded, as: UTF8.self).contains("Use the proposed width."))
+
+        let oversized = Artifact(path: ".blueprint/oversized.md",
+            text: "# Confirmed requirements\n\n" + String(repeating: "wide ", count: 120_000), hash: nil)
+        let bounded = ProductTestRequirementEvidence(revision: testedRevision, artifacts: [oversized])
+        let boundedBytes = try JSONEncoder().encode(bounded).count
+        precondition(bounded.sections.isEmpty && boundedBytes <= ProductTestRequirementEvidence.byteLimit)
+
+        let snapshot = TemporaryStorage.runFolder(project: projectID, run: run.id)
+        try FileManager.default.removeItem(at: snapshot)
+        let partial = try Data(contentsOf: findings)
+        for scenario in ["saved", "legacy matching", "legacy changed"] {
+            var recoveredProject = checkpoint
+            let offset = recoveredProject.productTestRuns!.count - 1
+            let matching = scenario == "legacy matching"
+            if scenario.hasPrefix("legacy") {
+                recoveredProject.productTestRuns?[offset].requirementEvidence = nil
+                recoveredProject.productTestRuns?[offset].requirementHashes = [
+                    ".blueprint/recovery.md": SHA256.hash(data: Data(original.utf8)).map { String(format: "%02x", $0) }.joined()
+                ]
+            }
+            try (matching ? before : partial).write(to: findings)
+            try (matching ? original : "# Confirmed requirements\n\nUse the proposed width.\n")
+                .write(to: requirement, atomically: false, encoding: .utf8)
+            let recoveryState = directory.appendingPathComponent(scenario)
+            try ProjectStore.save([recoveredProject], to: recoveryState)
+            let suite = "local.blueprint.fixture." + UUID().uuidString
+            let preferences = UserDefaults(suiteName: suite)!
+            defer { preferences.removePersistentDomain(forName: suite) }
+            let relay = Relay(helper: URL(fileURLWithPath: CommandLine.arguments[1]),
+                              codex: directory.appendingPathComponent("mock-codex").path, requestTimeout: .seconds(6))
+            defer { relay.stop() }
+            let restored = Workspace(relay: relay, storeLocation: recoveryState, preferences: preferences)
+            await restored.connect()
+            precondition(restored.latestProductTest?.status == .uncertain)
+            precondition((restored.revision == testedRevision) == matching)
+            await restored.recoverProductTest()
+            try await until("recovered findings published: " + scenario) {
+                restored.canStartProductTest && restored.project?.productTestWorkbookPending == false
+            }
+            let reports = restored.productTestFindings.filter { $0.key.hasPrefix("recovery-") }
+            precondition(reports.count == 3 && reports.allSatisfy { $0.revision == testedRevision })
+            precondition(reports.first { $0.key == first.key } == first)
+            precondition(reports.first { $0.key == "recovery-second" }?.confirmedRequirement == (scenario != "legacy changed"))
+            precondition(reports.first { $0.key == "recovery-proposal" }?.confirmedRequirement == false)
+            if scenario == "saved" {
+                precondition(Dictionary(uniqueKeysWithValues: reports.map { ($0.key, $0.confirmedRequirement) }) ==
+                    Dictionary(uniqueKeysWithValues: control.map { ($0.key, $0.confirmedRequirement) }))
+            }
+            let index = restored.projects.firstIndex { $0.id == projectID }!
+            let decisions = restored.project?.improvementWorkItems
+            precondition(decisions?.first { $0.id == first.id }?.priority == .high)
+            restored.projects[index].productTestRuns?[offset].status = .uncertain
+            await restored.recoverProductTest()
+            precondition(restored.productTestFindings.filter { $0.key.hasPrefix("recovery-") } == reports)
+            precondition(restored.project?.improvementWorkItems == decisions)
+            try await until("replayed history checkpoint settled") { restored.project?.productTestWorkbookPending == false }
+        }
+        print("Interrupted Test replay preserved original requirement classifications, identities and decisions across workbook changes; legacy fallback and storage cap passed")
     }
 
     /// Exercise discovery, attributed coverage, isolated review, stale approval, application and recovery.

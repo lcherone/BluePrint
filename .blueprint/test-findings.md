@@ -1,0 +1,200 @@
+<!-- Blueprint managed test findings SHA256 digest: 99310cd2027f85e603a3db343a22f67877f95ebe11433e4febdd09eb52551996 -->
+# Test findings
+
+Recorded product-review evidence. Outstanding confirmed work is eligible for the usual specification build. Proposed improvements and features require explicit approval; observations need investigation. Resolved and dismissed records are historical. All test results are attributed to the reviewing agents.
+
+## Independent findings merge when they share a title
+
+- ID: `9F706401-A8CE-4BCC-A967-B706FCEAA3D8` · Key: `test-findings-merge-by-shared-title` · Defect · Normal
+- Status: Resolved by reported retest
+- Area: Test findings and retests · Functionality and reliability
+- Tested workbook revision: `3fde8d6e6f11`
+- Verification method: Automated (agent-reported)
+- Requirement: .blueprint/product-testing.md · Findings about the same underlying issue share one record; preserve previous evidence and user decisions when they recur.
+- Observed: A report with a different stable key but the same display title can update the existing finding and inherit its recorded decisions. A retest using the incoming key then has no separate record to match.
+- Expected: Independent findings keep their stable identities, evidence and decisions.
+- Evidence: Both stable keys retained independent identity, evidence and retest state in the Workspace fixture. Original artifact identity is unavailable. The original artifact identity is unavailable; the recorded acceptance check passed on the verified current artifact.
+- Proposed change: Use stable keys for automatic updates and require an explicit same-issue decision for merges.
+- Acceptance check: Submit two same-title findings with distinct keys and retest each. Resubmitting one key updates only its record.
+
+## Retest can resolve a finding without an artifact baseline
+
+- ID: `20E8A6B7-2844-403F-B587-25A0968609A8` · Key: `test-retest-accepts-unchanged-snapshot` · Defect · Normal
+- Status: Resolved by reported retest
+- Area: Test retest lifecycle · Functionality and reliability
+- Tested workbook revision: `3fde8d6e6f11`
+- Verification method: Automated (agent-reported)
+- Requirement: .blueprint/product-testing.md · A retest on the changed artifact compares the recorded steps and acceptance check against the current result.
+- Observed: A different run identifier plus a runtime or automated method qualifies a resolved retest without proving which artifact was exercised.
+- Expected: A verified acceptance check on the changed artifact is required to resolve the finding.
+- Evidence: The running Workspace fixture accepted changed identified source with passing evidence and rejected missing or unchanged evidence. Original artifact identity is unavailable. The original artifact identity is unavailable; the recorded acceptance check passed on the verified current artifact.
+- Proposed change: Require artifact identity and matching acceptance evidence before changing the finding state.
+- Acceptance check: Missing or unchanged artifact evidence leaves the finding open. A passing acceptance check on an identified changed artifact resolves it.
+
+## Historical workbook text can qualify as a confirmed requirement
+
+- ID: `B3E2F01F-2931-4C57-9316-741E29704646` · Key: `test-historical-text-confirmed-requirement` · Defect · Normal
+- Status: Resolved by reported retest
+- Area: Test findings classification · Product completeness
+- Tested workbook revision: `3fde8d6e6f11`
+- Verification method: Automated (agent-reported)
+- Requirement: .blueprint/product-testing.md · Existing requirements and chosen designs provide the authority for classification.
+- Observed: Historical and proposed Markdown can satisfy the quote validation used to classify defects against confirmed requirements.
+- Expected: Confirmed classification requires an active requirement or approved design decision.
+- Evidence: The Workspace ingestion and workbook publication assertions passed. Original artifact identity is unavailable. The original artifact identity is unavailable; the recorded acceptance check passed on the verified current artifact.
+- Proposed change: Validate the provenance and active status of cited requirements.
+- Acceptance check: A quote from a historical or proposed section remains unconfirmed. An exact quote from an active requirement qualifies.
+
+## Review snapshots can include project-specific credential files
+
+- ID: `DF0D6123-6668-4D58-840F-F9C588AFB2D1` · Key: `test-snapshot-sensitive-files` · Incomplete requirement · High
+- Status: Resolved by reported retest
+- Area: Test snapshot preparation · Security and privacy
+- Tested workbook revision: `3fde8d6e6f11`
+- Verification method: Automated (agent-reported)
+- Requirement: .blueprint/product-testing.md · Protect user files, installed applications, private state and credentials.
+- Observed: Snapshot creation copies project files that fall outside a fixed exclusion list. Secret-name exclusions cover .env and .env.* only.
+- Expected: Review fixture preparation protects credential material and private state regardless of project naming conventions.
+- Evidence: Configured custom private paths were excluded in the synthetic Workspace handoff. Original artifact identity is unavailable. The original artifact identity is unavailable; the recorded acceptance check passed on the verified current artifact.
+- Proposed change: Support an explicit synthetic fixture tree or project-defined exclusions and verify them before reviewer access.
+- Acceptance check: A fixture project with synthetic credentials and private artifacts outside the default environment-file patterns excludes them before snapshot access.
+
+## Portable screenshot import relies on reviewer sanitization
+
+- ID: `0A6AD7EA-15B1-4365-8EAB-087A09B76016` · Key: `test-screenshot-sanitization` · Needs investigation · Normal
+- Status: Resolved by reported retest
+- Area: Test evidence import · Security and privacy
+- Tested workbook revision: `3fde8d6e6f11`
+- Verification method: Automated (agent-reported)
+- Requirement: .blueprint/product-testing.md · Keep evidence local and concise, sanitise portable evidence, and reuse configurable Storage retention for older run details.
+- Observed: A valid fixture PNG is automatically imported after scope, type and size checks. The import flow does not establish that the visual content is sanitized.
+- Expected: Portable evidence should be sanitized before it is persisted.
+- Evidence: The Workspace fixture verified withholding and exact-pixel approval and publication. Original artifact identity is unavailable. The original artifact identity is unavailable; the recorded acceptance check passed on the verified current artifact.
+- Proposed change: Add a review or redaction path when capture provenance is uncertain.
+- Acceptance check: A synthetic image marked by the reviewer as containing private content is withheld from portable evidence until sanitized.
+
+## Recovered findings can lose their confirmed requirement status
+
+- ID: `E2694DC6-DF00-4647-98E8-B983F75DEDB5` · Key: `test-recovery-loses-requirement-provenance` · Defect · Normal
+- Status: Resolved by reported retest
+- Area: Test recovery after workbook writes · Functionality and reliability
+- Tested workbook revision: `3fde8d6e6f11`
+- Verification method: Automated (agent-reported)
+- Requirement: No confirmed requirement cited
+- Observed: Recovery checks the current workbook revision before reconstructing requirement text. Earlier findings writes can change that revision, leaving late findings without the original requirement context.
+- Expected: Recovered findings are classified against the tested requirements.
+- Evidence: Recovered classifications matched uninterrupted classifications for the two findings. Original artifact identity is unavailable. The original artifact identity is unavailable; the recorded acceptance check passed on the verified current artifact.
+- Proposed change: Preserve bounded requirement provenance with the run and use it during recovery.
+- Acceptance check: After a synthetic review saves one finding and is interrupted before a second, recovery classifies both against the original active requirement.
+
+## Historical reviews show current project findings and approval actions
+
+- ID: `C19CE721-1241-455D-95BE-28E2DF11980B` · Key: `test-history-mixes-run-and-project-findings` · Improvement · Normal
+- Status: Resolved by reported retest
+- Area: Test inspector previous runs · User experience
+- Tested workbook revision: `3fde8d6e6f11`
+- Verification method: Automated (agent-reported)
+- Requirement: No confirmed requirement cited
+- Observed: Older runs switch coverage and report text, but findings and approval actions remain project-wide. The report heading remains Latest report.
+- Expected: The selected run and current actionable findings have distinct context.
+- Evidence: Report selection headings and approval target isolation passed in Workspace. Original artifact identity is unavailable. The original artifact identity is unavailable; the recorded acceptance check passed on the verified current artifact.
+- Proposed change: Identify the selected run and distinguish historical evidence from actionable current findings.
+- Acceptance check: With two runs that have disjoint findings, the older report is labeled and newer approval actions are clearly scoped.
+
+## Coverage summary omits inapplicable checks
+
+- ID: `331C6ABB-837B-4540-9C83-0722969C640E` · Key: `test-coverage-summary-omits-inapplicable` · Improvement · Low
+- Status: Development reported complete; retest outstanding
+- Area: Test inspector coverage · User experience
+- Tested workbook revision: `3fde8d6e6f11`
+- Verification method: Source (agent-reported)
+- Requirement: No confirmed requirement cited
+- Observed: The overview includes inapplicable checks in the total without showing their count.
+- Expected: The breakdown reconciles the total and every result state.
+- Evidence: Source supports the expected count and labels. A rendered report containing one check of each status remains unverified.
+- Proposed change: Show the number of inapplicable checks.
+- Acceptance check: A run with one item of each status reports three of five covered and identifies all five statuses.
+
+## Active Test review prevents switching projects
+
+- ID: `3790ABC3-BA62-483D-9593-2FEFDE699924` · Key: `test-active-run-blocks-project-switch` · Incomplete requirement · Normal
+- Status: Resolved by reported retest
+- Area: Test workspace project navigation · Product completeness
+- Tested workbook revision: `3fde8d6e6f11`
+- Verification method: Automated (agent-reported)
+- Requirement: .blueprint/product-testing.md · Navigation between tabs or projects preserves the run and its recorded results.
+- Observed: The documented implementation permits project switches after a review terminates and applies a single-active-project restriction while it runs.
+- Expected: A review continues and retains results while the user navigates between projects.
+- Evidence: The two-project Workspace navigation and background result assertions passed. Original artifact identity is unavailable. The original artifact identity is unavailable; the recorded acceptance check passed on the verified current artifact.
+- Proposed change: Preserve run identity and routing when the user selects another project.
+- Acceptance check: Start a review in project A, switch to B, then return to A. Its running state, progress and results remain available and attributed to A.
+
+## README omits Python 3 from source-build prerequisites
+
+- ID: `8A183038-1905-4AF1-8BFF-FAB4EF5D33B1` · Key: `readme-build-python-prerequisite` · Defect · Normal
+- Status: Resolved by reported retest
+- Area: README Get started · Documentation and delivery
+- Tested workbook revision: `3fde8d6e6f11`
+- Verification method: Automated (agent-reported)
+- Requirement: No confirmed requirement cited
+- Observed: The README lists Swift, Apple development tools, Rust and Cargo for a source build.
+- Expected: The prerequisites include Python 3 because the default build invokes it.
+- Evidence: The staged README and getting-started guide passed the prerequisite and ordering assertions. Original artifact identity is unavailable. The original artifact identity is unavailable; the recorded acceptance check passed on the verified current artifact.
+- Proposed change: Add Python 3 to the README prerequisites.
+- Acceptance check: The README lists Python 3 before the default build command and agrees with the getting-started guide.
+
+## Queue guide incorrectly requires reapproval after workbook edits
+
+- ID: `09B59604-1428-4C6C-8FD0-2226D31E560A` · Key: `guide-queue-workbook-drift` · Defect · Normal
+- Status: Resolved by reported retest
+- Area: Getting started development queue · Documentation and delivery
+- Tested workbook revision: `3fde8d6e6f11`
+- Verification method: Automated (agent-reported)
+- Requirement: .blueprint/task-queue.md · Workbook changes, including design and progress updates, do not invalidate an explicitly approved task brief.
+- Observed: The guide says the queue pauses when specifications change and prompts approval of changed specification or design HTML.
+- Expected: Workbook changes preserve the reviewed brief. Approved image and installation target checks still apply.
+- Evidence: The staged queue guide passed all three distinct case assertions. Original artifact identity is unavailable. The original artifact identity is unavailable; the recorded acceptance check passed on the verified current artifact.
+- Proposed change: Update the queue and troubleshooting instructions to match dispatch policy.
+- Acceptance check: The guide describes workbook edits, changed approved images and invalid reviewed installation targets distinctly.
+
+## Swift event backlog has no aggregate limit
+
+- ID: `15A0F1BD-FA9D-4BFD-ACCD-AC30B358D72F` · Key: `relay-no-aggregate-inbound-backlog-limit` · Needs investigation · Normal
+- Status: Resolved by reported retest
+- Area: Relay and Build activity · Performance and reliability
+- Tested workbook revision: `3fde8d6e6f11`
+- Verification method: Automated (agent-reported)
+- Requirement: No confirmed requirement cited
+- Observed: Incoming decoded events accumulate asynchronously while delivery is deliberately drained in small batches. Peak memory under prolonged production is unmeasured.
+- Expected: Sustained event delivery has a measured resource envelope and preserves critical event order.
+- Evidence: The sustained staged relay fixture passed with 11,075,584 bytes peak Swift-process resident memory and 7.7 ms terminal latency. Original artifact identity is unavailable. The original artifact identity is unavailable; the recorded acceptance check passed on the verified current artifact.
+- Proposed change: Measure prolonged synthetic events and evaluate backpressure or bounded coalescing if needed.
+- Acceptance check: Report peak resident memory and terminal-event latency during prolonged production, with approval, reply and terminal events delivered once in order.
+
+## Workbook commits have a gap after the final conflict check
+
+- ID: `755D818A-4A68-405E-9D52-CEE9AE5E099D` · Key: `workbook-concurrent-edit-commit-gap` · Needs investigation · Normal
+- Status: Resolved by reported retest
+- Area: Specification save and undo · Functionality and reliability
+- Tested workbook revision: `3fde8d6e6f11`
+- Verification method: Automated (agent-reported)
+- Requirement: No confirmed requirement cited
+- Observed: Existing-file replacement checks the fingerprint before rename, and undo removal checks it before unlink. These are separate operations. No lost edit was reproduced.
+- Expected: A concurrent external edit remains recoverable or is reported as a conflict.
+- Evidence: Both staged Rust commit-window tests passed with conflict reporting and preserved concurrent edits. Original artifact identity is unavailable. The original artifact identity is unavailable; the recorded acceptance check passed on the verified current artifact.
+- Proposed change: Evaluate recoverable preservation of changes made during commit.
+- Acceptance check: A synchronized disposable regression verifies concurrent save and undo edits survive or surface a conflict.
+
+## Integration guide describes the unreadable-workbook policy as undecided
+
+- ID: `F8E54D88-9AA9-4662-93FD-4351DEA255E3` · Key: `integration-guide-unreadable-workbook-policy` · Defect · Low
+- Status: Development reported complete; retest outstanding
+- Area: General Build and workbook warnings · Documentation
+- Tested workbook revision: `3fde8d6e6f11`
+- Verification method: Source (agent-reported)
+- Requirement: No confirmed requirement cited
+- Observed: The integration guide says it remains open whether unreadable specification files should block development.
+- Expected: Readers can tell when unreadable workbook files block a general build and how scoped work differs.
+- Evidence: The staged integration guide still presents the policy as undecided.
+- Proposed change: Update the integration guide to describe the current general-build rule and label the earlier open discussion as historical.
+- Acceptance check: The integration guide states that unreadable workbook files block general builds and distinguishes the policy for scoped work.
