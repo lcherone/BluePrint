@@ -14,6 +14,8 @@ The defining promise is:
 
 **Discuss it. Design it. Build it.**
 
+The [30 December 2026 product and engineering audit](product-audit-2026-12-30.md) records the current proposed corrective work across verification, workbook navigation, delivery clarity, native experience, local installation, storage and documentation. Resolve the regression gate and prioritise the evidenced workflow defects before elective feature expansion.
+
 Do not turn this into a project management product, workflow automation engine, issue tracker, complex multi-agent platform, or replacement IDE. The primary experience must be a delightful, genuinely creative conversation that happens to produce useful project files and can hand them to a coding agent.
 
 ## Historical implementation snapshot (20 December 2026)
@@ -261,7 +263,7 @@ Keep Blueprint’s local build activity lightweight. Codex owns the development 
 
 Each development run uses a private, uniquely identified scratch directory in `/private/tmp`, owned by the project and run. Direct development agents to place disposable copies, test builds, fixtures, screenshots and logs there, preserve requested outputs in the project, stop temporary processes and clean disposable artifacts after verification. Only confirmed successful delivery triggers automatic cleanup of that run’s managed directory. Retain failed, interrupted or uncertain runs for review. In the project’s Build inspector, provide Temporary files with measured allocated size, available disk capacity, per-item paths and modification times, Finder inspection, explicit selection and confirmed cleanup. List historical project-name matches as reviewable candidates because ownership cannot be established from a filename. Exclude unrelated and internal planning/image directories; refuse cleanup while development is active or unconfirmed, and skip paths that are open in another process or have changed identity.
 
-No invented percentages, artificial progress bars or simulated successful commands in the live interface. A failing/interrupted turn is not complete. Restore or reconcile real state on reconnect; if events are missing, say so.
+No invented percentages, artificial progress bars or simulated successful commands in the live interface. A failing/interrupted turn is not complete. Keep its termination reason with the dated development report when a later run replaces the current Build summary. Restore or reconcile real state on reconnect; if events are missing, say so.
 
 The planner may read a concise build-status summary when asked. It can help the user interpret issues or refine the spec. Only the user-started development workflow may execute configured improvement routines. If a build fails, explain the failure and let the user decide the next step.
 

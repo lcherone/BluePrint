@@ -2,3 +2,9 @@
 engine/target/
 dist/
 .DS_Store
+
+# Swift compiler outputs accidentally emitted in the project root.
+/Blueprint-*.abi.json
+/Blueprint-*.swiftdoc
+/Blueprint-*.swiftmodule
+/Blueprint-*.swiftsourceinfo

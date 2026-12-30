@@ -414,7 +414,7 @@ for line in sys.stdin:
                 reply(identifier, result)
         elif method == "thread/turns/list":
             turn = stored_turn(params.get("threadId"))
-            data = [{"id": turn["id"], "status": turn["status"]}] if turn else []
+            data = [{k: turn[k] for k in ("id", "status", "error") if k in turn}] if turn else []
             reply(identifier, {"data": data, "nextCursor": None})
         elif method == "thread/items/list":
             turn = stored_turn(params.get("threadId"))
@@ -682,6 +682,10 @@ for line in sys.stdin:
                             event_item(held_thread, held_turn, {"type": "agentMessage", "id": "queue-report", "text": summary})
                             complete(held_thread, held_turn, "completed")
                     threading.Thread(target=finish_held_queue, args=(thread, turn, "without evidence" not in text), daemon=True).start()
+                elif "mock development interruption reason" in text:
+                    turn["status"] = "interrupted"
+                    turn["error"] = {"message": "Fixture upstream stream closed", "additionalDetails": "Fixture connection reset"}
+                    event("turn/completed", {"threadId": thread, "turn": turn})
                 elif "mock silent completion" in text:
                     # Simulate the durable terminal result arriving without a live terminal notification.
                     command = {"type": "commandExecution", "id": f"silent-command-{turn['id']}",

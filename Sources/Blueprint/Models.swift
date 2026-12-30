@@ -246,6 +246,15 @@ struct ImprovementWorkItem: Codable, Identifiable, Equatable {
 
     var effectivePriority: Priority { priority ?? (userPriority ? .high : .normal) }
 
+    /// Maximum length of a saved follow-up after trimming surrounding whitespace.
+    static let followUpNoteLimit = 4_000
+
+    /// Return the exact text to save, or nil when the trimmed note exceeds the limit.
+    static func validatedFollowUpNote(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.count <= followUpNoteLimit ? trimmed : nil
+    }
+
     /// Closed recommendations retain readable priority without an editable control.
     var canEditRecommendationPriority: Bool { status != .completed && status != .dismissed }
 
@@ -1040,6 +1049,8 @@ struct Project: Codable, Identifiable {
     var buildRevision: String?
     var buildStatus = "Not built"
     var buildSummary: String?
+    /// Last observed reason for the current development sequence ending unsuccessfully.
+    var buildEndReason: String?
     var developmentTaskRun: DevelopmentTaskRun?
     var historyNote: String?
     var newProject: Bool?
@@ -1266,7 +1277,7 @@ struct Project: Codable, Identifiable {
     }
 
     /// Save or reconcile a development result once per server turn, while preserving any pending chat request.
-    mutating func recordDevelopmentUpdate(turnID: String, title: String, state: String, summary: String, scope: String? = nil, historyRecovered: Bool = true, taskOutcome: DevelopmentTaskOutcome? = nil, progress: DevelopmentProgress? = nil) {
+    mutating func recordDevelopmentUpdate(turnID: String, title: String, state: String, summary: String, scope: String? = nil, historyRecovered: Bool = true, taskOutcome: DevelopmentTaskOutcome? = nil, progress: DevelopmentProgress? = nil, endReason: String? = nil) {
         let description = Self.readableDevelopmentReport(summary)
         let suggestions = (improvementWorkItems ?? []).filter { $0.suggestion?.sourceTurns.first == turnID }.prefix(3)
         let nextSteps = suggestions.isEmpty ? "" : "\n\n**Suggested next steps**\n" + suggestions.map { "- \($0.title)" }.joined(separator: "\n")
@@ -1279,7 +1290,8 @@ struct Project: Codable, Identifiable {
             availability += "\n\nNo successful work activity was recorded. Retry the original task in a fresh development session."
         }
         let status = taskOutcome.map { "turn \(state) · " + $0.label } ?? state
-        let outcome = "**\(title)** · \(status)\n\n" + report + availability + nextSteps
+        let diagnostic = endReason.map { "\n\nDevelopment end reason: " + $0 } ?? ""
+        let outcome = "**\(title)** · \(status)\n\n" + report + availability + diagnostic + nextSteps
         var update = Message(role: "development", text: outcome + requested, developmentTurnID: turnID, developmentOutcome: outcome)
         if let progress, progress.hasContent { update.id = progress.id; update.developmentProgress = progress }
         if let index = messages.lastIndex(where: { $0.developmentTurnID == turnID }) {
@@ -1287,7 +1299,7 @@ struct Project: Codable, Identifiable {
             // Recovery can supply a previously missing report; preserve the original timestamp and title.
             if taskOutcome != nil, let existing = messages[index].developmentOutcome,
                let titleEnd = existing.range(of: "** · "), messages[index].text.hasPrefix(existing) {
-                let recovered = String(existing[..<titleEnd.upperBound]) + status + "\n\n" + report + availability + nextSteps
+                let recovered = String(existing[..<titleEnd.upperBound]) + status + "\n\n" + report + availability + diagnostic + nextSteps
                 if recovered != existing {
                     messages[index].text = recovered + messages[index].text.dropFirst(existing.count)
                     messages[index].developmentOutcome = recovered
@@ -2839,7 +2851,7 @@ enum PlannerContext {
     /// Reserve independent space for current state, recent outcomes and the checklist.
     static func currentDevelopment(_ project: Project) -> String {
         let reports = project.messages.filter { $0.role == "development" }
-        let state = "Build status: \(project.buildStatus)\nTask delivery: \(project.taskOutcome?.label ?? "No task outcome recorded")\nImprovement sequence: \(project.improvementProgress ?? "No improvement sequence recorded")\nRoutine timing: \(project.improvementTiming ?? "No duration recorded")\nHistory availability: \(project.historyNote ?? "No recovery warning recorded")\nCurrent or last task: \(project.developmentTaskRun?.displayTitle ?? "None recorded")\nLatest build summary: \(project.buildSummary ?? "No current turn summary.")"
+        let state = "Build status: \(project.buildStatus)\nTask delivery: \(project.taskOutcome?.label ?? "No task outcome recorded")\nImprovement sequence: \(project.improvementProgress ?? "No improvement sequence recorded")\nRoutine timing: \(project.improvementTiming ?? "No duration recorded")\nHistory availability: \(project.historyNote ?? "No recovery warning recorded")\nCurrent or last task: \(project.developmentTaskRun?.displayTitle ?? "None recorded")\nDevelopment end reason: \(project.buildEndReason ?? "None recorded")\nLatest build summary: \(project.buildSummary ?? "No current turn summary.")"
         let waiting = project.developmentQueue ?? []
         let drafts = project.preparedTasks
         let waitingLines = waiting.prefix(6).enumerated().map { offset, task in

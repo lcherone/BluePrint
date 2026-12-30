@@ -1016,7 +1016,7 @@ fn main() -> Result<()> {
                     }
                 }
                 Ok(None) => {
-                    notify_exit(&reader_lock, &reader_notified, None);
+                    notify_exit(&reader_lock, &reader_notified, Some("Codex server exited or closed its protocol output before the connection was shut down"));
                     return;
                 }
                 Err(error) => {

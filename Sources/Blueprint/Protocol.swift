@@ -343,8 +343,15 @@ private final class RelayReader: @unchecked Sendable {
 
     /// Release owned handles and fail outstanding requests after the process exits.
     private func ended() {
-        stop()
-        onEvent?(["localEvent": "serverExited"])
+        let reason: String
+        if let process, !process.isRunning {
+            let kind = process.terminationReason == .uncaughtSignal ? "signal" : "exit status"
+            reason = "Blueprint's local helper ended with \(kind) \(process.terminationStatus)."
+        } else {
+            reason = "Blueprint's local helper connection closed unexpectedly."
+        }
+        stop(reason: reason)
+        onEvent?(["localEvent": "serverExited", "reason": reason])
     }
 
     /// Close the helper's input so it can shut down its owned child.

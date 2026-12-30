@@ -608,16 +608,23 @@ enum BlueprintScrollFollow {
     }
 }
 
-/// Bound the messages available to the lazy reader while retaining overlapping navigation.
+/// Bound mounted history while retaining overlapping navigation.
 struct ConversationWindow {
     static let capacity = 24
-    private static let step = capacity / 2
+    private let capacity: Int
+    private var step: Int { capacity / 2 }
     private var end: Int?
+
+    /// Use the default conversation window size or a smaller window for a secondary reader.
+    init(capacity: Int = Self.capacity) {
+        precondition(capacity >= 2)
+        self.capacity = capacity
+    }
 
     /// Resolve the loaded rows against the current history without allocating another message array.
     func range(total: Int) -> Range<Int> {
         let upper = min(end ?? total, total)
-        return max(0, upper - Self.capacity)..<upper
+        return max(0, upper - capacity)..<upper
     }
 
     /// Move toward earlier or newer history and return a retained row to restore at the viewport edge.
@@ -625,11 +632,11 @@ struct ConversationWindow {
         let previous = range(total: total)
         if older {
             guard previous.lowerBound > 0 else { return nil }
-            end = max(Self.capacity, previous.upperBound - Self.step)
+            end = max(capacity, previous.upperBound - step)
             return previous.lowerBound
         }
         guard previous.upperBound < total else { return nil }
-        let next = min(total, previous.upperBound + Self.step)
+        let next = min(total, previous.upperBound + step)
         end = next == total ? nil : next
         return previous.upperBound - 1
     }
@@ -637,7 +644,7 @@ struct ConversationWindow {
     /// Bring a search result into a bounded window; recent results retain the latest window.
     mutating func reveal(_ offset: Int, total: Int) {
         guard offset >= 0, offset < total, !range(total: total).contains(offset) else { return }
-        let upper = min(total, max(Self.capacity, offset + Self.step + 1))
+        let upper = min(total, max(capacity, offset + step + 1))
         end = upper == total ? nil : upper
     }
 

@@ -1116,6 +1116,7 @@ import Synchronization
         await workspace.interrupt(plan: false)
         try await until("missing terminal recovered from stored turn", timeout: 12) { !workspace.building }
         precondition(workspace.project?.buildStatus == "Interrupted")
+        precondition(workspace.project?.buildEndReason == "Stop requested by the user.")
         precondition(workspace.project?.buildSummary == "The persisted interrupted response contains saved activity.")
         precondition(workspace.project?.events.filter { $0 == "The persisted interrupted response contains saved activity." }.count == 1)
         try FileManager.default.removeItem(at: noEvent)
@@ -1610,8 +1611,21 @@ import Synchronization
             try await verifyMultiplePreparedTasks(workspace: workspace, directory: directory)
         case "recovery":
             try await verifyMissingDevelopmentReport(workspace, directory: directory)
+            _ = await workspace.build(brief: "mock development interruption reason", runImprovements: false)
+            try await until("interruption diagnostic recorded") { !workspace.building }
+            guard let interruptedTurn = workspace.project?.buildTurnID else {
+                throw BlueprintError(message: "The interrupted fixture did not retain its turn identifier.")
+            }
+            precondition(workspace.project?.buildStatus == "Interrupted")
+            let reason = "Fixture upstream stream closed\nFixture connection reset"
+            precondition(workspace.project?.buildEndReason == reason)
+            precondition(workspace.project?.canRetryDevelopmentTask == true)
+            precondition(workspace.project?.messages.first { $0.developmentTurnID == interruptedTurn }?.text.contains(reason) == true)
+            await workspace.reconcile()
+            precondition(workspace.project?.buildEndReason == reason)
             try await testComputerInteractionRecovery(workspace, directory: directory)
             try await verifyMissingRoutineReport(workspace)
+            precondition(workspace.project?.messages.first { $0.developmentTurnID == interruptedTurn }?.text.contains(reason) == true)
         default:
             throw BlueprintError(message: "Unknown Workspace case: " + CommandLine.arguments[3])
         }
@@ -2162,6 +2176,12 @@ import Synchronization
         precondition(ImprovementWorkItem.recommendations(workspace.project?.improvementWorkItems ?? []) == initialRecommendations)
         // Review actions do not submit a model turn or change the current development mapping.
         let beforeReview = try Data(contentsOf: directory.appendingPathComponent("turn-started.json"))
+        let limitNote = String(repeating: "👩🏽‍💻", count: 4_000)
+        precondition(workspace.setSuggestionNotes(export.id, notes: " \n\(limitNote)\n "))
+        precondition(!workspace.setSuggestionNotes(export.id, notes: limitNote + "x"))
+        precondition(workspace.project?.improvementWorkItems?.first(where: { $0.id == export.id })?.userNotes == limitNote)
+        precondition(workspace.setSuggestionNotes(export.id, notes: " \n "))
+        precondition(workspace.project?.improvementWorkItems?.first(where: { $0.id == export.id })?.userNotes == nil)
         precondition(workspace.setSuggestionNotes(export.id, notes: "Only include portable export after review."))
         precondition(workspace.project?.improvementWorkItems?.first(where: { $0.id == export.id })?.status == .suggested)
         precondition(workspace.setSuggestionDismissed(navigation.id, dismissed: true))
@@ -2171,13 +2191,16 @@ import Synchronization
         precondition(!workspace.setSuggestionDismissed(navigation.id, dismissed: false))
         precondition(workspace.queueSuggestion(navigation.id) && workspace.queueSuggestion(export.id))
         precondition(!workspace.queueSuggestion(export.id))
-        precondition(workspace.prepareSuggestion(export.id))
-        guard let proposal = workspace.project?.preparedDevelopmentTask else { fatalError("Missing reviewed suggestion task") }
+        guard let proposal = workspace.prepareSuggestionDraft(export.id) else { fatalError("Missing reviewed suggestion task") }
+        precondition(workspace.project?.preparedDevelopmentTask?.id == proposal.id)
         precondition(proposal.workItemID == export.id && proposal.brief.contains("possible feature") && proposal.brief.contains("Only include portable export after review."))
-        precondition(workspace.prepareSuggestion(navigation.id) && !workspace.building)
+        let revisedNote = "Include the portable export format and its review criteria."
+        precondition(workspace.setSuggestionNotes(export.id, notes: revisedNote))
+        precondition(workspace.project?.preparedDevelopmentTask == proposal)
+        precondition(workspace.prepareSuggestionDraft(navigation.id) != nil && !workspace.building)
         guard let navigationDraft = workspace.project?.preparedDevelopmentTask else { fatalError("Missing second prepared task") }
         precondition(navigationDraft.workItemID == navigation.id && workspace.project?.preparedTasks.count == 2)
-        precondition(!workspace.prepareSuggestion(navigation.id))
+        precondition(workspace.prepareSuggestionDraft(navigation.id) == nil)
         precondition(!workspace.setSuggestionDismissed(navigation.id, dismissed: true))
         precondition(!workspace.setSuggestionDismissed(navigation.id, dismissed: true, discardingPreparedTask: proposal.id))
         precondition(workspace.project?.preparedTasks.count == 2)
@@ -2190,6 +2213,11 @@ import Synchronization
         let afterReview = try Data(contentsOf: directory.appendingPathComponent("turn-started.json"))
         precondition(afterReview == beforeReview)
         workspace.dismissPreparedDevelopmentTask(proposal.id)
+        precondition(workspace.project?.improvementWorkItems?.first(where: { $0.id == export.id })?.status == .pending)
+        guard let refreshed = workspace.prepareSuggestionDraft(export.id) else { fatalError("Missing refreshed recommendation draft") }
+        precondition(refreshed.id != proposal.id && refreshed.brief.contains(revisedNote))
+        workspace.dismissPreparedDevelopmentTask(refreshed.id)
+        precondition(workspace.setSuggestionNotes(export.id, notes: "Only include portable export after review."))
         let suggestionRoutine = ImprovementRoutine(name: "Fixture suggestions", prompt: "mock next steps routine", automatic: false, passes: 1)
         await workspace.runRoutine(suggestionRoutine)
         try await until("suggestion routine completed") { !workspace.building && !workspace.startingBuild }
@@ -2225,7 +2253,7 @@ import Synchronization
             fatalError("Missing shortcut recommendation")
         }
         precondition(workspace.setSuggestionDismissed(navigation.id, dismissed: false))
-        precondition(workspace.prepareSuggestion(navigation.id))
+        precondition(workspace.prepareSuggestionDraft(navigation.id) != nil)
         guard let protectedDraft = workspace.project?.preparedDevelopmentTask else { fatalError("Missing protected draft") }
         precondition(protectedDraft.workItemID == navigation.id)
         workspace.composer = "Keep this unsent draft"
@@ -2590,6 +2618,14 @@ import Synchronization
         let thirdQueued = await workspace.sendDevelopmentDraft()
         precondition(thirdQueued)
         guard let waiting = workspace.project?.developmentQueue, waiting.count == 3 else { fatalError("Missing waiting tasks") }
+        guard let projectIndex = workspace.projects.firstIndex(where: { $0.id == workspace.selected }) else {
+            fatalError("Missing queue project")
+        }
+        workspace.projects[projectIndex].developmentQueue?[1].dispatching = true
+        precondition(!workspace.moveQueuedTask(waiting[2].id, to: waiting[0].id))
+        precondition(!workspace.moveQueuedTask(waiting[2].id, direction: -1))
+        precondition(workspace.project?.developmentQueue?.map(\.id) == waiting.map(\.id))
+        workspace.projects[projectIndex].developmentQueue?[1].dispatching = waiting[1].dispatching
         precondition(workspace.moveQueuedTask(waiting[2].id, to: waiting[0].id))
         precondition(workspace.project?.developmentQueue?.map(\.id) == [waiting[2].id, waiting[0].id, waiting[1].id])
         workspace.removeQueuedTask(waiting[2].id)

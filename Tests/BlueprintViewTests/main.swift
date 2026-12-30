@@ -191,6 +191,23 @@ import Combine
         precondition(window.range(total: 3) == 0..<3)
         print("Conversation window bounds native rows to 24 and supports overlapping history and distant search jumps")
 
+        var activity = ConversationWindow(capacity: 16)
+        precondition(activity.range(total: 500) == 484..<500)
+        precondition(activity.slide(older: true, total: 500) == 484)
+        precondition(activity.range(total: 500) == 476..<492)
+        precondition(activity.slide(older: false, total: 500) == 491)
+        precondition(activity.range(total: 501) == 485..<501)
+        activity.reveal(19, total: 501)
+        precondition(activity.range(total: 501) == 12..<28)
+        activity.reveal(0, total: 501)
+        precondition(activity.range(total: 501) == 0..<16)
+        precondition(activity.slide(older: true, total: 501) == nil)
+        activity.latest()
+        activity.freeze(total: 501)
+        precondition(activity.range(total: 502) == 485..<501)
+        activity.latest()
+        precondition(activity.range(total: 502) == 486..<502)
+        print("Build activity mounts up to 16 rows with overlapping pages, distant reveals, and a frozen reading window")
 
         // Exercise the actual native editor's key handling without sending a model request.
         let editor = ComposerNativeTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 100))

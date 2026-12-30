@@ -13,6 +13,7 @@ import Network
         if arguments != ["--webkit"] {
             checkDesignSelection()
             checkBuildActivity()
+            checkBuildVisibilityTrace()
             checkBuildActivityFeed()
             await checkBackgroundActivityProjection()
             try await checkRetainedActivityDisclosures()
@@ -25,6 +26,29 @@ import Network
             if arguments == ["--pure"] { return }
         }
         try await checkWebKit()
+    }
+
+    /// Verify trace IDs survive reevaluation and change on reopening or switching projects.
+    @MainActor private static func checkBuildVisibilityTrace() {
+        var events: [BuildTimingTrace.Marker] = []
+        BuildTimingTrace.reentryCapture = { _, marker, _ in events.append(marker) }
+        defer {
+            BuildTimingTrace.observeVisibleBuild(project: nil)
+            BuildTimingTrace.reentryCapture = nil
+        }
+        let project = UUID()
+        BuildTimingTrace.observeVisibleBuild(project: project)
+        let first = BuildTimingTrace.returnID
+        BuildTimingTrace.observeVisibleBuild(project: project)
+        precondition(first != 0 && BuildTimingTrace.returnID == first)
+        BuildTimingTrace.observeVisibleBuild(project: nil)
+        precondition(BuildTimingTrace.returnID == 0)
+        BuildTimingTrace.observeVisibleBuild(project: project)
+        let reopened = BuildTimingTrace.returnID
+        precondition(reopened > first)
+        BuildTimingTrace.observeVisibleBuild(project: UUID())
+        precondition(BuildTimingTrace.returnID > reopened)
+        precondition(events == [.returnInput, .returnEnd, .returnInput, .returnEnd, .returnInput])
     }
 
     /// Verify the selected region and annotations are flattened into the same image at its native dimensions.
@@ -572,7 +596,9 @@ import Network
                         "Build requested · revision current", inspection, inspection, failure, "Final report"]
         let snapshot = await empty.projected(activity, excludingSummary: activity.last)!.feed
         let group = snapshot.currentGroups.first(where: \.inspection)!
-        for (compact, expanded) in [(false, Set<Int>()), (true, []), (true, [group.id])] {
+        let earlierGroup = snapshot.earlierGroups.first(where: \.inspection)!
+        for (compact, expanded) in [(false, Set<Int>()), (true, []), (true, [group.id]),
+                                    (true, [earlierGroup.id]), (true, [earlierGroup.id, group.id, -1])] {
             let expectedEarlier = BuildActivityDisplayRow.rows(snapshot.earlierGroups, compact: compact, expanded: expanded)
             let expectedCurrent = BuildActivityDisplayRow.rows(snapshot.currentGroups, compact: compact, expanded: expanded)
             precondition(snapshot.earlierRowCount(compact: compact, expanded: expanded) == expectedEarlier.count)

@@ -5,6 +5,16 @@ import os
 @MainActor enum BuildTimingTrace {
     /// Stable labels identify writes, evaluations and callbacks independently.
     enum Marker: String {
+        case returnInput = "state.Build.visible"
+        case returnEnd = "state.Build.hidden"
+        case rowMeasureBegin = "layout.Build.rows.measure.begin"
+        case rowMeasureEnd = "layout.Build.rows.measure.end"
+        case rowPlaceBegin = "layout.Build.rows.place.begin"
+        case rowPlaceEnd = "layout.Build.rows.place.end"
+        case automaticScrollRequested = "navigation.BuildInspector.activityScroll.automatic"
+        case activityScrollLiveCatchUp = "navigation.BuildInspector.activityScroll.refresh.liveCatchUp"
+        case activityScrollNewRun = "navigation.BuildInspector.activityScroll.refresh.newRun"
+        case activityScrollCompleted = "navigation.BuildInspector.activityScroll.refresh.completed"
         case projectWrite = "source.projects.write"
         case buildingWrite = "source.building.write"
         case startingBuildWrite = "source.startingBuild.write"
@@ -35,13 +45,54 @@ import os
     /// A disposable fixture can collect the same markers on its own monotonic timeline.
     static var capture: ((Marker, UInt64) -> Void)?
 
+    private static var nextReturnID: UInt64 = 0
+    private(set) static var returnID: UInt64 = 0
+    private static var visibleProject: UUID?
+
+    /// Allow fixtures to collect return and geometry events without enabling system logging.
+    static var reentryCapture: ((UInt64, Marker, UInt64) -> Void)?
+    static var viewportCapture: ((UInt64, UInt64, Double, Double, Double, Double) -> Void)?
+
+    /// Enable layout probes only for an opted-in trace or a disposable fixture.
+    static var tracesReentry: Bool { signpostsEnabled || reentryCapture != nil }
+
+    /// Correlate layout with the effective Build pane before the workspace evaluates its children.
+    static func observeVisibleBuild(project: UUID?) {
+        guard tracesReentry, project != visibleProject else { return }
+        if returnID != 0 {
+            mark(.returnEnd)
+            returnID = 0
+        }
+        visibleProject = project
+        if project != nil {
+            nextReturnID += 1
+            returnID = nextReturnID
+            mark(.returnInput)
+        }
+    }
+
+    /// Record viewport geometry in points when SwiftUI reports an observation.
+    static func viewport(previousY: Double, currentY: Double, viewportBottom: Double, contentHeight: Double) {
+        guard returnID != 0 else { return }
+        let timestamp = DispatchTime.now().uptimeNanoseconds
+        viewportCapture?(returnID, timestamp, previousY, currentY, viewportBottom, contentHeight)
+        if signpostsEnabled {
+            os_signpost(.event, log: log, name: "Build viewport",
+                        "return=%{public}llu uptime=%{public}llu previous=%{public}f current=%{public}f bottom=%{public}f height=%{public}f",
+                        returnID, timestamp, previousY, currentY, viewportBottom, contentHeight)
+        }
+    }
+
     /// Timestamp inline without observing state, scheduling work or formatting project data.
     static func mark(_ marker: Marker) {
-        if let capture {
-            capture(marker, DispatchTime.now().uptimeNanoseconds)
+        guard capture != nil || tracesReentry else { return }
+        let timestamp = DispatchTime.now().uptimeNanoseconds
+        capture?(marker, timestamp)
+        if returnID != 0 {
+            reentryCapture?(returnID, marker, timestamp)
         }
         if signpostsEnabled {
-            os_signpost(.event, log: log, name: "Build timing", "%{public}@", marker.rawValue)
+            os_signpost(.event, log: log, name: "Build timing", "return=%{public}llu uptime=%{public}llu %{public}@", returnID, timestamp, marker.rawValue)
         }
     }
 }
@@ -668,6 +719,11 @@ struct BuildActivityFeed: Sendable {
     private(set) var projectID: UUID?
     private var allRows: [BuildActivityDisplayRow] = []
     private var compactRows: [BuildActivityDisplayRow] = []
+    private struct InspectionRows: Sendable {
+        let header: Int
+        let events: Range<Int>
+    }
+    private var inspectionRows: [Int: InspectionRows] = [:]
     private var earlierAllCount = 0
     private var earlierCompactCount = 0
     private(set) var groups: [BuildActivityGroup] = []
@@ -687,16 +743,27 @@ struct BuildActivityFeed: Sendable {
     /// Read prepared rows without rebuilding the saved timeline during view updates.
     func displayRows(compact: Bool, includingEarlier: Bool, expanded: Set<Int>) -> ArraySlice<BuildActivityDisplayRow> {
         if !compact { return allRows.dropFirst(includingEarlier ? 0 : earlierAllCount) }
-        if expanded.isEmpty { return compactRows.dropFirst(includingEarlier ? 0 : earlierCompactCount) }
-        return BuildActivityDisplayRow.rows(includingEarlier ? groups[...] : currentGroups,
-                                            compact: true, expanded: expanded)[...]
+        let start = includingEarlier ? 0 : earlierCompactCount
+        let inspections = expanded.sorted().compactMap { inspectionRows[$0] }.filter { $0.header >= start }
+        guard !inspections.isEmpty else { return compactRows.dropFirst(start) }
+        var result: [BuildActivityDisplayRow] = []
+        var cursor = start
+        for inspection in inspections {
+            result.append(contentsOf: compactRows[cursor...inspection.header])
+            result.append(contentsOf: allRows[inspection.events])
+            cursor = inspection.header + 1
+        }
+        result.append(contentsOf: compactRows[cursor...])
+        return result[...]
     }
 
     /// Count the rows in earlier runs for a jump to the most recent earlier record.
     func earlierRowCount(compact: Bool, expanded: Set<Int>) -> Int {
         if !compact { return earlierAllCount }
-        if expanded.isEmpty { return earlierCompactCount }
-        return BuildActivityDisplayRow.rows(earlierGroups, compact: true, expanded: expanded).count
+        return expanded.reduce(earlierCompactCount) { count, id in
+            guard let inspection = inspectionRows[id], inspection.header < earlierCompactCount else { return count }
+            return count + inspection.events.count
+        }
     }
 
     /// Keep retained rows identified by their original position as the saved history drops its oldest records.
@@ -799,9 +866,23 @@ struct BuildActivityFeed: Sendable {
         earlierAllCount = allRows.count
         allRows.append(contentsOf: BuildActivityDisplayRow.rows(currentGroups, compact: false, expanded: []))
         guard !shouldStop() else { return nil }
-        compactRows = BuildActivityDisplayRow.rows(earlierGroups, compact: true, expanded: [])
-        earlierCompactCount = compactRows.count
-        compactRows.append(contentsOf: BuildActivityDisplayRow.rows(currentGroups, compact: true, expanded: []))
+        compactRows = []
+        inspectionRows = [:]
+        earlierCompactCount = 0
+        var eventIndex = 0
+        for (groupIndex, group) in groups.enumerated() {
+            if shouldStop() { return nil }
+            if groupIndex == currentRunGroupIndex { earlierCompactCount = compactRows.count }
+            let events = eventIndex..<(eventIndex + group.entries.count)
+            if group.inspection {
+                inspectionRows[group.id] = InspectionRows(header: compactRows.count, events: events)
+                compactRows.append(.inspection(offset: group.id, count: events.count))
+            } else {
+                compactRows.append(contentsOf: allRows[events])
+            }
+            eventIndex = events.upperBound
+        }
+        if currentRunGroupIndex == groups.count { earlierCompactCount = compactRows.count }
         source = events
         omittedSummaryOffset = excluded
         return !existingOffsetsMatch
@@ -987,6 +1068,7 @@ struct BuildCompletionReport {
     let timing: String?
     let turnCounts: String?
     let historyUnconfirmed: Bool
+    let endReason: String?
 
     /// Check whether the report can be displayed without walking saved activity.
     static func isAvailable(for project: Project) -> Bool {
@@ -996,15 +1078,16 @@ struct BuildCompletionReport {
     init?(_ project: Project) {
         guard Self.isAvailable(for: project) else { return nil }
         status = project.buildStatus
+        endReason = project.buildEndReason
         taskOutcome = project.taskOutcome
         unsupportedCompletionClaim = project.developmentTaskRun?.outcome == .complete && project.developmentTaskRun?.observedWork != true
         noWorkRecorded = project.developmentTaskRun?.endedWithoutObservedWork == true
         summary = project.buildSummary.flatMap { $0.isEmpty ? nil : $0 }
         historyUnconfirmed = project.buildStatus == "History unavailable" || project.buildStatus.contains("still active")
             || project.buildStatus.lowercased().hasPrefix("disconnected") || project.buildSubmissionPending == true
-        let start = project.events.lastIndex(where: {
+        let start = project.improvementProgress == nil ? nil : project.events.lastIndex {
             $0.hasPrefix("Build requested · revision ") || $0.hasPrefix("Improvement run requested · ")
-        })
+        }
         if project.improvementProgress != nil, start != nil || project.buildHistoryTrimmed == true {
             let states = ["completed", "failed", "interrupted", "cancelled", "canceled", "errored"]
             var outcomes: [String] = []
@@ -1039,6 +1122,7 @@ struct BuildCompletionReport {
     /// Copy the same status and recorded details shown in the report, including the exact agent summary.
     var clipboardText: String {
         var sections = ["Development status: \(status)"]
+        if let endReason { sections.append("Development end reason: " + endReason) }
         if let taskOutcome { sections.append("Task delivery: " + taskOutcome.label) }
         if unsupportedCompletionClaim { sections.append("The agent declared completion, but no successful work activity was recorded for the task turn.") }
         if noWorkRecorded, !unsupportedCompletionClaim { sections.append("No successful work activity was recorded. Retry the original task in a fresh development session.") }

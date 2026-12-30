@@ -269,6 +269,10 @@ struct MainView: View {
     @State private var scrollingConversationProject: UUID?
 
     var body: some View {
+        let _ = BuildTimingTrace.observeVisibleBuild(
+            project: BuildTimingTrace.tracesReentry && inspector && ws.tab == "Build" && !ws.isIdea && ws.project != nil
+                ? ws.selected : nil
+        )
         workspaceContent
         .onChange(of: ws.selected) { _, _ in
             requestMode = .plan
@@ -721,6 +725,7 @@ private struct ImprovementRunOverview: View {
                             openRecommendationReview()
                         } label: {
                             Label(ImprovementWorkItem.recommendationCountLabel(suggestions.count), systemImage: "lightbulb")
+                                .fixedSize(horizontal: true, vertical: false)
                                 .font(.caption.weight(.medium))
                         }.buttonStyle(.bordered)
                             .accessibilityLabel(ImprovementWorkItem.recommendationReviewLabel(suggestions.count))
@@ -885,6 +890,7 @@ private struct PreparedDevelopmentTaskCard: View {
                 Spacer()
                 Button { ws.dismissPreparedDevelopmentTask(task.id) } label: { Image(systemName: "xmark") }
                     .buttonStyle(.plain).accessibilityLabel("Dismiss prepared task: \(task.displayTitle)")
+                    .help("Dismiss prepared task")
                     .disabled(ws.startingBuild)
             }
             if let item = linkedItem {
@@ -969,6 +975,7 @@ private struct DevelopmentQueueView: View {
     @State private var removing: QueuedDevelopmentTask?
     @State private var queueContentHeight: CGFloat?
     @State private var visibleTaskID: UUID?
+    @State private var reorderToken = UUID()
     let onReviewHistory: () -> Void
     var destination: RecommendationTaskDestination?
 
@@ -976,6 +983,7 @@ private struct DevelopmentQueueView: View {
         let preparedTaskID: UUID? = if case .prepared(let id) = destination { id } else { nil }
         let approvedTaskID: UUID? = if case .approved(let id) = destination { id } else { nil }
         let tasks = ws.project?.developmentQueue ?? []
+        let availableApprovedTaskID = tasks.first { $0.id == approvedTaskID }?.id
         let drafts = ws.project?.preparedTasks ?? []
         let selectedDraft = drafts.first { $0.id == preparedTaskID }
         let otherDrafts = drafts.filter { $0.id != preparedTaskID }
@@ -997,6 +1005,11 @@ private struct DevelopmentQueueView: View {
                 activeTask
             }
             PendingApprovalNotice()
+            if approvedTaskID != nil && availableApprovedTaskID == nil {
+                Label("The selected task is no longer in the waiting queue.", systemImage: "info.circle")
+                    .font(.callout)
+                    .foregroundStyle(BlueprintForm.secondaryText)
+            }
             if !tasks.isEmpty {
                 queueControls(tasks.count)
             }
@@ -1017,6 +1030,7 @@ private struct DevelopmentQueueView: View {
                         }
                         ForEach(Array(tasks.enumerated()), id: \.element.id) { offset, task in
                             QueuedTaskRow(task: task, offset: offset,
+                                          dragPrefix: "\(reorderToken.uuidString)/\(ws.selected?.uuidString ?? "")/",
                                           canMoveUp: offset > 0 && tasks[offset - 1].dispatching != true,
                                           canMoveDown: offset < tasks.count - 1 && tasks[offset + 1].dispatching != true,
                                           onReview: { review(task) },
@@ -1048,8 +1062,8 @@ private struct DevelopmentQueueView: View {
                         .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { queueContentHeight = $0 }
                 }
                 .scrollPosition(id: $visibleTaskID, anchor: .center)
-                .task(id: approvedTaskID) {
-                    if let approvedTaskID { visibleTaskID = approvedTaskID }
+                .task(id: availableApprovedTaskID) {
+                    if let availableApprovedTaskID { visibleTaskID = availableApprovedTaskID }
                 }
                 .frame(height: min(400, max(80, queueContentHeight ?? CGFloat(tasks.count * 106 + drafts.count * 185))))
             }
@@ -1168,6 +1182,7 @@ private struct QueuedTaskRow: View {
     @State private var dropTargeted = false
     let task: QueuedDevelopmentTask
     let offset: Int
+    let dragPrefix: String
     let canMoveUp: Bool
     let canMoveDown: Bool
     let onReview: () -> Void
@@ -1176,16 +1191,17 @@ private struct QueuedTaskRow: View {
     var body: some View {
         let planningTask = ws.planningRecommendationTaskID == task.id
         let dispatching = task.dispatching == true || planningTask
+        let canReorder = !dispatching && ws.planningRecommendationTaskID == nil
         let activeDispatch = planningTask || (dispatching && ws.isDispatchingQueuedTask)
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 7) {
-                if !dispatching {
+                if canReorder {
                     Image(systemName: "line.3.horizontal")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(BlueprintForm.secondaryText)
                         .frame(width: 22, height: 22)
                         .contentShape(Rectangle())
-                        .draggable(task.id.uuidString)
+                        .draggable(dragPrefix + task.id.uuidString)
                         .help("Drag task to reorder")
                         .accessibilityHidden(true)
                 }
@@ -1247,13 +1263,13 @@ private struct QueuedTaskRow: View {
                 .allowsHitTesting(false)
         }
         .dropDestination(for: String.self) { items, _ in
-            guard !dispatching, items.count == 1, let id = UUID(uuidString: items[0]), id != task.id,
-                  ws.project?.developmentQueue?.contains(where: { $0.id == id && $0.dispatching != true }) == true else {
+            guard canReorder, items.count == 1, items[0].hasPrefix(dragPrefix),
+                  let id = UUID(uuidString: String(items[0].dropFirst(dragPrefix.count))) else {
                 return false
             }
             return ws.moveQueuedTask(id, to: task.id)
         } isTargeted: { targeted in
-            dropTargeted = targeted && !dispatching
+            dropTargeted = targeted && canReorder
         }
         .accessibilityElement(children: .contain)
     }

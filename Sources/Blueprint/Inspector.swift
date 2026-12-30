@@ -61,7 +61,9 @@ struct Inspector: View {
     @FocusState private var specificationEditorFocused: Bool
     var body: some View {
         VStack(spacing: 0) {
-            Picker("Context", selection: Binding(get: { ws.tab }, set: { ws.tab = $0 })) {
+            Picker("Context", selection: Binding(get: { ws.tab }, set: { tab in
+                ws.tab = tab
+            })) {
                 Text("Specification").tag("Specification")
                 Text("Designs").tag("Designs")
                 Text("Build").tag("Build")

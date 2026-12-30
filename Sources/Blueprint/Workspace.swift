@@ -517,6 +517,8 @@ import Combine
             }
             if projects[i].buildStatus == "Building" {
                 projects[i].buildStatus = "Disconnected · reconcile before continuing"
+                projects[i].buildEndReason = projects[i].buildEndReason ?? "Blueprint reopened with an unfinished development session. The previous termination cause was not received."
+                historyChanged = true
                 if projects[i].improvementProgress != nil {
                     projects[i].improvementProgress = "Previous sequence interrupted · remaining passes were not restarted"
                     projects[i].improvementSequenceStatus = "Interrupted"
@@ -1152,7 +1154,8 @@ import Combine
             if item.status == .completed || !item.isChecklistItem { item.status = .pending }
         }
         if let note, !note.isEmpty, item.userNotes != note {
-            item.userNotes = String(([item.userNotes, note].compactMap { $0 }.joined(separator: "\n")).suffix(4000))
+            item.userNotes = String(([item.userNotes, note].compactMap { $0 }.joined(separator: "\n"))
+                .suffix(ImprovementWorkItem.followUpNoteLimit))
         }
         items.insert(item, at: 0)
         projects[i].improvementWorkItems = items
@@ -1199,21 +1202,22 @@ import Combine
         return true
     }
 
-    /// Prepare an existing suggestion for explicit review without sending a planning or build request.
-    @discardableResult func prepareSuggestion(_ id: UUID) -> Bool {
+    /// Save and return the exact draft the recommendation review should reveal.
+    func prepareSuggestionDraft(_ id: UUID) -> PreparedDevelopmentTask? {
         guard let i = index, !projects[i].isIdea, !preparingToQuit, projectPersistenceError == nil,
               !planning, !startingPlan, !startingBuild, !isRecommendationReserved(id),
               !projects[i].preparedTasks.contains(where: { $0.workItemID == id }),
               let item = projects[i].improvementWorkItems?.first(where: { $0.id == id }),
-              let context = item.recommendationTaskContext, [.suggested, .pending, .blocked].contains(item.status) else { return false }
+              let context = item.recommendationTaskContext, [.suggested, .pending, .blocked].contains(item.status) else { return nil }
         let request = "Implement the reviewed next step: \(item.title)."
         let brief = "\(request)\n\n\(context)" +
             "\n\nInspect the actual project, confirm the finding, implement only this reviewed scope, verify the result with appropriate checks, and update the relevant workbook documents. Report evidence and remaining opportunities."
-        projects[i].addPreparedTask(PreparedDevelopmentTask(brief: brief, requestedMessage: request,
+        let draft = PreparedDevelopmentTask(brief: brief, requestedMessage: request,
                                                             images: [], workItemID: id, specificationRevision: revision, shortTitle: item.title,
-                                                            scopeRevision: queueScopeRevision))
+                                                            scopeRevision: queueScopeRevision)
+        projects[i].addPreparedTask(draft)
         persist()
-        return true
+        return draft
     }
 
     /// Approve saved recommendations together, preserving their exact scope and queue order.
@@ -1266,8 +1270,7 @@ import Combine
         guard let i = index, !preparingToQuit, projectPersistenceError == nil,
               let offset = projects[i].improvementWorkItems?.firstIndex(where: { $0.id == id }),
               projects[i].improvementWorkItems?[offset].suggestion != nil else { return false }
-        let clean = notes.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard clean.count <= 4000 else { return false }
+        guard let clean = ImprovementWorkItem.validatedFollowUpNote(notes) else { return false }
         projects[i].improvementWorkItems?[offset].userNotes = clean.isEmpty ? nil : clean
         persist()
         return true
@@ -1451,7 +1454,7 @@ import Combine
         historyPolling?.cancel()
         discardStagedInferenceMessage()
         if planning { finishPlan("interrupted") }
-        if building { finishBuild("interrupted") }
+        if building { finishBuild("interrupted", reason: "Blueprint was closed while development was active.") }
         if imageGenerating {
             if let i = index, projects[i].messages.last?.status == "pending" {
                 projects[i].messages[projects[i].messages.count - 1].status = nil
@@ -2543,6 +2546,11 @@ import Combine
                 && projects[i].buildSubmissionPending != true && projects[i].buildTurnID == turn && status != "inProgress"
             if !unsubmittedTask {
                 projects[i].reconcileBuildTurn(turn, status: status)
+                if status != "completed", status != "inProgress" {
+                    projects[i].buildEndReason = developmentTerminalReason(latest) ?? projects[i].buildEndReason ?? unknownDevelopmentEndReason(status)
+                } else if projects[i].buildStatus == "Completed" {
+                    projects[i].buildEndReason = nil
+                }
                 projects[i].buildSummary = summary.map(redacted) ?? projects[i].buildSummary
             }
             if projects[i].developmentTaskRun?.turnID == turn, projects[i].developmentTaskRun?.observedWork != true {
@@ -2560,9 +2568,11 @@ import Combine
                 let recoveredTitle = projects[i].developmentTaskRun?.turnID == turn
                     ? projects[i].developmentTaskRun.map { "Development task: " + redacted($0.displayTitle) } ?? "Recovered development result"
                     : "Recovered development result"
+                let endReason = unsubmittedTask ? developmentTerminalReason(latest) : projects[i].buildEndReason
                 projects[i].recordDevelopmentUpdate(turnID: turn, title: recoveredTitle, state: status, summary: redacted(summary ?? ""),
                                                     scope: projects[i].developmentTaskRun?.turnID == turn ? projects[i].developmentTaskRun?.brief.map(redacted) : nil,
-                                                    taskOutcome: outcome)
+                                                    taskOutcome: outcome,
+                                                    endReason: status == "completed" ? nil : endReason)
             }
             if status == "inProgress" {
                 projects[i].historyNote = projects[i].buildSubmissionPending == true
@@ -2579,6 +2589,7 @@ import Combine
             }
             guard let i = projects.firstIndex(where: { $0.id == project.id }) else { return }
             projects[i].buildStatus = "History unavailable"
+            projects[i].buildEndReason = projects[i].buildEndReason ?? String(redacted(error.localizedDescription).prefix(4000))
             projects[i].historyNote = project.buildSubmissionPending == true
                 ? "A submitted development request has not been confirmed. Refresh saved history or deliberately start a new session after checking the previous work."
                 : "Could not confirm previous session history. Reconnect before continuing."
@@ -2593,6 +2604,7 @@ import Combine
         projects[i].buildThread = nil
         projects[i].clearBuildSubmissionIntent()
         projects[i].buildStatus = "Interrupted"
+        projects[i].buildEndReason = "Codex history contains no confirmed development turn."
         projects[i].historyNote = "Previous development session ended before a turn was confirmed. Start again when ready."
         persist()
     }
@@ -2616,6 +2628,7 @@ import Combine
         projects[i].buildTurnID = nil
         projects[i].clearBuildSubmissionIntent()
         projects[i].buildStatus = "Interrupted"
+        projects[i].buildEndReason = "The user detached the unconfirmed development session."
         if projects[i].improvementProgress != nil {
             projects[i].improvementProgress = "Previous sequence interrupted · remaining passes were not restarted"
             projects[i].improvementSequenceStatus = "Interrupted"
@@ -2886,24 +2899,27 @@ import Combine
     }
 
     /// Change only waiting entries, preserving approval and provenance.
-    func moveQueuedTask(_ id: UUID, direction: Int) {
+    @discardableResult func moveQueuedTask(_ id: UUID, direction: Int) -> Bool {
         guard planningRecommendationTaskID == nil, let i = index, var tasks = projects[i].developmentQueue,
-              let offset = tasks.firstIndex(where: { $0.id == id }), tasks[offset].dispatching != true,
-              tasks.indices.contains(offset + direction), tasks[offset + direction].dispatching != true else { return }
+              direction != 0, let offset = tasks.firstIndex(where: { $0.id == id }) else { return false }
+        let destination = offset + direction
+        guard tasks.indices.contains(destination),
+              tasks[min(offset, destination)...max(offset, destination)].allSatisfy({ $0.dispatching != true }) else {
+            return false
+        }
         let task = tasks.remove(at: offset)
-        tasks.insert(task, at: offset + direction)
+        tasks.insert(task, at: destination)
         projects[i].developmentQueue = tasks
         persist()
+        return true
     }
 
     /// Move a dragged waiting task to the target row's position, keeping the other tasks in order.
     @discardableResult func moveQueuedTask(_ id: UUID, to targetID: UUID) -> Bool {
-        guard planningRecommendationTaskID == nil, let tasks = project?.developmentQueue, id != targetID,
+        guard let tasks = project?.developmentQueue,
               let source = tasks.firstIndex(where: { $0.id == id }),
-              let target = tasks.firstIndex(where: { $0.id == targetID }),
-              tasks[source].dispatching != true, tasks[target].dispatching != true else { return false }
-        moveQueuedTask(id, direction: target - source)
-        return true
+              let target = tasks.firstIndex(where: { $0.id == targetID }) else { return false }
+        return moveQueuedTask(id, direction: target - source)
     }
 
     /// Remove a waiting request, or discard an uncertain entry after reviewing build history.
@@ -3326,7 +3342,7 @@ import Combine
         developmentProgress = DevelopmentProgress()
         building = true; buildStarted = Date(); buildStream = ""; buildDelta = ""; buildPartial = ""; buildRawPreview = ""; clearCommandOutput(); lastBuildText = ""
         projects[i].buildStatus = "Building"
-        projects[i].buildSummary = nil; projects[i].historyNote = nil
+        projects[i].buildSummary = nil; projects[i].historyNote = nil; projects[i].buildEndReason = nil
         projects[i].developmentTaskRun = routineOnly ? nil : DevelopmentTaskRun(brief: brief, referenceImages: referencePaths, referenceHashes: approvedReferenceHashes, includeRoutines: !passes.isEmpty, workItemID: workItemID, queuedTaskID: queuedTaskID, shortTitle: shortTitle,
                                                                                            approvedRoutines: passes.filter { $0.number == 1 }.map(\.routine),
                                                                                            originalRequest: originalRequest, buildInstallApproval: buildInstallApproval)
@@ -3386,7 +3402,7 @@ import Combine
                 return await submitDevelopmentTurn(prompt, runID: runID, handoffRevision: buildRevision,
                                                    imageInput: imageInput, priorRetry: priorRetry)
             }
-        } catch { if buildRunID == runID { finishBuild("failed"); report(error) }; return false }
+        } catch { if buildRunID == runID { finishBuild("failed", reason: error.localizedDescription); report(error) }; return false }
     }
 
     /// Check included usage before every additional pass and send it on the same thread.
@@ -3401,7 +3417,7 @@ import Combine
         currentActivity = "Checking included usage…"
         do { try await checkAllowance() } catch {
             if buildRunID == runID {
-                finishBuild(stopBuildRequested ? "interrupted" : "paused")
+                finishBuild(stopBuildRequested ? "interrupted" : "paused", reason: stopBuildRequested ? nil : error.localizedDescription)
                 if !stopBuildRequested { report(error) }
             }
             return false
@@ -3449,6 +3465,7 @@ import Combine
         guard buildRunID == runID, let thread = buildThread, let i = index else { return false }
         if stopBuildRequested { finishBuild("interrupted"); return false }
         previousBuildTurn = projects[i].buildTurnID
+        projects[i].buildEndReason = nil
         recordedBuildKeys.removeAll(keepingCapacity: true)
         buildInterruptSent = false
         buildWatch = TurnWatch()
@@ -3479,18 +3496,18 @@ import Combine
                 guard buildRunID == runID else { return false }
                 if stopBuildRequested { finishBuild("interrupted"); return false }
                 guard refreshed, connected, projectScope.isReady else {
-                    finishBuild("paused")
+                    finishBuild("paused", reason: "Could not read the current specification. Reconnect and retry.")
                     error = "Could not read the current specification. Reconnect and retry."
                     return false
                 }
-                guard projects[i].developmentQueuePaused != true else { finishBuild("paused"); return false }
+                guard projects[i].developmentQueuePaused != true else { finishBuild("paused", reason: "The development queue was paused."); return false }
             }
             do { try requireCurrentAllowance() } catch {
-                finishBuild("paused"); report(error); return false
+                finishBuild("paused", reason: error.localizedDescription); report(error); return false
             }
             if let task = projects[i].developmentTaskRun,
                let reason = buildInstallReviewIssue(task.buildInstallApproval, in: projects[i]) {
-                finishBuild("paused")
+                finishBuild("paused", reason: reason)
                 if let id = task.queuedTaskID { blockQueuedBuildInstall(id, reason: reason) }
                 error = reason
                 return false
@@ -3504,7 +3521,7 @@ import Combine
                     projects[i].buildTurnID = priorRetry.turn
                     projects[i].buildSummary = priorRetry.summary
                 }
-                finishBuild("paused")
+                finishBuild("paused", reason: reason)
                 if let id = task.queuedTaskID { requireQueuedTaskReview(id, reason: reason) }
                 if let priorRetry {
                     buildThread = priorRetry.thread
@@ -3515,7 +3532,7 @@ import Combine
             }
             if let queuedTask, queuedTaskNeedsReview(queuedTask) {
                 let reason = "Specification changed while preparing the queued task."
-                finishBuild("paused")
+                finishBuild("paused", reason: reason)
                 requireQueuedTaskReview(queuedTask.id, reason: reason)
                 error = reason
                 return false
@@ -3548,7 +3565,9 @@ import Combine
             guard buildRunID == runID else { return sentOrUncertain }
             guard let turn = result?["turn"] as? JSON, let id = turn["id"] as? String,
                   buildTurn == nil || buildTurn == id else { throw BlueprintError(message: "Development turn was not confirmed") }
-            buildTurn = id; projects[i].confirmBuildTurn(id); persist()
+            buildTurn = id; projects[i].confirmBuildTurn(id)
+            if let reason = developmentTerminalReason(turn) { projects[i].buildEndReason = reason }
+            persist()
             buildWatch.record()
             submittingBuildTurn = false
             let terminal = deferredBuildTerminals[id]
@@ -3563,7 +3582,7 @@ import Combine
             }
             else if stopBuildRequested { await interrupt(plan: false) }
             else { resumeRoutineTime() }
-        } catch { if buildRunID == runID { finishBuild("failed"); report(error) } }
+        } catch { if buildRunID == runID { finishBuild("failed", reason: error.localizedDescription); report(error) } }
         return sentOrUncertain
     }
 
@@ -3593,6 +3612,10 @@ import Combine
         }
         guard !buildInterruptSent, let thread = buildThread, let turn = buildTurn else { return }
         buildInterruptSent = true
+        if let i = index {
+            projects[i].events.append("Development interrupt requested · Stop control")
+            persist()
+        }
         do {
             _ = try await relay.request("turn/interrupt", ["threadId": thread, "turnId": turn])
             watchStopConfirmation(thread: thread, turn: turn, kind: .build)
@@ -3659,7 +3682,7 @@ import Combine
             computerInteractionStall?.interruptRequestedAt = SuspendingClock().now
             updateActivity("Computer Use stalled. Requesting recovery…")
             if let i = index {
-                projects[i].events.append("Computer Use recovery · interrupting the stalled turn; waiting for confirmed termination")
+                projects[i].events.append("Computer Use recovery · interrupting the stalled turn; waiting for confirmed termination · " + redacted(stall.reason))
                 persist()
             }
             do {
@@ -3787,7 +3810,9 @@ import Combine
             self.building && self.selected == project && self.relay.connectionID == connection && self.accountReadID == account &&
                 self.buildRunID == runID && self.buildThread == thread && self.buildTurn == turn && !self.submittingBuildTurn
         }
-        guard let state = await confirmedTerminal(thread: thread, turn: turn, stillCurrent: stillCurrent) else { return false }
+        guard stillCurrent(), let terminal = try? await latestTurn(thread: thread, timeout: .seconds(5)), stillCurrent(),
+              terminal["id"] as? String == turn, let state = terminal["status"] as? String,
+              ["completed", "failed", "interrupted"].contains(state) else { return false }
         finishRoutineTurn()
         currentActivity = "Codex confirmed the turn ended. Recovering saved activity…"
         let items = try? await history(thread: thread, turn: turn, stillCurrent: stillCurrent) { item -> JSON? in
@@ -3796,6 +3821,7 @@ import Combine
             return item
         }
         guard stillCurrent(), let i = index else { return false }
+        if let reason = developmentTerminalReason(terminal) { projects[i].buildEndReason = reason }
         projects[i].events.append("Recovered terminal development status from saved history · " + state)
         if let items { recoverDevelopmentTurnItems(["items": items], id: turn) }
         else {
@@ -4210,7 +4236,9 @@ import Combine
             let taskTitle = projects[i].developmentTaskRun.map { "Development task: " + redacted($0.displayTitle) } ?? "Development task"
             projects[i].recordDevelopmentUpdate(turnID: turnID, title: activePass?.title ?? taskTitle, state: state,
                                                 summary: reportSummary, scope: activePass == nil ? developmentBrief.map(redacted) : nil,
-                                                historyRecovered: historyRecovered, taskOutcome: outcome, progress: developmentProgress)
+                                                historyRecovered: historyRecovered, taskOutcome: outcome, progress: developmentProgress,
+                                                endReason: state == "completed" ? nil : projects[i].buildEndReason ??
+                                                    (stopBuildRequested ? "Stop requested by the user." : unknownDevelopmentEndReason(state)))
         }
         if let pass = activePass {
             projects[i].events.append("Improvement \(state) · " + pass.title)
@@ -4227,19 +4255,19 @@ import Combine
                 projects[i].events.append("Computer Use recovery · retrying the same improvement pass once after confirmed termination")
             } else {
                 projects[i].events.append("Computer Use recovery · paused after confirmed termination; review before retrying")
-                finishBuild("paused")
+                finishBuild("paused", reason: stall.reason)
                 return
             }
         }
         if !stopBuildRequested, let outcome, outcome != .complete, !pendingPasses.isEmpty {
             projects[i].events.append("Automatic improvement routines paused · " + outcome.label)
-            finishBuild("paused")
+            finishBuild("paused", reason: projects[i].buildEndReason ?? (state == "completed" ? "Automatic improvement routines paused because task delivery is " + outcome.label.lowercased() + "." : unknownDevelopmentEndReason(state)))
             return
         }
         if !historyRecovered, state == "completed", !stopBuildRequested, !pendingPasses.isEmpty || routineTiming != nil {
             // The terminal state is confirmed, but another pass would overwrite the latest
             // durable turn before its missing evidence or summary could be recovered.
-            finishBuild("paused")
+            finishBuild("paused", reason: "Codex confirmed termination, but saved activity could not be recovered.")
             return
         }
         if let pass = activePass, !retryStalledPass {
@@ -4267,14 +4295,27 @@ import Combine
         clearComputerInteractionTracking()
         activePass = nil
         if stopBuildRequested || (state != "completed" && !retryStalledPass) { finishBuild(stopBuildRequested ? "interrupted" : state); return }
-        if pendingPasses.isEmpty { finishBuild(historyRecovered ? "completed" : "paused"); return }
+        if pendingPasses.isEmpty { finishBuild(historyRecovered ? "completed" : "paused", reason: historyRecovered ? nil : "Codex confirmed termination, but saved activity could not be recovered."); return }
         projects[i].improvementProgress = "\(pendingPasses.count) improvement \(pendingPasses.count == 1 ? "pass" : "passes") remaining"
         currentActivity = "Preparing next improvement pass…"; persist()
         Task { await startNextPass(runID: runID) }
     }
 
+    /// Extract only the reported error message and additional details from the terminal payload.
+    private func developmentTerminalReason(_ turn: JSON) -> String? {
+        guard let failure = turn["error"] as? JSON else { return nil }
+        let detail = [failure["message"] as? String, failure["additionalDetails"] as? String]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+        return detail.isEmpty ? nil : String(redacted(detail).prefix(4000))
+    }
+
+    /// Describe a terminal status when Codex supplied no specific cause.
+    private func unknownDevelopmentEndReason(_ state: String) -> String {
+        "Codex reported \(state) without supplying a reason. Review saved session history before retrying."
+    }
+
     /// Persist the sequence's terminal status and discard all unstarted work.
-    private func finishBuild(_ state: String) {
+    private func finishBuild(_ state: String, reason: String? = nil) {
         guard building else { return }
         flushBuildActivity()
         finishRoutineTurn()
@@ -4310,6 +4351,14 @@ import Combine
                 buildPartial = ""
             }
             projects[i].buildStatus = state.capitalized
+            if state != "completed" {
+                let detail = reason ?? (stopBuildRequested ? "Stop requested by the user." : projects[i].buildEndReason ?? unknownDevelopmentEndReason(state))
+                let safeDetail = String(redacted(detail).prefix(4000))
+                projects[i].buildEndReason = safeDetail
+                projects[i].events.append("Development ended · " + state + " · " + safeDetail)
+            } else {
+                projects[i].buildEndReason = nil
+            }
             if !lastBuildText.isEmpty { projects[i].buildSummary = redacted(lastBuildText) }
             if var items = projects[i].improvementWorkItems, items.contains(where: { $0.status == .working }) {
                 for index in items.indices where items[index].status == .working { items[index].status = .pending }
@@ -4389,7 +4438,7 @@ import Combine
                 projects[i].developmentQueueNotice = "Connection ended. Review waiting work before resuming."
                 persist()
             }
-            finishPlan("disconnected"); clearPlannerSession(); finishBuild("disconnected")
+            finishPlan("disconnected"); clearPlannerSession(); finishBuild("disconnected", reason: event["reason"] as? String ?? "The Codex connection closed without a termination reason.")
             if let reason = event["reason"] as? String, !reason.isEmpty { error = redacted(reason) }
             if imageGenerating { Task { await finishImage("disconnected") } }
             relay.stop(); return
@@ -4509,6 +4558,11 @@ import Combine
         let isBuild = building && TurnRouting.accepts(params, thread: buildThread, turn: buildTurn, previous: previousBuildTurn, submitting: submittingBuildTurn)
         if isPlan { planWatch.record() }
         if isBuild { buildWatch.record() }
+        if isBuild, method == "error", params["willRetry"] as? Bool != true,
+           let i = index, let reason = developmentTerminalReason(params) {
+            projects[i].buildEndReason = reason
+            persist()
+        }
         if method == "turn/started", let turn = params["turn"] as? JSON {
             if isPlan { planTurn = turn["id"] as? String }
             if isBuild, let id = turn["id"] as? String, buildTurn == nil || buildTurn == id { buildTurn = id; if let i = index { projects[i].confirmBuildTurn(id); persist() }; resumeRoutineTime() }
@@ -4603,6 +4657,7 @@ import Combine
                 finishPlan(state)
             }
             if isBuild, let id = turn["id"] as? String {
+                if let i = index, let reason = developmentTerminalReason(turn) { projects[i].buildEndReason = reason }
                 recoverDevelopmentTurnItems(turn, id: id)
                 if submittingBuildTurn {
                     if buildTurn == nil, let i = index {

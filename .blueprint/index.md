@@ -12,8 +12,10 @@ Read this map first. Consult only the sections needed for the current authorized
 | Approved future development tasks and retry attachments | [Development task queue](task-queue.md), [primary-task retry attachments](task-queue.md#primary-task-retry-attachments) |
 | Reviewed local app build, source snapshot publication and installation | [Build & Install](build-and-install.md) |
 | Agent-suggested next steps | [Recommendations](next-steps.md) |
-| Implementation, current state and unresolved work | [Current state](state.md), [live Build header comparison](evidence/2026-12-29-build-header-observation/README.md), [matched native latency](evidence/2026-12-28-interaction-latency/README.md), [active scrolling profile](evidence/2026-12-28-scroll-layout/README.md), [composer redraw measurements](evidence/2026-12-28-composer-redraws/README.md) |
+| Repository-wide audit and prioritised development backlog | [Product and engineering audit, 30 December 2026](product-audit-2026-12-30.md) |
+| Implementation, current state and unresolved work | [Current state](state.md), [Build reentry trace](evidence/2026-12-30-build-reentry-trace/README.md), [live Build header comparison](evidence/2026-12-29-build-header-observation/README.md), [matched native latency](evidence/2026-12-28-interaction-latency/README.md), [active scrolling profile](evidence/2026-12-28-scroll-layout/README.md), [composer redraw measurements](evidence/2026-12-28-composer-redraws/README.md) |
 | Build diagnostic disclosures during rollover | [Retention verification](state.md#build-diagnostic-disclosures-through-retention) |
+| Build activity layout and scroll catch-up | [Bounded activity layout](state.md#bounded-build-activity-layout-30-december-2026), [live catch-up](state.md#live-build-catch-up-after-scrolling-30-december-2026) |
 | Token usage and optimization | [Token efficiency](token-efficiency.md) |
 | Runtime setup, testing and historical evidence | [Getting started](../docs/getting-started.md), [integration evidence](../docs/integration.md) |
 
