@@ -835,3 +835,32 @@ Approved scoped tasks now retain their exact scope and routine approval across e
 The focused model, Workspace queue, recommendation, Build & Install, proposal and delivery suites passed. Fixtures exercised workbook changes during recommendation planning and writer startup, the latest revision in a submitted general build, scoped-task priority and persisted legacy review migration, and exact attachment reapproval. Native verification observed the original stall; the revised installed workflow has not yet been exercised.
 
 The signed local candidate is version 0.5.7 build 12, built at 12:11:09 UTC with source fingerprint `92e6eb314967f020a1f0c9477fa432e36490fee199bbd9c16fa8269ed7c61a8b`. Strict deep signature verification passed. Installation remains subject to the local update review.
+
+
+## Verification command evidence
+
+[Audit item AUD-04](product-audit-2026-12-30.md#aud-04--improve-accuracy-of-recognized-verification-evidence) is implemented in the shared command classifier, Build activity and routine evidence. Supported shell wrappers and setup are parsed as recorded text. A zero exit counts only when the supported shell structure attributes it to the check. Legacy activity can identify checks but lacks the exit status needed to confirm them.
+
+The model and inspector suites passed. The inspector fixtures cover all six audit examples, shell quoting and comments, informational flags, ambiguous command chains and missing or nonzero status. The focused Workspace recovery suite passed with four recognized commands, one confirmed check and one recorded failure after replaying the same history twice. These checks exercised saved records and a mock runtime. Live application interaction was outside this verification.
+
+The signed local candidate was published as Blueprint 0.5.7 build 13. Strict recursive signature verification passed.
+
+## Build reading geometry and routine setup
+
+The Build feed collects per-row geometry when scrolling, reading earlier activity or restoring a search position. Following the latest activity at rest skips those probes while retaining the viewport geometry used for bottom anchoring.
+
+The empty routines editor offers named actions to add the default, start a blank draft, import a prompt or generate a team prompt. The populated editor retains its split list and detail layout. The default opens Execution policy and a blank draft opens Instructions.
+
+The inspector, Workspace activity and view suites passed. The signed candidate at `dist/Blueprint.app` is version 0.5.7 build 13, built at 13:13:39 UTC with source fingerprint `606ef1bd5b46b6b71fa1df623d24b6f865b9b4bce574bf720905662d30e7c7b4`. Strict recursive signature verification passed.
+
+### Automatic general-build routine progression, December 30
+
+Native Computer Use inspected the completed general specification turns at 12:54 and 12:59. Both produced signed candidates and passed local checks, yet their delivery result was incomplete because specification requirements and native verification remained. The primary delivery gate discarded all authorized routine passes and paused further queued work. The earlier specification-revision queue fix had separately allowed scoped tasks to drain.
+
+A general specification build with confirmed successful activity and an explicit incomplete result now starts its previously approved automatic routines. The incomplete primary report and its evidence remain intact. A confirmed completed routine sequence releases the next queued task. Scoped incomplete delivery, general builds without successful activity or approved routines, blocked/unconfirmed outcomes, runtime failures, and Stop retain their review boundaries. The Build header distinguishes an ended routine sequence with remaining specification work.
+
+The manually started Continuous product improvement routine was stopped by the user after 4m 58s active of its one-hour minimum. Retained activity showed failed disposable fixture compilation/startup, a Computer Use timeout, an invalid fixture app identifier and a missing native measurement file. Subsequent Computer Use interactions completed. No automatic interruption was recorded for that run. Routine prompts now require fixture readiness before measurements and an evidence-based retry before recording the blocker and continuing independent work. This is agent guidance; live native tool availability still depends on the host.
+
+Focused model, Workspace delivery, queue, recovery and Build & Install suites passed. The delivery fixture exercises incomplete general builds with observed work, routine completion, retained incomplete report, history reconciliation, queued general builds, and pauses on no work, blocked/unconfirmed delivery or incomplete scoped work. Recovery fixtures retain the bounded Computer Use retry and confirmed-terminal single-writer checks. Live behavior of the revised scheduler has not yet been exercised.
+
+The signed local candidate, version 0.5.7 build 13, was built at 13:22:39 UTC with source fingerprint `a0255e6b949e85c9ce8e48b5cb967ed9d7bbe5cb805165f77f5e90ee8bbb0c55`. Strict deep signature verification passed. It is available for local update review.

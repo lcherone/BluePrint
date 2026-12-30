@@ -2298,7 +2298,12 @@ import Combine
     /// Describe the approved scope using the workbook observed for this writer submission.
     private func primaryDevelopmentPrompt(handoff: String, brief: String?, passes: [ImprovementPass]) -> String {
         var prompt = handoff + "\n\nThe user has explicitly approved execution of this development task. Carry out the requested implementation or investigation and appropriate verification in this turn; do not return a planning proposal instead of doing the authorized work."
-        if !passes.isEmpty { prompt += "\nBatch related implementation changes, then exercise affected workflows and run focused checks. Compare representative screenshots for material visual changes where supported. Subsequent configured improvement passes will assess and fix remaining issues." }
+        if !passes.isEmpty {
+            prompt += "\nBatch related implementation changes, then exercise affected workflows and run focused checks. Compare representative screenshots for material visual changes where supported. Subsequent configured improvement passes will assess and fix remaining issues."
+            if brief == nil {
+                prompt += " For this general specification build, record any remaining requirements after a verified increment honestly as incomplete so the approved routines can continue the work."
+            }
+        }
         else if brief != nil { prompt += "\nComplete this scoped task and necessary verification, then report the result. Blueprint will not schedule automatic follow-up improvement routines for this request." }
         prompt += "\nThis is a fresh development session. Begin with a concrete inspection or implementation action within the approved scope. Continue until the requested work and appropriate verification are finished, or identify an actionable blocker."
         return prompt + "\n\n" + ImprovementWorkItem.suggestionInstruction + "\n\n" + DevelopmentTaskOutcome.reportingInstruction
@@ -3483,6 +3488,9 @@ import Combine
         routineEligibleSuggestionIDs = Set(queue.filter { $0.status != .completed }.map(\.id))
         let reuseMission = bundledMissionSupplied && (liveDevelopmentUsage?.context ?? 0) < 96_000
         var prompt = pass.instruction(scope: routineScope, reuseBundledMission: reuseMission) + "\n\n" + PlannerContext.developmentRouting(artifacts, topic: developmentBrief ?? pass.title, selected: selectedArtifact)
+        if projects[i].developmentTaskRun?.canImproveIncompleteSpecification == true {
+            prompt += "\nThe primary specification turn reported remaining work after making observed progress. Continue the outstanding specification requirements within this approved routine, using the prior report and current project state. Preserve honest delivery and verification records."
+        }
         prompt += """
 
         Maintain the persistent improvement checklist. During a turn, report newly discovered work, the task being worked on, blockers and verified completions in agent messages using one line per item: Blueprint work item: pending high | Stable short title | Specific finding and next action. Use status pending, working, blocked or completed followed by priority high, normal or low. Assess impact and urgency; prioritize high-impact actionable bugs and user priorities. Keep the exact title when updating an existing item. A completed item must include actual verification evidence. Prioritize user-requested items that fit the authorized routine scope; leave out-of-scope requests pending for later authorization. Include findings and remaining opportunities in the final report.
@@ -3490,7 +3498,7 @@ import Combine
         \(ImprovementWorkItem.context(queue, budget: 4000, perItemBudget: 950))
         """
         prompt += "\n\n" + ImprovementWorkItem.suggestionInstruction + "\nOnly the eligible checklist entries above may be picked up as queued work, and only when they fit the authorized scope. Recommendations awaiting review, dismissed items, review-only features and work already approved in the separate development queue are excluded from this routine's checklist."
-        prompt += "\nFor Computer Use, keep each interaction small and inspect the returned state before another action. If the tool session resets or a binding is missing, reinitialize the application handle once. If repeated approvals or an interaction-limit error occur, stop repeating the failed call, record the precise blocker and continue independent in-scope work."
+        prompt += "\nFor Computer Use, keep each interaction small and inspect the returned state before another action. If using a disposable native fixture, confirm it compiles, launches and presents the expected window before collecting measurements. Check the actual error before retrying a failed setup or interaction. If an evidence-based retry still fails, record the precise verification blocker and continue independent in-scope work. Do not repeatedly rebuild or relaunch the same failed fixture or check for outputs that have not been produced. If the tool session resets or a binding is missing, reinitialize the application handle once. If repeated approvals or an interaction-limit error occur, stop repeating the failed call, record the precise blocker and continue independent in-scope work."
         if let instruction = computerRecoveryInstruction {
             prompt += "\n\nRecovery from the previous confirmed ended turn: " + instruction
             computerRecoveryInstruction = nil
@@ -4340,9 +4348,13 @@ import Combine
             }
         }
         if !stopBuildRequested, let outcome, outcome != .complete, !pendingPasses.isEmpty {
-            projects[i].events.append("Automatic improvement routines paused · " + outcome.label)
-            finishBuild("paused", reason: projects[i].buildEndReason ?? (state == "completed" ? "Automatic improvement routines paused because task delivery is " + outcome.label.lowercased() + "." : unknownDevelopmentEndReason(state)))
-            return
+            if state == "completed", historyRecovered, projects[i].developmentTaskRun?.canImproveIncompleteSpecification == true {
+                projects[i].events.append("Automatic improvement routines continuing · specification work remains")
+            } else {
+                projects[i].events.append("Automatic improvement routines paused · " + outcome.label)
+                finishBuild("paused", reason: projects[i].buildEndReason ?? (state == "completed" ? "Automatic improvement routines paused because task delivery is " + outcome.label.lowercased() + "." : unknownDevelopmentEndReason(state)))
+                return
+            }
         }
         if !historyRecovered, state == "completed", !stopBuildRequested, !pendingPasses.isEmpty || routineTiming != nil {
             // The terminal state is confirmed, but another pass would overwrite the latest
@@ -4409,10 +4421,12 @@ import Combine
                 let projectID = projects[i].id
                 Task.detached(priority: .utility) { TemporaryStorage.cleanCompletedRun(project: projectID, run: run) }
             }
+            let queueMayAdvance = deliveryConfirmed || (routineLastPassConfirmed &&
+                projects[i].developmentTaskRun?.canImproveIncompleteSpecification == true)
             if !hasWaitingDevelopmentTasks {
                 projects[i].developmentQueuePaused = nil
                 projects[i].developmentQueueNotice = nil
-            } else if state != "completed" || !deliveryConfirmed {
+            } else if state != "completed" || !queueMayAdvance {
                 projects[i].developmentQueuePaused = true
                 projects[i].developmentQueueNotice = "Review the previous development outcome before resuming."
             } else if projects[i].developmentQueueNotice == "Running one task. Later tasks remain paused until you resume." {

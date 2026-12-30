@@ -1533,69 +1533,11 @@ struct ImprovementRoutinesView: View {
             }
             Text("Configure reusable improvement prompts and choose when they run.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HSplitView {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text(routines == (ws.project?.routines ?? []) ? "Saved routines" : "Routine drafts").font(.headline)
-                        Spacer()
-                        Text("\(routines.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    }.padding(.horizontal, 8)
-                    List(selection: $selection) {
-                        ForEach(routines) { routine in
-                            routineListRow(routine).tag(routine.id)
-                        }
-                    }
-                    HStack(spacing: 8) {
-                        Button { let routine = ImprovementRoutine(name: "New routine", prompt: "", automatic: false, passes: 1); routines.append(routine); selection = routine.id; routineSection = "Instructions" } label: { Image(systemName: "plus") }.help("Add routine").accessibilityLabel("Add routine")
-                        Button {
-                            if let selection {
-                                routines.removeAll { $0.id == selection }
-                                customDurationText.removeValue(forKey: selection)
-                                self.selection = routines.first?.id
-                            }
-                        } label: { Image(systemName: "minus") }.help("Remove routine").accessibilityLabel("Remove routine").disabled(selection == nil)
-                        Button(importingPrompt ? "Importing…" : "Import…") { importFailure = nil; importPrompt = true }
-                            .help("Import a Markdown or text prompt").disabled(importingPrompt)
-                        Spacer()
-                        if !routines.contains(where: { $0.id == ImprovementRoutine.standard.id }) {
-                            Button("Add default") {
-                                let standard = ImprovementRoutine.standard
-                                guard !routines.contains(where: { $0.id == standard.id }) else { return }
-                                routines.append(standard); selection = standard.id
-                            }.help("Add the bundled product improvement routine")
-                        }
-                    }.buttonStyle(.borderless).padding(.horizontal, 6)
-                    if let importFailure {
-                        Label(importFailure, systemImage: "exclamationmark.triangle")
-                            .font(.caption).foregroundStyle(BlueprintForm.warning).fixedSize(horizontal: false, vertical: true)
-                    }
-                }.frame(minWidth: 200, idealWidth: 220)
-                if let index = routines.firstIndex(where: { $0.id == selection }) {
-                    VStack(alignment: .leading, spacing: 13) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Routine name").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                            TextField("Routine name", text: $routines[index].name, prompt: Text("Name your routine"))
-                                .blueprintField().accessibilityLabel("Routine name")
-                            if routines[index].name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                Text("Enter a routine name.").font(.caption).foregroundStyle(BlueprintForm.warning)
-                            }
-                        }
-                        Picker("Routine section", selection: $routineSection) {
-                            Text("Execution policy").tag("Policy")
-                            Text("Instructions").tag("Instructions")
-                        }.pickerStyle(.segmented).labelsHidden()
-                        if routineSection == "Policy" {
-                            ScrollView { routinePolicy(index: index).padding(.trailing, 3) }
-                                .scrollIndicators(.visible)
-                        } else {
-                            routineInstructions(index: index)
-                        }
-                    }.padding(.leading, 12).padding(.trailing, 4).padding(.vertical, 3).frame(minWidth: 390)
-                } else {
-                    ContentUnavailableView("Choose a routine", systemImage: "text.badge.plus", description: Text("Choose a saved routine, create a team prompt, or add the default improvement routine."))
-                        .frame(minWidth: 390)
-                }
-            }.frame(minHeight: 270)
+            if routines.isEmpty {
+                emptyRoutineEditor
+            } else {
+                populatedRoutineEditor
+            }
             Divider()
             VStack(alignment: .leading, spacing: 5) {
                 if let routine = selectedRoutine, routine.valid {
@@ -1635,7 +1577,9 @@ struct ImprovementRoutinesView: View {
                         .help("Save routine settings (⌘S)")
                 }.padding(.top, 4)
             }
-        }.padding(22).frame(minWidth: 690, idealWidth: 850, minHeight: 520, idealHeight: 730)
+        }.padding(22)
+            .frame(minWidth: 690, idealWidth: routines.isEmpty ? 690 : 850,
+                   minHeight: routines.isEmpty ? nil : 520, idealHeight: routines.isEmpty ? nil : 730)
             .onAppear {
                 guard !initialized else { return }
                 initialized = true
@@ -1681,6 +1625,112 @@ struct ImprovementRoutinesView: View {
             }
     }
 
+    /// Offer creation actions directly when the project has no routine drafts.
+    private var emptyRoutineEditor: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("No routines yet").font(.headline)
+            HStack {
+                Button("Add default", action: addDefaultRoutine)
+                    .help("Add the bundled product improvement routine")
+                Button("Add blank routine", action: addBlankRoutine)
+                importRoutineButton
+            }.buttonStyle(.bordered)
+            importRoutineError
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Keep the existing list and detail layout for projects with routines.
+    private var populatedRoutineEditor: some View {
+        HSplitView {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(routines == (ws.project?.routines ?? []) ? "Saved routines" : "Routine drafts").font(.headline)
+                    Spacer()
+                    Text("\(routines.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }.padding(.horizontal, 8)
+                List(selection: $selection) {
+                    ForEach(routines) { routine in
+                        routineListRow(routine).tag(routine.id)
+                    }
+                }
+                HStack(spacing: 8) {
+                    Button(action: addBlankRoutine) { Image(systemName: "plus") }.help("Add routine").accessibilityLabel("Add routine")
+                    Button {
+                        if let selection {
+                            routines.removeAll { $0.id == selection }
+                            customDurationText.removeValue(forKey: selection)
+                            self.selection = routines.first?.id
+                        }
+                    } label: { Image(systemName: "minus") }.help("Remove routine").accessibilityLabel("Remove routine").disabled(selection == nil)
+                    importRoutineButton
+                    Spacer()
+                    if !routines.contains(where: { $0.id == ImprovementRoutine.standard.id }) {
+                        Button("Add default", action: addDefaultRoutine).help("Add the bundled product improvement routine")
+                    }
+                }.buttonStyle(.borderless).padding(.horizontal, 6)
+                importRoutineError
+            }.frame(minWidth: 200, idealWidth: 220)
+            if let index = routines.firstIndex(where: { $0.id == selection }) {
+                VStack(alignment: .leading, spacing: 13) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Routine name").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        TextField("Routine name", text: $routines[index].name, prompt: Text("Name your routine"))
+                            .blueprintField().accessibilityLabel("Routine name")
+                        if routines[index].name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("Enter a routine name.").font(.caption).foregroundStyle(BlueprintForm.warning)
+                        }
+                    }
+                    Picker("Routine section", selection: $routineSection) {
+                        Text("Execution policy").tag("Policy")
+                        Text("Instructions").tag("Instructions")
+                    }.pickerStyle(.segmented).labelsHidden()
+                    if routineSection == "Policy" {
+                        ScrollView { routinePolicy(index: index).padding(.trailing, 3) }
+                            .scrollIndicators(.visible)
+                    } else {
+                        routineInstructions(index: index)
+                    }
+                }.padding(.leading, 12).padding(.trailing, 4).padding(.vertical, 3).frame(minWidth: 390)
+            } else {
+                ContentUnavailableView("Choose a routine", systemImage: "text.badge.plus", description: Text("Choose a saved routine, create a team prompt, or add the default improvement routine."))
+                    .frame(minWidth: 390)
+            }
+        }.frame(minHeight: 270)
+    }
+
+    /// Create a blank draft and open its instructions for editing.
+    private func addBlankRoutine() {
+        let routine = ImprovementRoutine(name: "New routine", prompt: "", automatic: false, passes: 1)
+        routines.append(routine)
+        selection = routine.id
+        routineSection = "Instructions"
+    }
+
+    /// Add the bundled policy once and show its execution settings.
+    private func addDefaultRoutine() {
+        let standard = ImprovementRoutine.standard
+        guard !routines.contains(where: { $0.id == standard.id }) else { return }
+        routines.append(standard)
+        selection = standard.id
+        routineSection = "Policy"
+    }
+
+    /// Open the same prompt importer from either editor layout.
+    private var importRoutineButton: some View {
+        Button(importingPrompt ? "Importing…" : "Import…") {
+            importFailure = nil
+            importPrompt = true
+        }.help("Import a Markdown or text prompt").disabled(importingPrompt)
+    }
+
+    /// Display importer failures alongside the routine creation actions.
+    @ViewBuilder private var importRoutineError: some View {
+        if let importFailure {
+            Label(importFailure, systemImage: "exclamationmark.triangle")
+                .font(.caption).foregroundStyle(BlueprintForm.warning).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     /// Keep run mode and time controls visible in a dedicated scrolling policy section.
     private func routinePolicy(index: Int) -> some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1690,7 +1740,7 @@ struct ImprovementRoutinesView: View {
                     Label("Manual", systemImage: "hand.tap").tag(false)
                     Label("After a build", systemImage: "arrow.clockwise").tag(true)
                 }.pickerStyle(.segmented).labelsHidden().accessibilityLabel("Execution mode")
-                Text(routines[index].automatic ? "Runs after a successful build, in addition to manual runs." : "Runs only when you explicitly start this routine.")
+                Text(routines[index].automatic ? "Runs after a successful build or confirmed incremental specification result, in addition to manual runs." : "Runs only when you explicitly start this routine.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Divider()

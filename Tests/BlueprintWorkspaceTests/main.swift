@@ -1661,8 +1661,15 @@ import Synchronization
         precondition(workspace.project?.messages.count == 2 && workspace.project?.messages.last?.id == missing?.id)
 
         let report = "Recovered the request.\nBlueprint task result: complete"
+        let expectedCommands = [
+            "/bin/zsh -lc 'cd /tmp/project && ./scripts/test.sh workspace'",
+            "./scripts/test.sh workspace || true", "python3 -I scripts/test-relay.py", "git diff --check",
+        ]
         try JSONSerialization.data(withJSONObject: ["threadId": "fixture-report-recovery", "turnId": "fixture-new-turn", "status": "completed", "items": [
-            ["type": "commandExecution", "id": "fixture-recovered-command", "command": "inspect fixture", "status": "completed", "exitCode": 0],
+            ["type": "commandExecution", "id": "fixture-recovered-command", "command": expectedCommands[0], "status": "completed", "exitCode": 0],
+            ["type": "commandExecution", "id": "fixture-masked-command", "command": expectedCommands[1], "status": "completed", "exitCode": 0],
+            ["type": "commandExecution", "id": "fixture-failed-command", "command": expectedCommands[2], "status": "completed", "exitCode": 2],
+            ["type": "commandExecution", "id": "fixture-unknown-command", "command": expectedCommands[3], "status": "completed"],
             ["type": "agentMessage", "id": "fixture-recovered-report", "text": report]
         ]]).write(to: marker, options: .atomic)
         await workspace.reconcile()
@@ -1671,6 +1678,16 @@ import Synchronization
         precondition(recovered?.id == missing?.id && recovered?.text.contains("Recovered the request.") == true)
         precondition(recovered?.text.contains("Requested scope: Recover the new request") == true)
         precondition(workspace.project?.messages.first?.text.contains("An earlier turn reported success.") == true)
+
+        await workspace.reconcile()
+        let events = workspace.project?.events ?? []
+        precondition(events.compactMap(BuildActivity.recordedCommand) == expectedCommands)
+        var evidence = BuildRunEvidence()
+        for (offset, event) in events.enumerated() {
+            evidence.record(event, offset: offset)
+        }
+        precondition(evidence.recognizedChecks == 4 && evidence.completedChecks == 1 && evidence.failedSteps == 1)
+        print("Workspace replayed verification commands once and confirmed only the attributable zero exit")
 
         try JSONSerialization.data(withJSONObject: ["threadId": "fixture-report-recovery", "turnId": "fixture-new-turn", "status": "completed"])
             .write(to: marker, options: .atomic)
@@ -1982,8 +1999,83 @@ import Synchronization
         await workspace.reconcile()
         precondition(workspace.project?.messages.last?.developmentProgress == progress)
         precondition(workspace.project?.taskOutcome == .complete)
+        try await verifyIncompleteSpecificationRoutines(workspace: workspace, directory: directory)
         try await verifyRetryAttachments(workspace: workspace, directory: directory)
         print("Workspace separated task delivery from terminal status, paused routines, preserved full retry scope and recovered outcomes")
+    }
+
+    /// Confirm that incremental general builds run approved improvements while genuine delivery failures pause.
+    @MainActor private static func verifyIncompleteSpecificationRoutines(workspace: Workspace, directory: URL) async throws {
+        let workbook = URL(fileURLWithPath: workspace.project!.root).appendingPathComponent(".blueprint")
+        try FileManager.default.createDirectory(at: workbook, withIntermediateDirectories: true)
+        let specification = workbook.appendingPathComponent("routine-progression-fixture.md")
+        try "# Improve the fixture incrementally".write(to: specification, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: specification) }
+        let refreshed = await workspace.refresh(force: true)
+        precondition(refreshed)
+        let partial = directory.appendingPathComponent("partial-specification-build")
+        let initial = activityEnd(workspace.project)
+        try "incomplete".write(to: partial, atomically: true, encoding: .utf8)
+        let accepted = await workspace.requestSpecificationBuild()
+        precondition(accepted)
+        try await until("verified incremental specification runs automatic improvements") { !workspace.busy }
+        precondition(workspace.project?.taskOutcome == .incomplete && workspace.project?.buildStatus == "Completed")
+        precondition(workspace.project?.developmentTaskRun?.observedWork == true)
+        precondition(workspace.project?.improvementSequenceStatus == "Completed")
+        precondition(workspace.project?.developmentDisplayStatus == "Routines finished · specification incomplete")
+        precondition(workspace.project?.developmentTaskRun?.turnID != workspace.project?.buildTurnID)
+        let events = activity(workspace.project, since: initial)
+        precondition(events.contains("Automatic improvement routines continuing · specification work remains"))
+        precondition(events.filter { $0.hasPrefix("Improvement started · ") }.count == 1)
+        precondition(workspace.project?.messages.contains { $0.developmentTurnID == workspace.project?.developmentTaskRun?.turnID && $0.developmentOutcome?.contains("Task incomplete") == true } == true)
+        let routinePrompt = try json(directory.appendingPathComponent("turn-started.json"))["text"] as? String ?? ""
+        precondition(routinePrompt.contains("primary specification turn reported remaining work"))
+        precondition(routinePrompt.contains("If an evidence-based retry still fails, record the precise verification blocker and continue independent in-scope work."))
+        await workspace.reconcile()
+        precondition(workspace.project?.taskOutcome == .incomplete && workspace.project?.improvementSequenceStatus == "Completed")
+
+        for (mode, expected) in [("no-work", DevelopmentTaskOutcome.incomplete), ("blocked", .blocked), ("unconfirmed", .unconfirmed)] {
+            let offset = activityEnd(workspace.project)
+            try mode.write(to: partial, atomically: true, encoding: .utf8)
+            let started = await workspace.requestSpecificationBuild()
+            precondition(started)
+            try await until("general specification pauses for \(mode)") { !workspace.busy }
+            precondition(workspace.project?.taskOutcome == expected && workspace.project?.buildStatus == "Paused")
+            precondition(!activity(workspace.project, since: offset).contains { $0.hasPrefix("Improvement started · ") })
+        }
+
+        let scopedMarker = directory.appendingPathComponent("partial-task-delivery")
+        try Data().write(to: scopedMarker)
+        let scopedOffset = activityEnd(workspace.project)
+        let scoped = await workspace.build(brief: "mock task delivery: scoped incomplete with evidence", runImprovements: true)
+        precondition(scoped)
+        try await until("incomplete scoped request still pauses routines") { !workspace.busy }
+        try FileManager.default.removeItem(at: scopedMarker)
+        precondition(workspace.project?.taskOutcome == .incomplete && workspace.project?.buildStatus == "Paused")
+        precondition(workspace.project?.developmentTaskRun?.observedWork == true)
+        precondition(!activity(workspace.project, since: scopedOffset).contains { $0.hasPrefix("Improvement started · ") })
+
+        let release = directory.appendingPathComponent("release-held-queue-build")
+        try? FileManager.default.removeItem(at: release)
+        let held = await workspace.build(brief: "mock held queue build", runImprovements: false)
+        precondition(held)
+        let first = await workspace.requestSpecificationBuild()
+        let second = await workspace.requestSpecificationBuild()
+        precondition(first && second && workspace.project?.developmentQueue?.count == 2)
+        let finalID = workspace.project?.developmentQueue?.last?.id
+        let queueOffset = activityEnd(workspace.project)
+        try "incomplete".write(to: partial, atomically: true, encoding: .utf8)
+        let complete = directory.appendingPathComponent("complete-specification-build")
+        try Data().write(to: complete)
+        defer { try? FileManager.default.removeItem(at: complete) }
+        try Data().write(to: release)
+        try await until("partial general build and routines release the next specification build", timeout: 20) {
+            !workspace.busy && !workspace.hasWaitingDevelopmentTasks
+        }
+        precondition(workspace.project?.developmentTaskRun?.queuedTaskID == finalID)
+        precondition(workspace.project?.taskOutcome == .complete && workspace.project?.developmentQueuePaused == nil)
+        precondition(activity(workspace.project, since: queueOffset).filter { $0.hasPrefix("Improvement started · ") }.count == 2)
+        print("Workspace continued approved automatic routines and queued general builds after an evidenced incomplete specification turn")
     }
 
     /// Verify retry uses approved bytes and only an explicit review can replace that approval.

@@ -76,14 +76,27 @@ if [[ -d "$destination" ]]; then
 fi
 
 # Match the executable vnode rather than a process's potentially aliased argv path.
-bundle_running() {
+require_idle_bundle() {
     local executable="$1/Contents/MacOS/Blueprint"
-    [[ -f "$executable" ]] && /usr/sbin/lsof -t -a -d txt -- "$executable" >/dev/null 2>&1
+    local diagnostics status
+    [[ -f "$executable" ]] || return 0
+    if diagnostics="$(/usr/sbin/lsof -t -a -d txt -- "$executable" 2>&1 >/dev/null)"; then
+        echo 'Blueprint is running. Wait for development to finish, quit the app, and run the installer again.' >&2
+        return 75
+    else
+        status=$?
+    fi
+    if [[ "$status" == 1 && -z "$diagnostics" ]]; then
+        return 0
+    fi
+    if [[ -n "$diagnostics" ]]; then
+        printf '%s\n' "$diagnostics" >&2
+    fi
+    echo "Cannot verify that Blueprint is idle at $executable (lsof status $status). Resolve the inspection error and retry." >&2
+    return 1
 }
-if bundle_running "$destination" || bundle_running "$source_app"; then
-    echo 'Blueprint is running. Wait for development to finish, quit the app, and run the installer again.' >&2
-    exit 75
-fi
+require_idle_bundle "$destination"
+require_idle_bundle "$source_app"
 
 if [[ -d "$destination" ]]; then mv "$destination" "$previous"; fi
 mv "$app" "$destination"

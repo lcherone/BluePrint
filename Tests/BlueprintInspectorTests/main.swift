@@ -306,6 +306,64 @@ import Network
         print("Verified stalled snapshot recovery and suppression of duplicate results")
     }
 
+    /// Replay identical command records through routine evidence and the saved Build feed.
+    private static func checkVerificationEvidence() {
+        let cases: [(String, VerificationCommandKind?, Int?, Bool)] = [
+            ("./scripts/test.sh workspace", .tests, 0, true),
+            ("/bin/zsh -lc 'cd /tmp/project && ./scripts/test.sh workspace'", .tests, 0, true),
+            ("git diff --check", .checks, 0, true),
+            ("./scripts/test.sh workspace || true", .tests, 0, false),
+            ("/bin/zsh -lc 'export TMPDIR=/tmp/fixture; ./scripts/test.sh model'", .tests, 0, true),
+            ("python3 -I scripts/test-relay.py", .tests, 0, true),
+            ("TMPDIR='/tmp/example folder' pytest # || true", .tests, 0, true),
+            ("  bash -c 'cd \"/tmp/fixture folder\" && pytest'  ", .tests, 0, true),
+            ("printf 'pytest && git diff --check'", nil, 0, false),
+            ("pytest 'value || true'", .tests, 0, true),
+            ("# pytest", nil, 0, false),
+            ("zsh -lc 'pytest --help'", nil, 0, false),
+            ("python3 -I --version scripts/test-relay.py", nil, 0, false),
+            ("node fixture.js --check", nil, 0, false),
+            ("xcodebuild -scheme test", nil, 0, false),
+            ("git diff -- --check", nil, 0, false),
+            ("pytest-helper", nil, 0, false),
+            ("pytest | cat", .tests, 0, false),
+            ("pytest; true", .tests, 0, false),
+            ("pytest && export TMPDIR=/tmp; git diff --check", .checks, 0, false),
+            ("true || pytest", .tests, 0, false),
+            ("pytest & & true", .tests, 0, false),
+            ("pytest\ntrue", .tests, 0, false),
+            ("pytest", .tests, nil, false),
+            ("pytest", .tests, 1, false),
+            ("pytest || false", .tests, 1, false),
+        ]
+        var events = ["Build requested · verification fixture"]
+        var routine = ImprovementTurnEvidence()
+        for (command, kind, exitCode, confirmed) in cases {
+            let status = exitCode.map { $0 != 0 } == true ? "failed" : "completed"
+            let raw = BuildActivity.commandActivity(command: command, status: status, exitCode: exitCode, output: "fixture")
+            precondition(VerificationCommandKind.recognize(command) == kind, command)
+            precondition(BuildActivity.verificationKind(in: raw) == kind, command)
+            precondition(BuildActivity.recordedCommand(in: raw) == command, command)
+            precondition(BuildRunEvidence.isCompletedCheck(raw) == confirmed, command)
+            var item: JSON = ["type": "commandExecution", "command": command, "status": "completed"]
+            if let exitCode { item["exitCode"] = exitCode }
+            let before = routine.verificationActions
+            routine.record(item)
+            precondition(routine.verificationActions - before == (confirmed ? 1 : 0), command)
+            events.append(raw)
+        }
+        var feed = BuildActivityFeed()
+        feed.refresh(events, excludingSummary: nil)
+        let saved = try! JSONEncoder().encode(events)
+        let restored = try! JSONDecoder().decode([String].self, from: saved)
+        feed.refresh(restored, excludingSummary: nil)
+        precondition(feed.evidence.recognizedChecks == cases.filter { $0.1 != nil }.count)
+        precondition(feed.evidence.recognizedChecks == routine.recognizedVerificationCommands)
+        precondition(feed.evidence.completedChecks == cases.filter { $0.3 }.count)
+        precondition(feed.evidence.completedChecks == routine.verificationActions)
+        print("Verified recognition and confirmed exit evidence across routine and saved Build records")
+    }
+
     /// Preserve accurate activity summaries, real failure details and bounded previews.
     private static func checkBuildActivity() {
         let command = BuildActivity("Command · failed\n/bin/zsh -lc './scripts/test.sh && ./scripts/build.sh'\nTests.swift:10: error: expected output")
@@ -329,7 +387,9 @@ import Network
         precondition(BuildActivity("Command · completed\npython3 smoke_check.py.backup").title == "Run Python")
         precondition(BuildActivity("Command · completed\npnpm run lint").title == "Run checks")
         precondition(BuildActivity("Command · completed\nyarn build").title == "Build application")
-        precondition(BuildRunEvidence.isCompletedCheck("Command · completed\nyarn build"))
+        precondition(!BuildRunEvidence.isCompletedCheck("Command · completed\nyarn build"))
+        precondition(BuildRunEvidence.isCompletedCheck(BuildActivity.commandActivity(
+            command: "yarn build", status: "completed", exitCode: 0, output: "")))
         precondition(BuildActivity("Command · completed\n\npytest appeared in output").title == "Command")
         precondition(!BuildRunEvidence.isCompletedCheck("Command · completed\n\npytest appeared in output"))
         precondition(BuildRunEvidence.isCompletedCommand("Command · completed\nprintf B > job-b.txt && cmp job-a.txt job-b.txt"))
@@ -343,6 +403,7 @@ import Network
         let tool = BuildActivity("image_tool · capture · failed\nError: image unavailable")
         precondition(tool.result == "failed" && tool.failureDetail == "Error: image unavailable")
         checkToolFailures()
+        checkVerificationEvidence()
         let write = BuildActivity("Command · completed\n/bin/zsh -lc 'cat > index.html <<EOF'\n")
         precondition(write.title == "Write file content")
         let html = BuildActivity("Command · completed\ntidy -errors -quiet index.html && node --check fixture.js\n")
@@ -431,7 +492,7 @@ import Network
         precondition(feed.currentGroups.first?.entries.first?.element == "Improvement run requested · fixture")
         precondition(!feed.earlierGroups.isEmpty && feed.evidence.failedSteps == 1 && feed.evidence.routineOnly)
         history += ["File changes · completed\n2 files · App.swift, Model.swift", "File changes · failed\nApp.swift",
-                    "Command · completed\n./scripts/test.sh", "Command · completed\nls", "Automatic improvement routines skipped for this request"]
+                    BuildActivity.commandActivity(command: "./scripts/test.sh", status: "completed", exitCode: 0, output: ""), "Command · completed\nls", "Automatic improvement routines skipped for this request"]
         feed.refresh(history, excludingSummary: "Final summary")
         precondition(feed.currentRunGroupIndex == newRun && feed.currentRunStartOffset == 9 && feed.evidence.changeRecords == 1)
         precondition(feed.evidence.completedChecks == 1 && feed.evidence.failedSteps == 2)
@@ -536,7 +597,7 @@ import Network
         precondition(!trimmedFeed.hasRunBoundary && trimmedFeed.evidence.completedCommands == 3)
         // Rolling retention must preserve offset-sensitive evidence, including repeated identical records.
         var rolling = ["Build requested · revision rolling", "File changes · completed\nApp.swift",
-                       "Command · completed\n./scripts/test.sh", "Command · failed\n./scripts/test.sh"]
+                       BuildActivity.commandActivity(command: "./scripts/test.sh", status: "completed", exitCode: 0, output: ""), "Command · failed\n./scripts/test.sh"]
         var rollingFeed = BuildActivityFeed()
         rollingFeed.refresh(rolling, excludingSummary: nil)
         for index in 0..<120 {

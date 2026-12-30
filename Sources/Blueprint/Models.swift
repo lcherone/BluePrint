@@ -993,6 +993,11 @@ struct DevelopmentTaskRun: Codable {
         turnID != nil && outcome != nil && outcome != .blocked && observedWork != true
     }
 
+    /// A broad specification can continue through approved routines after a confirmed incremental result.
+    var canImproveIncompleteSpecification: Bool {
+        brief == nil && includeRoutines && turnID != nil && outcome == .incomplete && observedWork == true
+    }
+
     /// Keep unsupported completion declarations reviewable, even if the server finished successfully.
     var deliveryOutcome: DevelopmentTaskOutcome? {
         if outcome == .complete, observedWork != true { return .unconfirmed }
@@ -1215,6 +1220,9 @@ struct Project: Codable, Identifiable {
     /// Display delivery separately from the saved server/sequence lifecycle state.
     var developmentDisplayStatus: String {
         if buildStatus == "Completed" {
+            if developmentTaskRun?.canImproveIncompleteSpecification == true, improvementSequenceStatus == "Completed" {
+                return "Routines finished · specification incomplete"
+            }
             if buildActivityWarning == true, taskOutcome == nil || taskOutcome == .complete {
                 return Self.activityWarningStatus
             }
@@ -1586,8 +1594,8 @@ enum VerificationCommandKind {
         var started = false
         var literal = true
         var assignment = false
-        var adjacentOperator: Character?
-        var quote: Character?
+        var adjacentOperator: Unicode.Scalar?
+        var quote: Unicode.Scalar?
         var escaped = false
         var comment = false
         func finishWord() {
@@ -1598,7 +1606,7 @@ enum VerificationCommandKind {
             literal = true
             assignment = false
         }
-        for character in command {
+        for character in command.unicodeScalars {
             let previousOperator = adjacentOperator
             adjacentOperator = nil
             if comment {
@@ -1606,18 +1614,18 @@ enum VerificationCommandKind {
                 comment = false
             }
             if escaped {
-                guard !character.isNewline else { return nil }
-                word.append(character)
+                guard character != "\n", character != "\r" else { return nil }
+                if quote == "\"", !"$`\"\\".unicodeScalars.contains(character) { word.append("\\") }
+                word.unicodeScalars.append(character)
                 escaped = false
             } else if character == "\\" && quote != "'" {
-                if quote == "\"" { return nil }
                 started = true
                 literal = false
                 escaped = true
             } else if let delimiter = quote {
                 if character == delimiter { quote = nil }
                 else if delimiter == "\"" && (character == "$" || character == "`") { return nil }
-                else { word.append(character) }
+                else { word.unicodeScalars.append(character) }
             } else if character == "'" || character == "\"" {
                 started = true
                 literal = false
@@ -1637,13 +1645,13 @@ enum VerificationCommandKind {
                     adjacentOperator = character
                 }
             } else {
-                guard !character.isWhitespace, (character.asciiValue ?? 32) >= 32,
-                      !"$`<>(){}*?[]!~".contains(character) else { return nil }
+                guard character.value >= 32, character.value != 127,
+                      !"$`<>(){}*?[]!~".unicodeScalars.contains(character) else { return nil }
                 if character == "=", literal, !word.contains("=") {
                     assignment = isAssignment(word + "=")
                 }
                 started = true
-                word.append(character)
+                word.unicodeScalars.append(character)
             }
         }
         guard quote == nil, !escaped else { return nil }
@@ -1733,8 +1741,11 @@ enum VerificationCommandKind {
     /// Match supported verification tools and their action arguments.
     private static func classifyExecutable(_ executable: String, arguments: [String]) -> Self? {
         let subcommand = arguments.first ?? ""
-        if arguments.contains(where: { ["--help", "--version", "-h", "-V"].contains($0) }) ||
-            (executable == "tidy" && arguments.contains("-v")) || (executable == "xcodebuild" && arguments.contains("-version")) { return nil }
+        if arguments.contains(where: { ["--help", "--version", "-help", "-h", "-V"].contains($0) }) ||
+            (executable == "tidy" && arguments.contains("-v")) ||
+            (executable == "xcodebuild" && arguments.contains(where: {
+                ["-version", "-list", "-showsdks", "-showBuildSettings", "-showdestinations", "-dry-run", "-n"].contains($0)
+            })) { return nil }
         switch executable {
         case "test.sh": return .tests
         case "pytest": return .tests
@@ -1750,15 +1761,26 @@ enum VerificationCommandKind {
             if ["check", "lint"].contains(action) { return .checks }
         case "swiftc" where arguments.contains("-typecheck"): return .compilation
         case "xcodebuild":
-            if arguments.contains("test") { return .tests }
-            if arguments.contains("analyze") { return .checks }
-            if arguments.contains("build") { return .build }
+            var remaining = arguments[...]
+            let optionsWithValue = ["-project", "-workspace", "-scheme", "-target", "-configuration", "-sdk",
+                                    "-destination", "-derivedDataPath", "-resultBundlePath", "-arch"]
+            while let option = remaining.first {
+                if optionsWithValue.contains(option), remaining.count >= 2 { remaining = remaining.dropFirst(2) }
+                else if option == "-quiet" { remaining = remaining.dropFirst() }
+                else { break }
+            }
+            switch remaining.first {
+            case "test": return .tests
+            case "analyze": return .checks
+            case "build": return .build
+            default: break
+            }
         case "codesign" where arguments.prefix(while: { $0.hasPrefix("-") && $0 != "--" }).contains("--verify"): return .signature
         case "node" where ["--check", "-c"].contains(subcommand): return .scriptSyntax
         case "tidy": return .html
         case "git" where subcommand == "diff":
             let options = arguments.dropFirst().prefix { $0 != "--" }
-            if options.contains("--check"), options.allSatisfy({ ["--check", "--cached", "--staged"].contains($0) }) {
+            if options.contains("--check"), options.allSatisfy({ !$0.hasPrefix("-") || ["--check", "--cached", "--staged"].contains($0) }) {
                 return .checks
             }
         case "python", "python3":
@@ -1784,6 +1806,7 @@ struct ImprovementTurnEvidence {
     private(set) var generatedImages = 0
     private(set) var successfulActions = 0
     private(set) var verificationActions = 0
+    private(set) var recognizedVerificationCommands = 0
 
     /// Retain evidence from a unique completed server item, discounting failed or empty actions.
     mutating func record(_ item: JSON) {
@@ -1802,6 +1825,10 @@ struct ImprovementTurnEvidence {
             // A completed item's explicit success flag remains useful in older records without status.
             if (status == nil || status == "completed"), AccountAccess.reportedBoolean(item["success"]) == true { successfulActions += 1 }
             return
+        }
+        if type == "commandExecution", let command = item["command"] as? String,
+           VerificationCommandKind.recognize(command) != nil {
+            recognizedVerificationCommands += 1
         }
         guard item["status"] as? String == "completed" else { return }
         switch type {

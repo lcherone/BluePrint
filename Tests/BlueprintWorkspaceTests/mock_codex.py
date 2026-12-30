@@ -822,10 +822,22 @@ for line in sys.stdin:
                     event_item(thread, turn, {"type": "agentMessage", "id": f"next-explicit-report-{turn['id']}",
                         "text": "Reviewed export implementation and verification completed.\nBlueprint task result: complete"})
                     complete(thread, turn, "completed")
+                elif prompt.startswith("Implement the current Blueprint specification") and (folder / "partial-specification-build").exists():
+                    marker = folder / "partial-specification-build"
+                    result = marker.read_text().strip()
+                    marker.unlink()
+                    if result != "no-work":
+                        event_item(thread, turn, {"type": "commandExecution", "id": "fixture-specification-check-" + turn["id"],
+                            "status": "completed", "command": "swift test", "exitCode": 0})
+                    report = "A verified specification slice was delivered; further requirements remain."
+                    if result != "unconfirmed":
+                        report += "\nBlueprint task result: " + ("blocked" if result == "blocked" else "incomplete")
+                    event_item(thread, turn, {"type": "agentMessage", "id": "fixture-specification-" + turn["id"], "text": report})
+                    complete(thread, turn, "completed")
                 elif "mock task delivery" in text:
                     outcome = "complete" if (folder / "finish-task-delivery").exists() else "incomplete"
                     report = "The requested work still needs implementation and testing." if outcome == "incomplete" else "The requested fixture work and verification are complete."
-                    if outcome == "complete":
+                    if outcome == "complete" or (folder / "partial-task-delivery").exists():
                         event_item(thread, turn, {"type": "fileChange", "id": "fixture-delivery-edit-" + turn["id"],
                             "status": "completed", "changes": [{"path": "fixture.txt", "kind": {"type": "update"}, "diff": "Synthetic fixture"}]})
                         event_item(thread, turn, {"type": "commandExecution", "id": "fixture-delivery-check-" + turn["id"],

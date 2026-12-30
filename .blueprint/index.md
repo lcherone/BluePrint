@@ -14,6 +14,7 @@ Read this map first. Consult only the sections needed for the current authorized
 | Agent-suggested next steps | [Recommendations](next-steps.md) |
 | Repository-wide audit and prioritised development backlog | [Product and engineering audit, 30 December 2026](product-audit-2026-12-30.md) |
 | Implementation, current state and unresolved work | [Current state](state.md), [Build reentry trace](evidence/2026-12-30-build-reentry-trace/README.md), [live Build header comparison](evidence/2026-12-29-build-header-observation/README.md), [matched native latency](evidence/2026-12-28-interaction-latency/README.md), [active scrolling profile](evidence/2026-12-28-scroll-layout/README.md), [composer redraw measurements](evidence/2026-12-28-composer-redraws/README.md) |
+| Verification command recognition and successful checks | [Current verification](state.md#verification-command-evidence) |
 | Saved delivery warnings | [Current verification](state.md#saved-delivery-warnings-30-december-2026) |
 | Workbook navigation and retention regression | [Current verification](state.md#workbook-links-and-activity-retention-30-december-2026) |
 | Build diagnostic disclosures during rollover | [Retention verification](state.md#build-diagnostic-disclosures-through-retention) |

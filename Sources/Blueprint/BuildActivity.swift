@@ -350,7 +350,7 @@ struct BuildActivity: Sendable {
     /// Frame the command separately from diagnostics so multiline commands replay exactly.
     static func commandActivity(command: String, status: String, exitCode: Int?, output: String) -> String {
         let code = exitCode.map(String.init) ?? "unknown"
-        return "Command · \(command.count) · \(code) · \(status)\n\(command)\n\(output)"
+        return "Command · \(command.utf8.count) · \(code) · \(status)\n\(command)\n\(output)"
     }
 
     /// Read current records and retain the command preview from legacy single-line records.
@@ -359,9 +359,12 @@ struct BuildActivity: Sendable {
         let header = raw[..<end].components(separatedBy: " · ")
         let body = raw[raw.index(after: end)...]
         if header.count == 4, let length = Int(header[1]), (0...6_000).contains(length) {
-            let command = body.prefix(length)
-            guard command.count == length, body[command.endIndex...].first == "\n" else { return nil }
-            return (String(command), header[3], Int(header[2]), body[command.endIndex...].dropFirst())
+            let bytes = body.utf8
+            guard let boundary = bytes.index(bytes.startIndex, offsetBy: length, limitedBy: bytes.endIndex),
+                  boundary < bytes.endIndex, bytes[boundary] == 10,
+                  let command = String(bytes: bytes[..<boundary], encoding: .utf8) else { return nil }
+            let output = body[bytes.index(after: boundary)...]
+            return (command, header[3], Int(header[2]), output)
         }
         guard header.count == 2 else { return nil }
         let command = body.prefix(while: { !$0.isNewline })
@@ -437,7 +440,7 @@ struct BuildActivity: Sendable {
             // Only a fixed classification is displayed, never the command itself. Bound the classification
             // without redacting or traversing a potentially huge shell payload on the interface thread.
             let prefix = command.prefix(1_201)
-            let title = commandTitle(commandPreview(String(prefix.prefix(1_200))))
+            let title = prefix.count <= 1_200 ? VerificationCommandKind.recognize(String(prefix))?.title : nil
             switch title {
             case "Run tests": return "Running tests"
             case "Run checks": return "Running project checks"

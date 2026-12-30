@@ -852,7 +852,7 @@ struct BuildInspector: View {
     /// Explain the next general build's opt-in duration policy, separate from the status of a previous run.
     private var automaticPlanHelp: String {
         guard automaticPlan.passes > 0 else { return "Run a configured routine manually when you need it." }
-        return "Scheduled after a successful general build. A minimum sums the configured active-time targets; timed work continues to the minimum unless interrupted or blocked by the runtime. Use Build task in chat for a single task without automatic routines."
+        return "Scheduled after a successful general build or a confirmed incremental specification result. A minimum sums the configured active-time targets; timed work continues to the minimum unless interrupted or blocked by the runtime. Use Build task in chat for a single task without automatic routines."
     }
 
     /// Label measured duration separately from the progress of the development work itself.
@@ -1000,6 +1000,7 @@ struct BuildInspector: View {
         let range = activityWindow.range(total: rows.count)
         let displayedRange = (range.lowerBound + rows.startIndex)..<(range.upperBound + rows.startIndex)
         let atLatest = range.upperBound == rows.count
+        let tracksReadingPosition = !followLatest || userScrolling || activityRestoreTarget != nil
         return ScrollViewReader { proxy in
             VStack(spacing: 0) {
                 if compactHeight { compactRunEvidence(proxy) }
@@ -1042,9 +1043,11 @@ struct BuildInspector: View {
                         ForEach(rows[displayedRange].map { PresentedActivityRow(id: feedProjection.presentationID(for: $0.id), row: $0) }) { row in
                             activityRow(row)
                                 .background {
-                                    GeometryReader { geometry in
-                                        Color.clear.preference(key: BuildActivityRowFrames.self,
-                                                               value: [row.id: geometry.frame(in: .named("buildActivityContent"))])
+                                    if tracksReadingPosition {
+                                        GeometryReader { geometry in
+                                            Color.clear.preference(key: BuildActivityRowFrames.self,
+                                                                   value: [row.id: geometry.frame(in: .named("buildActivityContent"))])
+                                        }
                                     }
                                 }
                                 .id(row.id)
@@ -1258,7 +1261,7 @@ struct BuildInspector: View {
                         .accessibilityLabel(showEarlierActivity ? "Hide earlier runs" : "Show earlier runs")
                 }
             }
-            if evidence.completedChecks > 0 {
+            if evidence.recognizedChecks > 0 {
                 recognizedChecks(evidence, proxy: proxy)
             }
         }.padding(.horizontal, 14).padding(.top, 8).font(.caption)
@@ -1267,8 +1270,8 @@ struct BuildInspector: View {
 
     /// Identify explicit verification commands within the recorded command activity.
     private func recognizedChecks(_ evidence: BuildRunEvidence, proxy: ScrollViewProxy) -> some View {
-        evidenceAction("Recognized verification commands", count: evidence.completedChecks, offset: evidence.lastCheckOffset, proxy: proxy) {
-            Label("\(evidence.completedChecks) recognized \(evidence.completedChecks == 1 ? "check" : "checks")", systemImage: "checkmark.circle")
+        evidenceAction("Confirmed verification commands", count: evidence.completedChecks, offset: evidence.lastCheckOffset, proxy: proxy) {
+            Label("\(evidence.completedChecks) of \(evidence.recognizedChecks) checks confirmed", systemImage: "checkmark.circle")
                 .font(.caption)
                 .foregroundStyle(evidence.completedChecks > 0 ? BlueprintForm.focus : BlueprintForm.secondaryText)
         }
@@ -1296,7 +1299,7 @@ struct BuildInspector: View {
     private var evidenceReportText: String {
         let evidence = feedProjection.evidence
         let skipped = evidence.skippedAutomaticRoutines ? " Automatic routines skipped for this request." : ""
-        return "\(evidenceScopeTitle): \(evidence.changeRecords) completed file-change events, \(evidence.namedPaths.count) named paths, \(evidence.completedCommands) completed command records including \(evidence.completedChecks) recognized checks, \(evidence.failedSteps) failure records. Counts describe available tool records; file changes made through commands may lack separate change records.\(skipped)"
+        return "\(evidenceScopeTitle): \(evidence.changeRecords) completed file-change events, \(evidence.namedPaths.count) named paths, \(evidence.completedCommands) completed command records, \(evidence.recognizedChecks) recognized checks with \(evidence.completedChecks) confirmed successful, \(evidence.failedSteps) failure records. Counts describe available tool records; file changes made through commands may lack separate change records.\(skipped)"
     }
 
     /// Keep earlier evidence clearly labeled until a new run adds its own boundary.
