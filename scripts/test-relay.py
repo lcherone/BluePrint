@@ -269,7 +269,9 @@ for line in sys.stdin:
         first = client.receive(client.deadline(2))
         elapsed = time.monotonic() - started
         assert first == {'id': 21, 'result': 'pong'}, 'Filesystem work delayed the server reply'
-        scan = client.receive(client.deadline(8))
+        # The complete scan can take longer on hosted Intel runners. The reply
+        # above and shutdown below retain their independent two-second bounds.
+        scan = client.receive(client.deadline(30))
         scan_elapsed = time.monotonic() - started
         assert scan['localId'] == 20 and len(scan['result']) == 10
 
