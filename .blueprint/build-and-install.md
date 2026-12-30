@@ -26,3 +26,7 @@ Other local macOS app projects can declare one existing build-only workflow in `
 ```
 
 The script must already be executable and produce a fresh app bundle for the declared identifier inside the project. It must leave installation and application lifecycle to the helper. The absolute install path must be outside the project in an existing directory and must be absent or occupied by the declared app. Blueprint verifies bundle identity, native architecture and signature, then stages and verifies the copy beside the destination. It requests a graceful quit only for the identified installed copy and stops if that copy remains active. It publishes the staged bundle atomically and reports the installed version, build and path. A failed build or pre-install verification leaves the installed copy and its running instances untouched.
+
+## GitHub distribution
+
+Version tags of the form `vMAJOR.MINOR.PATCH` trigger the GitHub release workflow. Ordinary commits to the default branch do not build releases. The workflow runs the full regression checks and native builds on Apple silicon and Intel macOS runners, packages the verified ad-hoc signed applications into drag-to-Applications disk images and publishes both downloads with checksums after both builds succeed. The tag must match the version embedded by `scripts/build.sh`. Downloaded apps may require the documented first-launch approval under macOS Privacy & Security. See [release and installation instructions](../docs/getting-started.md#publish-a-github-release).

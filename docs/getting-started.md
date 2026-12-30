@@ -1,8 +1,8 @@
 # Getting started with Blueprint
 
-Blueprint brings product planning, visual exploration, and Codex implementation into a native macOS workspace. This guide covers building the application from source, connecting your account, and running your first project.
+Blueprint brings product planning, visual exploration, and Codex implementation into a native macOS workspace. This guide covers downloading or building the application, connecting your account, and running your first project.
 
-**First session:** [Build and open](#build-and-open) → [Connect Codex](#connect-codex) → [Plan a project](#plan-a-project) → [Run your first task](#build-and-improve-the-real-project).
+**First session:** [Install Blueprint](#install-from-github) → [Connect Codex](#connect-codex) → [Plan a project](#plan-a-project) → [Run your first task](#build-and-improve-the-real-project).
 
 **When work is running:** [Manage the development queue](#manage-the-development-queue) · [Review execution and approvals](#review-execution-and-approvals) · [Sustained improvement routines](#sustained-improvement-routines).
 
@@ -11,14 +11,12 @@ Blueprint brings product planning, visual exploration, and Codex implementation 
 ## System requirements
 
 - macOS 15 or later. The application is built for the Mac's native architecture. The current integration has been verified on Apple silicon.
-- Apple development tools with Swift 6 and the macOS software development kit.
-- Rust and Cargo, installed and available either on your shell path or in `~/.cargo/bin`.
 - A compatible local Codex installation with App Server support and an eligible ChatGPT account with included usage available.
-- Python 3 for the development and integration checks, if you intend to run them.
+- To compile from source, install Apple development tools with Swift 6, Rust and Cargo, and Python 3.
 
 Visual Studio Code is optional. Blueprint can discover the Codex executable supplied by its installed extension, but it does not require the editor to run.
 
-If you are setting up the tools for the first time, follow the [official Codex command-line installation guide](https://learn.chatgpt.com/docs/codex/cli) and choose ChatGPT sign-in. Once installed, check tool availability from your terminal.
+If you are setting up the tools for the first time, follow the [official Codex command-line installation guide](https://learn.chatgpt.com/docs/codex/cli) and choose ChatGPT sign-in. If you are building from source, check tool availability from your terminal.
 
 ```sh
 swiftc --version
@@ -29,9 +27,18 @@ codex --version
 
 The Rust commands use the same standard toolchain lookup path as Blueprint's build script. If Codex is available through Visual Studio Code or another local path, you can select it in Blueprint's advanced connection settings instead.
 
+## Install from GitHub
+
+1. Open [GitHub Releases](https://github.com/lcherone/BluePrint/releases/latest) and download the disk image for your Mac. Choose `arm64` for Apple silicon (Apple M-series chips) or `x86_64` for Intel.
+2. Open the downloaded `.dmg`, drag Blueprint into Applications, then eject the disk image.
+3. Open Blueprint from Applications. The app uses an ad-hoc signature. If macOS prevents the first launch, confirm the download is from the trusted release page, then open System Settings → Privacy & Security and choose **Open Anyway** for Blueprint. See [Apple's instructions](https://support.apple.com/en-gb/102445).
+4. Install or locate Codex and [connect your ChatGPT account](#connect-codex).
+
+To update a downloaded copy, finish or stop active work, quit Blueprint and replace it with the newer release from GitHub.
+
 ## Build and open
 
-For a first installation, open the Blueprint source directory in your terminal and run the following commands.
+To build from source, open the Blueprint source directory in your terminal and run the following commands.
 
 ```sh
 ./scripts/build.sh
@@ -39,7 +46,7 @@ For a first installation, open the Blueprint source directory in your terminal a
 open /Applications/Blueprint.app
 ```
 
-The build script compiles the Rust helper and SwiftUI application for the Mac’s native architecture, assembles a fresh bundle with the current icon, skills and default improvement prompt, and verifies its local signature before publishing `dist/Blueprint.app`. A failed build leaves the previous verified bundle available. The installer verifies and copies that bundle to `/Applications/Blueprint.app`. On an update it prints the location of the previous application retained in a temporary rollback folder. Keep that path while verifying the newly installed build. Building alone does not change the installed or running application. Settings shows the actual running bundle version, build timestamp and location, which are copyable for comparison. You can open `dist/Blueprint.app` directly for a local test instead. This is a local source-build workflow; public notarization requires the appropriate signing credentials.
+The build script compiles the Rust helper and SwiftUI application for the Mac’s native architecture, assembles a fresh bundle with the current icon, skills and default improvement prompt, and verifies its local signature before publishing `dist/Blueprint.app`. A failed build leaves the previous verified bundle available. The installer verifies and copies that bundle to `/Applications/Blueprint.app`. On an update it prints the location of the previous application retained in a temporary rollback folder. Keep that path while verifying the newly installed build. Building alone does not change the installed or running application. Settings shows the actual running bundle version, build timestamp and location, which are copyable for comparison. You can open `dist/Blueprint.app` directly for a local test instead. The source-build workflow uses the same ad-hoc signing as the GitHub downloads.
 
 When updating an existing running copy, finish or stop its active work, save your changes and quit Blueprint normally before running the installer and reopening the application. The installer refuses to replace a running local bundle, including an app opened directly from `dist/Blueprint.app`. Normal quit checks that private project metadata and planner instructions are saved before closing the application's owned Codex sessions. If an artifact or generated image is still saving, Blueprint cancels quit. Wait for the save to finish and try again. If a private-state save fails, it keeps the window available to recover your draft. Correct the persistence problem, use **Retry save** and try quitting again. If a final save fails after the owned connection closes, reconnect before deliberately starting new work. An unfinished improvement sequence requires an explicit new run. Waiting development tasks are restored in a paused queue, where you can review them and resume deliberately.
 
@@ -300,7 +307,20 @@ Run Python without `-O` and with `PYTHONOPTIMIZE` unset. The verification client
 
 These scripts exercise live account access and disposable-project workflows. They use included account usage. The callback check requires both the user-input and permission-request callbacks on successful turns. If the installed model does not expose or invoke those tools, the check exits unsuccessfully and callback verification remains incomplete. For focused engine verification, set `BLUEPRINT_TEST_HELPER` to the path of a compiled helper before running the smoke or callback script. See [integration findings](integration.md) for what has been tested and which features depend on experimental runtime support.
 
-The [notarization script](../scripts/notarize.sh) describes an optional distribution workflow. Run `./scripts/notarize.sh --help` for requirements. Submitting a release requires a valid Apple Developer ID Application signing certificate and an existing notarytool Keychain profile, plus authorization to upload the signed app to Apple.
+## Publish a GitHub release
+
+The [release workflow](../.github/workflows/release.yml) runs only when a version tag of the form `vMAJOR.MINOR.PATCH` is pushed to GitHub. Both native macOS builds must pass the regression suite before a release is published with their disk images and SHA-256 checksums. No Apple Developer certificate is required for this ad-hoc distribution.
+
+Set the application version and build number in `scripts/build.sh`, commit the release source, and push a matching version tag, for example:
+
+```sh
+git tag -a v0.5.7 -m "Blueprint 0.5.7"
+git push origin v0.5.7
+```
+
+The [disk image script](../scripts/package-dmg.sh) can also package a verified native `dist/Blueprint.app` locally using `./scripts/package-dmg.sh v0.5.7 dist`. It checks the tag against the bundled application version.
+
+Apple Developer signing and notarization remain available via the [optional notarization script](../scripts/notarize.sh).
 
 ## Source layout and design references
 
@@ -324,6 +344,6 @@ The [light README hero](assets/branding/readme-hero.png) and [dark README hero](
 swift docs/assets/branding/social-preview.swift
 ```
 
-The social image is suitable for a future GitHub repository setting. When a repository is available and you have permission to configure it, upload the image under Settings → Social preview. [GitHub social preview instructions](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/customizing-your-repositorys-social-media-preview). This checkout has no Git metadata or standalone license file, so no remote repository, public installer or licensing terms are asserted here.
+The social image is suitable for a future GitHub repository setting. When a repository is available and you have permission to configure it, upload the image under Settings → Social preview. [GitHub social preview instructions](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/customizing-your-repositorys-social-media-preview). The public repository is [lcherone/BluePrint](https://github.com/lcherone/BluePrint).
 
 [Return to Blueprint](../README.md)

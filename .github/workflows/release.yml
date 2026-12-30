@@ -1,0 +1,91 @@
+name: Blueprint release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blueprint-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.architecture }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            architecture: arm64
+          - runner: macos-26-intel
+            architecture: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify toolchain
+        run: |
+          test "$(uname -m)" = "${{ matrix.architecture }}"
+          xcodebuild -version
+          swiftc --version
+          rustc --version
+          cargo --version
+          python3 --version
+      - name: Run regression suite
+        run: ./scripts/test.sh
+      - name: Build application
+        run: ./scripts/build.sh
+      - name: Package disk image
+        run: ./scripts/package-dmg.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/release"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Blueprint-${{ matrix.architecture }}
+          path: ${{ runner.temp }}/release/*.dmg
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: Blueprint-*
+          path: release
+          merge-multiple: true
+      - name: Publish verified disk images
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          apple_silicon="Blueprint-$version-arm64.dmg"
+          intel="Blueprint-$version-x86_64.dmg"
+          test -s "$apple_silicon"
+          test -s "$intel"
+          sha256sum "$apple_silicon" "$intel" > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Blueprint $version" \
+            --notes "$(cat <<'NOTES'
+          ## Install on macOS 15 or later
+
+          Download the **arm64** disk image for an Apple silicon Mac, or the **x86_64** disk image for an Intel Mac. Open the disk image and drag Blueprint into Applications.
+
+          These builds use ad-hoc signing. If macOS blocks the first launch, review the download and use **System Settings → Privacy & Security → Open Anyway** if you trust it.
+
+          Blueprint uses a compatible local Codex installation and an eligible ChatGPT subscription. See the [getting started guide](https://github.com/lcherone/BluePrint/blob/main/docs/getting-started.md).
+          NOTES
+          )" \
+            "$apple_silicon#Apple silicon" "$intel#Intel Mac" SHA256SUMS.txt

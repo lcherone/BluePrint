@@ -9,7 +9,7 @@
 
 Blueprint is a native macOS workspace for shaping ideas and building software with Codex through your eligible ChatGPT subscription. Plan, compare designs and approve development tasks in one conversation, with your specifications and references alongside.
 
-**[Build and install](#get-started)** · [Workflow](#from-the-first-idea-to-a-real-project) · [Task queue](#keep-planning-while-development-runs) · [Improvement](#continuous-improvement) · [Workbook](#a-living-project-workbook) · [User guide](docs/getting-started.md)
+**[Download for macOS](https://github.com/lcherone/BluePrint/releases/latest)** · [Build and install](#get-started) · [Workflow](#from-the-first-idea-to-a-real-project) · [Task queue](#keep-planning-while-development-runs) · [Improvement](#continuous-improvement) · [Workbook](#a-living-project-workbook) · [User guide](docs/getting-started.md)
 
 ## From the first idea to a real project
 
@@ -141,11 +141,11 @@ Blueprint starts with private ideas and grows them into real local project folde
 
 ## Get started
 
-Blueprint currently builds from source for local macOS use.
+**[Download Blueprint for macOS](https://github.com/lcherone/BluePrint/releases/latest)** from GitHub Releases. Choose `arm64` for Apple silicon or `x86_64` for Intel, open the disk image and drag Blueprint into Applications.
 
-**Requirements:** macOS 15 or later, Swift 6 and Apple development tools, Rust and Cargo, a compatible local Codex installation, and an eligible ChatGPT account. The current integration has been verified on Apple silicon. Visual Studio Code is optional.
+**Requirements:** macOS 15 or later, a compatible local Codex installation, and an eligible ChatGPT account. Visual Studio Code is optional. The downloads use ad-hoc signing. If macOS blocks the first launch, review the download and choose **Open Anyway** under System Settings → Privacy & Security if you trust it. See the [installation guide](docs/getting-started.md#install-from-github).
 
-For a first installation, build and launch from the Blueprint source directory.
+To build from source, install Swift 6, Apple development tools, and Rust and Cargo, then run these commands in the source directory.
 
 ```sh
 ./scripts/build.sh
