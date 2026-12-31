@@ -510,6 +510,13 @@ struct MainView: View {
                     } label: {
                         Label(ws.building || ws.startingBuild ? "View build" : "Review build history", systemImage: "hammer")
                     }.help(ws.building || ws.startingBuild ? "Build in progress. Show build activity." : "Review the previous development session before starting another.")
+                } else if let project = ws.project, project.hasSpecificationWorkRemaining,
+                          let coverage = project.workbookCoverage,
+                          Workspace.WorkbookFollowUpBreakdown(rows: ws.workbookFollowUpRows(coverage))
+                              .prefersReview(project: project, coverage: coverage) {
+                    Button { ws.revealWorkbook() } label: {
+                        Label(Workspace.WorkbookFollowUpBreakdown.reviewTitle, systemImage: "books.vertical")
+                    }.blueprintPrimaryAction()
                 } else if !hasSpecification {
                     Button {
                         requestMode = .build

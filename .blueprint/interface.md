@@ -21,6 +21,8 @@ At a 440-point width in an isolated native inspector, both Shared paths were ful
 
 The scoped follow-up to report `01a2cd9a-36c1-7f72-a928-88ac16cecb1a` rechecked the current picker and passed `./scripts/test.sh inspector`. The picker exposes each duplicate option's path in its accessibility label and uses the exact artifact path for browsing. The separate Use design action records explicit selection. No implementation gap was confirmed. The existing build 41 candidate in `dist/Blueprint.app` passed strict recursive signature verification.
 
+The operator later observed the actual menu entries `alpha/shared/preview.html` and `beta/shared/preview.html`, opened both matching previews and confirmed Brand Board stayed selected. Audio capture was unavailable and the account holder did not hear both paths. The user deferred spoken VoiceOver for this iteration.
+
 The [managed finding's original acceptance check](test-findings.md#design-picker-gives-distinct-concepts-identical-labels) still requires an approved, audible VoiceOver session with two nested same-title designs. Hear both distinct paths, open each matching preview and confirm Brand Board stays selected. Record the result through a comparable managed Test retest before resolving the finding.
 
 ## Idea Studio

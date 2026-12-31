@@ -2,6 +2,18 @@
 
 **Status:** audit findings and authorized polish direction, 19 December 2026. Implement incrementally against the current code after rechecking each finding. This document complements [product intent](product.md), [interface requirements](interface.md), [brand identity](branding.md) and [sustained routines](improvement-duration.md). Where implementation has advanced since the audit, retain and verify the improvement instead of repeating it.
 
+## Scoped acceptance review · 31 December 2026
+
+Reviewed general-build report `01a2cd9a-36c1-7f72-a928-88ac16cecb1a` against the current picker, recommendation focus path, Build instrumentation and recorded evidence. The production source inventory matches the existing build 47 candidate. Prior inspector and native results remain applicable to the behavior they exercised.
+
+| Work package | Established evidence | Remaining acceptance |
+| --- | --- | --- |
+| 13 · Designs | The native duplicate-title menu showed distinct paths, each preview opened matching content and Brand Board stayed selected. [Design evidence](interface.md#viewing-designs-with-the-same-title). | The user deferred spoken VoiceOver this iteration. Audible identification of both paths still requires an approved session and comparable managed Test retest under the original exclusions. The existing finding stays open. |
+| 18 · Keyboard and accessibility | Build 51 passed single-stop forward and reverse traversal, native arrow focus and Space selection, and exact note, report and outer opener restoration in regular light and compact dark with macOS keyboard navigation enabled. The build 50 fixture passed keyboard save and return to Edit note. [Operator evidence](state.md#build-51-operator-acceptance-reconciliation). | With keyboard navigation off, the operator observed no Tab or Shift+Tab movement and exact focus return for the exercised note and report controls. Build 52 verified native fallback to Suggested after the report action or entire row disappeared while a nested sheet remained open. [Fallback evidence](state.md#build-52-native-fallback-acceptance). Spoken VoiceOver is user-deferred. |
+| 20 · Responsiveness | Retained matched typing, scrolling and inspector-switching samples record event-to-callback measurements. The Build reentry trace records row layout and viewport geometry. The build 47 operator separately verified mixed-run count parity across real regular and compact resizing and navigation to the failed row. | Use an approved graphical session with presentation-capable Instruments to correlate input and Build reentry with displayed frames, and collect a larger matched sample. Presented-frame correlation is blocked. The current Command Line Tools cannot locate `xctrace` and the user declined Xcode installation. |
+
+The operator's reviewed build 47 installation and relaunch closed delivery checks CA-11 and AUD-05. The comparable managed Test retest resolved all six later workflow findings, bringing the generated record to 25 resolutions with the duplicate-design spoken check still open. See the [completion audit](completion-audit-2026-12-31.md#remaining-acceptance-backlog), [build 47 workflow](state.md#reviewed-local-installation-and-build-47-workflow) and [Build reentry measurements](evidence/2026-12-30-build-reentry-trace/README.md).
+
 ## Mission
 
 Make Blueprint feel like a polished native creative workspace with a capable developer working alongside the user. A first-time user should understand how to start a conversation, review a design and deliberately start development. An experienced user should be able to read, write, review, interrupt and recover without consulting a terminal or deciphering internal events. Improve clarity, visual rhythm, readability, accessibility and confidence across the whole application.
@@ -238,6 +250,12 @@ Finish the most important outstanding work packages first. Each package has a co
 - Support keyboard and accessibility navigation through scroll views, generated preview controls, long command details, routine slider values and approval questions. Ensure temporary announcements such as copied, error, pending approval and completion are useful and not repeated every second. Do not declare compliance without actual checks.
 
 **Acceptance:** exercise the main workflow with keyboard alone and inspect the accessibility tree for the normal, compact, failure, approval and completion cases. Where available use macOS VoiceOver and Increased Contrast/Reduce Motion to validate specific behavior; record any unavailable checks. Verify selection and status without color alone.
+
+#### Recommendation row focus after a nested sheet
+
+The operator reproduced an extra forward Tab stop in a signed disposable build-49-source fixture with two suggested findings. Space opened the first note editor and Escape restored its exact Add note button. One Tab stayed on the same visible ring with no focused accessibility element, and a second Tab reached the next Add note. From the ordinary traversal baseline, one Tab moved between those buttons.
+
+The note and report links now use their AppKit buttons for keyboard activation, traversal and exact opener restoration. The additional SwiftUI focus targets and key handlers were removed. The status filter retains its SwiftUI focus target for initial focus and for the existing fallback when the opener disappears.
 
 ### 19. Responsive window and sheet layout
 

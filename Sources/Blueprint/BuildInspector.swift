@@ -610,16 +610,24 @@ struct BuildInspector: View {
 
     /// Present status and routine timing from the same completed report used by the feed.
     private func header(report: BuildCompletionReport?) -> some View {
-        VStack(alignment: .leading, spacing: compactHeight ? 5 : 9) {
+        let breakdown = project.workbookCoverage.flatMap { coverage in
+            coverage.terminal == nil ? nil : Workspace.WorkbookFollowUpBreakdown(rows: ws.workbookFollowUpRows(coverage))
+        }
+        let reviewAction = onWorkbook.flatMap { action in
+            project.workbookCoverage.flatMap { coverage in
+                !developmentActive && breakdown?.prefersReview(project: project, coverage: coverage) == true ? action : nil
+            }
+        }
+        return VStack(alignment: .leading, spacing: compactHeight ? 5 : 9) {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .center, spacing: 8) {
-                    statusHeading.fixedSize(horizontal: true, vertical: false)
+                    statusHeading(reviewingEvidence: reviewAction != nil).fixedSize(horizontal: true, vertical: false)
                     Spacer(minLength: 4)
-                    headerAction.fixedSize(horizontal: true, vertical: false)
+                    headerAction(reviewAction: reviewAction).fixedSize(horizontal: true, vertical: false)
                 }
                 VStack(alignment: .leading, spacing: 8) {
-                    statusHeading
-                    headerAction
+                    statusHeading(reviewingEvidence: reviewAction != nil)
+                    headerAction(reviewAction: reviewAction)
                 }
             }
             if developmentActive {
@@ -633,6 +641,11 @@ struct BuildInspector: View {
                         Label {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(coverage.buildShortcutLabel)
+                                if let breakdown {
+                                    Text(breakdown.label)
+                                    Text(Workspace.WorkbookFollowUpBreakdown.overlapHelp)
+                                        .foregroundStyle(BlueprintForm.secondaryText)
+                                }
                                 if let followUpSummary {
                                     Text(followUpSummary)
                                         .foregroundStyle(BlueprintForm.secondaryText)
@@ -646,7 +659,7 @@ struct BuildInspector: View {
                         Image(systemName: "chevron.right").accessibilityHidden(true)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.borderless).font(.caption)
-                    .accessibilityLabel([coverage.buildShortcutLabel, followUpSummary].compactMap { $0 }.joined(separator: ". "))
+                    .accessibilityLabel([coverage.buildShortcutLabel, breakdown?.label, breakdown.map { _ in Workspace.WorkbookFollowUpBreakdown.overlapHelp }, followUpSummary].compactMap { $0 }.joined(separator: ". "))
                     .foregroundStyle(coverage.hasOutstandingWork && coverage.terminal != nil ? BlueprintForm.accent : BlueprintForm.secondaryText)
                     .help("Review workbook coverage and outstanding requirements")
             }
@@ -723,20 +736,34 @@ struct BuildInspector: View {
     }
 
     /// Keep the authoritative state and its action prominent, allowing narrow inspectors to stack them.
-    private var statusHeading: some View {
+    /// Distinguish a review-first general build from actionable work.
+    private func statusHeading(reviewingEvidence: Bool) -> some View {
         HStack(alignment: .center, spacing: 8) {
             if developmentActive && ws.approval == nil && !stopNeedsRetry {
                 ProgressView().controlSize(.small).tint(BlueprintForm.focus).accessibilityHidden(true)
             } else {
                 Image(systemName: statusIcon.0).foregroundStyle(statusIcon.1).font(.system(size: 17)).accessibilityHidden(true)
             }
-            Text(statusTitle).font(.title3.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+            Text(reviewingEvidence ? "Evidence remaining" : statusTitle).font(.title3.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
         }
     }
 
     /// Offer only a sanctioned next action for the current state.
-    @ViewBuilder private var headerAction: some View {
+    @ViewBuilder private func headerAction(reviewAction: (() -> Void)?) -> some View {
+        if let reviewAction {
+            VStack(alignment: .trailing, spacing: 6) {
+                Button(Workspace.WorkbookFollowUpBreakdown.reviewTitle, action: reviewAction)
+                    .blueprintPrimaryAction()
+                developmentAction(reviewingEvidence: true)
+            }
+        } else {
+            developmentAction(reviewingEvidence: false)
+        }
+    }
+
+    /// Keep the existing start and recovery gates for deliberate continuation.
+    @ViewBuilder private func developmentAction(reviewingEvidence: Bool) -> some View {
         if developmentActive {
             Button { Task { await ws.interrupt(plan: false) } } label: {
                 Label(stopNeedsRetry ? "Retry Stop" : "Stop", systemImage: "stop.fill")
@@ -766,6 +793,15 @@ struct BuildInspector: View {
             Button(project.hasProgressRemaining ? "Continue task" : "Retry requested task") { Task { await ws.retryDevelopmentTask() } }
                 .blueprintPrimaryAction().disabled(!ws.canStartDevelopmentFromUI(scoped: retryIsScoped))
                 .help(ws.developmentStartBlockReason(scoped: retryIsScoped) ?? retryHelp)
+        } else if reviewingEvidence {
+            Button {
+                Task { await ws.requestSpecificationBuild() }
+            } label: {
+                Label(ws.hasWaitingDevelopmentTasks ? "Queue build" : "Run general build again",
+                      systemImage: ws.hasWaitingDevelopmentTasks ? "list.bullet" : "arrow.clockwise")
+            }.buttonStyle(.bordered).controlSize(.small).font(.caption)
+                .disabled(!ws.canRequestSpecificationBuildFromUI)
+                .help(ws.hasWaitingDevelopmentTasks ? "Approve a specification build at the end of the waiting queue." : ws.developmentStartBlockReason() ?? Workspace.WorkbookFollowUpBreakdown.manualHelp)
         } else {
             Button(specificationBuildTitle) {
                 Task { await ws.requestSpecificationBuild() }
@@ -2454,14 +2490,7 @@ struct NextStepSuggestionsView: View {
             Picker("Recommendation status", selection: $filter) {
                 ForEach(filters, id: \.self) { Text($0).tag($0) }
             }.pickerStyle(.segmented).labelsHidden()
-                .focusable(interactions: .edit)
                 .focused($reviewFocus, equals: .filter)
-                .onKeyPress(keys: [.leftArrow, .rightArrow]) { press in
-                    guard let selected = filters.firstIndex(of: filter) else { return .ignored }
-                    let next = selected + (press.key == .leftArrow ? -1 : 1)
-                    if filters.indices.contains(next) { filter = filters[next] }
-                    return .handled
-                }
                 .onChange(of: filter) { dismissedRecommendationID = nil }
             if ws.projectPersistenceError == nil,
                let dismissedItem = allItems.first(where: { $0.id == dismissedRecommendationID && $0.status == .dismissed }) {
@@ -2565,7 +2594,10 @@ struct NextStepSuggestionsView: View {
             .sheet(item: $sourceReport, onDismiss: {
                 let target = reportReturnTarget
                 reportReturnTarget = nil
-                let destination: ReviewFocus = if let target, items.contains(where: { $0.id == target }), sourceReports[target] != nil {
+                let currentReports = ImprovementWorkItem.recommendationSourceReports(
+                    for: items, in: ws.project?.messages ?? []
+                )
+                let destination: ReviewFocus = if let target, currentReports[target] != nil {
                     .report(target)
                 } else { .filter }
                 restoreReviewFocus(destination)
@@ -2681,13 +2713,6 @@ struct NextStepSuggestionsView: View {
                                          onFocusRestored: { if pendingReviewFocus == .note(item.id) { pendingReviewFocus = nil } },
                                          action: { openNote(for: item) })
                     .fixedSize()
-                    .focusable(interactions: .edit)
-                    .focused($reviewFocus, equals: .note(item.id))
-                    .onKeyPress(keys: [.space, .return]) { _ in
-                        guard !decisionsUnavailable else { return .ignored }
-                        openNote(for: item)
-                        return .handled
-                    }
             }.font(.caption2).foregroundStyle(.secondary)
                 .help("Source development turns: " + suggestion.sourceTurns.joined(separator: ", "))
             if let source {
@@ -2699,12 +2724,6 @@ struct NextStepSuggestionsView: View {
                                          onFocusRestored: { if pendingReviewFocus == .report(item.id) { pendingReviewFocus = nil } },
                                          action: { openReport(source, for: item.id) })
                     .fixedSize()
-                    .focusable(interactions: .edit)
-                    .focused($reviewFocus, equals: .report(item.id))
-                    .onKeyPress(keys: [.space, .return]) { _ in
-                        openReport(source, for: item.id)
-                        return .handled
-                    }
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 14) {
@@ -2720,8 +2739,12 @@ struct NextStepSuggestionsView: View {
 
     /// Restore the exact native row action, or return to the filter when it no longer exists.
     private func restoreReviewFocus(_ destination: ReviewFocus) {
-        if destination == .filter { reviewFocus = .filter }
-        else { pendingReviewFocus = destination }
+        if destination == .filter {
+            pendingReviewFocus = nil
+            reviewFocus = .filter
+        } else {
+            pendingReviewFocus = destination
+        }
     }
 
     /// Return focus to the originating note control when its editor closes.

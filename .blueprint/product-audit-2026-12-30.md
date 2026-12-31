@@ -12,6 +12,8 @@ The source inventory and review covered all 16 Swift files (22,438 lines), the R
 
 The [current completion audit](completion-audit-2026-12-31.md) supersedes the 30 December status table below wherever it records newer evidence. It includes source changes, the complete earlier coverage mapping, the additional implementation and verification round, and the remaining native/managed acceptance and product decisions. The original audit findings and criteria remain available for provenance.
 
+The later evidence closes the warning consistency check (AUD-03), the native routine editor checks (AUD-06), and the pane restoration check (AUD-07). The completion audit records the warning in all three surfaces, the compact and regular routine editor with keyboard navigation, and measured split restoration through pane visibility, resize and relaunch. Its delivery criterion CA-11 records rendered documentation, native screenshots and reviewed installation. The installed build 52 operator record also confirms recommendation focus fallback. See the [current acceptance backlog](completion-audit-2026-12-31.md#remaining-acceptance-backlog) for checks that still require new evidence.
+
 ## Current follow-up status (30 December 2026)
 
 The findings and acceptance criteria below retain the original audit evidence. Use this status and the linked verification records when selecting outstanding work. A reported implementation with remaining acceptance checks is still partial; keep those checks active until exercised.

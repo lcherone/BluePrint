@@ -2524,7 +2524,7 @@ struct WorkbookCoverage: Codable, Equatable {
     /// Describe the saved report in the Build shortcut, including while coverage is being collected.
     var buildShortcutLabel: String {
         if terminal == nil { return "Workbook · \(entries.count) documents" }
-        return "Workbook · Last general build · \(reportedCount)/\(entries.count) reported · \(outstandingCount) to review"
+        return "Workbook · Last general build · \(reportedCount)/\(entries.count) reported · \(outstandingCount) outstanding documents"
     }
 
     init(artifacts: [Artifact], revision: String, priorCoverage: WorkbookCoverage? = nil) {

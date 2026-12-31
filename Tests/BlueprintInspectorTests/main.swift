@@ -94,7 +94,7 @@ import Network
         }
         precondition(coverage.buildShortcutLabel == "Workbook · 25 documents")
         coverage.terminal = "completed"
-        precondition(coverage.buildShortcutLabel == "Workbook · Last general build · 25/25 reported · 13 to review")
+        precondition(coverage.buildShortcutLabel == "Workbook · Last general build · 25/25 reported · 13 outstanding documents")
     }
 
     /// Check normalized title collisions against distinct preview paths and a separate explicit selection.

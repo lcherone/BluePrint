@@ -2741,8 +2741,53 @@ struct SuspendingClock {
             return WorkbookCoverage.Entry(path: ".blueprint/fixture-\(index).md", hash: "fixture",
                                           status: index < 11 ? .remaining : .verified, criteria: criteria)
         }
+        var evidenceCoverage = shortcutCoverage
+        evidenceCoverage.entries = (0..<25).map { index in
+            let criteria = index == 0 ? (0..<20).map {
+                WorkbookCoverage.Criterion(id: "MANUAL-\($0)", status: .remaining,
+                                           evidence: "Manual check required: Operator must supply the native capture.")
+            } : nil
+            return .init(path: ".blueprint/evidence-\(index).md", hash: "fixture",
+                         status: index < 13 ? .remaining : .verified,
+                         detail: index < 10 ? "Manual check required: Operator must supply the native capture." : nil,
+                         criteria: criteria)
+        }
+        var evidenceProject = workspace.projects[statusIndex]
+        evidenceProject.developmentTaskRun = .init(brief: nil, referenceImages: [], includeRoutines: false,
+                                                   turnID: evidenceCoverage.turnID, outcome: .incomplete)
+        let evidenceOnly = Workspace.WorkbookFollowUpBreakdown(rows: workspace.workbookFollowUpRows(evidenceCoverage))
+        precondition(evidenceCoverage.reportedCount == 25 && evidenceCoverage.outstandingCount == 13 &&
+                     evidenceCoverage.outstandingCriterionCount == 20)
+        precondition(evidenceOnly.label == "Documents · 0 actionable development · 10 manual evidence · 3 review or uncertain")
+        precondition(evidenceOnly.prefersReview(project: evidenceProject, coverage: evidenceCoverage))
+
+        evidenceCoverage.entries[0].detail = "Development needed: Repair the acceptance path. Manual check required: Operator must supply the native capture."
+        let mixed = Workspace.WorkbookFollowUpBreakdown(rows: workspace.workbookFollowUpRows(evidenceCoverage))
+        precondition(mixed.development == 1 && mixed.manual == 10 && mixed.review == 3)
+        precondition(!mixed.prefersReview(project: evidenceProject, coverage: evidenceCoverage))
+        evidenceCoverage.entries[0].detail = nil
+        evidenceCoverage.entries[12].status = nil
+        let partlyReported = Workspace.WorkbookFollowUpBreakdown(rows: workspace.workbookFollowUpRows(evidenceCoverage))
+        precondition(partlyReported.review == 3 && evidenceCoverage.reportedCount == 24)
+        precondition(partlyReported.prefersReview(project: evidenceProject, coverage: evidenceCoverage))
+
+        var unreported = evidenceCoverage
+        unreported.entries = unreported.entries.map { .init(path: $0.path, hash: $0.hash) }
+        let missing = Workspace.WorkbookFollowUpBreakdown(rows: workspace.workbookFollowUpRows(unreported))
+        precondition(missing.review == 25 && missing.development == 0)
+        precondition(!missing.prefersReview(project: evidenceProject, coverage: unreported))
+        var unattributed = evidenceCoverage
+        unattributed.turnID = nil
+        precondition(!partlyReported.prefersReview(project: evidenceProject, coverage: unattributed))
+        unattributed.turnID = "older-report"
+        precondition(!partlyReported.prefersReview(project: evidenceProject, coverage: unattributed))
+        evidenceProject.developmentTaskRun = .init(brief: "Scoped fixture", referenceImages: [], includeRoutines: false,
+                                                   turnID: evidenceCoverage.turnID, outcome: .incomplete)
+        precondition(!partlyReported.prefersReview(project: evidenceProject, coverage: evidenceCoverage))
+        precondition(evidenceProject.canRetryDevelopmentTask)
+        print("Workbook review-first continuation verified for 25/25, 13 documents and 20 checks, mixed, missing and scoped outcomes")
         workspace.projects[statusIndex].workbookCoverage = shortcutCoverage
-        let shortcutLabel = "Workbook · Last general build · 25/25 reported · 13 to review"
+        let shortcutLabel = "Workbook · Last general build · 25/25 reported · 13 outstanding documents"
         precondition(shortcutCoverage.buildShortcutLabel == shortcutLabel && shortcutCoverage.outstandingCriterionCount == 20)
         precondition(workspace.workbookShortcutFollowUps(for: shortcutCoverage).isEmpty)
         let approvedHistoricalFollowUp = await workspace.queueWorkbookFollowUp(firstReview)

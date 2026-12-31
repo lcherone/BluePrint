@@ -1587,8 +1587,18 @@ private struct WorkbookOverview: View {
     @ViewBuilder private func followUpList(_ coverage: WorkbookCoverage, documents: [Artifact]) -> some View {
         let rows = ws.workbookFollowUpRows(coverage)
         if !rows.isEmpty {
+            let breakdown = Workspace.WorkbookFollowUpBreakdown(rows: rows)
             Divider()
             Text("Work to review").font(.headline)
+            if coverage.terminal != nil {
+                Text(breakdown.label).font(.callout.weight(.medium))
+                Text(Workspace.WorkbookFollowUpBreakdown.overlapHelp)
+                    .font(.caption).foregroundStyle(.secondary)
+                if breakdown.manual > 0 {
+                    Text(Workspace.WorkbookFollowUpBreakdown.manualHelp)
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
             Text("Review development work and outstanding evidence. The queue includes only the follow-ups you approve.")
                 .font(.callout).foregroundStyle(.secondary)
             ForEach(rows) { row in

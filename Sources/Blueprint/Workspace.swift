@@ -3609,6 +3609,35 @@ import Combine
         let attempts: [WorkbookFollowUpAttempt]
     }
 
+    /// Count distinct document paths in each independently reported prerequisite category.
+    struct WorkbookFollowUpBreakdown {
+        let development: Int
+        let manual: Int
+        let review: Int
+
+        /// Summarise the document counts in both the shortcut and overview.
+        var label: String {
+            "Documents · \(development) actionable development · \(manual) manual evidence · \(review) review or uncertain"
+        }
+
+        static let overlapHelp = "Each document counts once per category and can appear in multiple categories."
+        static let manualHelp = "If a manual prerequisite is unavailable, an operator must provide the evidence or make the required session or equipment available before it can be rechecked."
+        static let reviewTitle = "Review remaining evidence"
+
+        init(rows: [WorkbookFollowUpRow]) {
+            development = Set(rows.filter { !$0.prerequisites.development.isEmpty }.map(\.id)).count
+            manual = Set(rows.filter { !$0.prerequisites.manual.isEmpty }.map(\.id)).count
+            review = Set(rows.filter { $0.prerequisites.requiresReview }.map(\.id)).count
+        }
+
+        /// Prefer evidence review only for a report attributable to the incomplete general run.
+        func prefersReview(project: Project, coverage: WorkbookCoverage) -> Bool {
+            project.hasSpecificationWorkRemaining && coverage.terminal == "completed"
+                && coverage.turnID != nil && coverage.turnID == project.developmentTaskRun?.turnID
+                && coverage.reportedCount > 0 && coverage.outstandingCount > 0 && development == 0
+        }
+    }
+
     /// Present development work first while retaining the original order within each group.
     func workbookFollowUpRows(_ coverage: WorkbookCoverage) -> [WorkbookFollowUpRow] {
         let rows = coverage.entries.filter(\.needsFollowUp).map { entry in

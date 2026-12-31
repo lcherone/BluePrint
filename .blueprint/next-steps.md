@@ -30,7 +30,7 @@ Opening the featured suggestion from chat puts that recommendation first in the 
 
 Recommendation actions stack vertically when they need more space than the row provides. Static priority identifies its finding when read by assistive technology.
 
-The editable priority menu marks the current priority. Workspace rejects priority changes to completed or dismissed recommendations, including actions from a menu opened before the recommendation closed. Reopening restores priority editing. The model checks cover count labels and priority availability, and the focused Workspace scenario covers a rejected write after completion and an accepted write after reopening. Native menu rendering and keyboard traversal remain unverified.
+The editable priority menu marks the current priority. Workspace rejects priority changes to completed or dismissed recommendations, including actions from a menu opened before the recommendation closed. Reopening restores priority editing. The model checks cover count labels and priority availability, and the focused Workspace scenario covers a rejected write after completion and an accepted write after reopening. Build 51 verified keyboard traversal to the priority controls. Rendering the opened priority menu was outside that keyboard exercise.
 
 The overview exposes the same singular or plural count to assistive technology. Closing the review returns focus to its opener. If the featured recommendation changed while the sheet was open, focus returns to the count button.
 
@@ -40,7 +40,9 @@ Successful Approve, Retry and Approve all actions return keyboard focus to the s
 
 Adding a recommendation to Checklist or reopening it brings the selected finding into view in the destination filter, even with a long list of existing findings.
 
-Keyboard focus starts on the recommendation status filter. Left and Right Arrow change filters, and Escape closes the review. Recommendation headings and action names identify each finding for assistive navigation, including when several rows offer the same action. Opening a follow-up note sets initial focus on the editor, whose accessible name includes the recommendation title. Closing a note or source report restores focus to the button that opened it. Discuss hands keyboard focus to the Plan draft after the review closes.
+Keyboard focus starts on the recommendation status filter. Left and Right Arrow move focus between filter segments, Space selects the focused segment, and Escape closes the review. Recommendation headings and action names identify each finding for assistive navigation, including when several rows offer the same action. Opening a follow-up note sets initial focus on the editor, whose accessible name includes the recommendation title. Closing a note or source report restores focus to the button that opened it. Discuss hands keyboard focus to the Plan draft after the review closes.
+
+The status filter uses the segmented picker's native keyboard handling and retains the focus target used when an initiating action disappears. See the [build 51 operator retest](state.md#build-51-operator-acceptance-reconciliation). With macOS keyboard navigation off, the operator observed that Tab and Shift+Tab stayed put and confirmed exact return focus for the exercised note and report controls. The source-report dismissal now checks current report availability before restoring focus and clears any pending row focus when falling back to the filter. Build 52 native verification passed source-report removal, note-row removal and report-row removal while their respective sheets were open; focus returned to the status filter, and single-step onward traversal passed. See the [fallback evidence](state.md#build-52-native-fallback-acceptance).
 
 ### Named recommendation tasks from Plan
 
