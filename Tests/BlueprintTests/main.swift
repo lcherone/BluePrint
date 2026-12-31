@@ -270,6 +270,58 @@ func testSuggestedNextSteps() throws {
     project.improvementWorkItems?[1].status = .pending
     project.recordSuggestedTaskResult(turn: "explicit-turn", state: "completed", summary: "Verified export.", outcome: .complete)
     precondition(project.improvementWorkItems?[1].status == .pending, "Replay must preserve an explicit reopen")
+
+    // A related batch is bounded and requires distinct evidence for every member.
+    let reports = (1...6).map { "Blueprint next step: review normal | Repair fixture \($0) | Evidence: Sources/Fixture.swift:42 | Verify the change." }
+        + ["Blueprint next step: review normal | Repair documentation | Evidence: docs/guide.md:8 | Verify wording."]
+    let findings = reports.enumerated().reduce([ImprovementWorkItem]()) { items, entry in
+        ImprovementWorkItem.mergeSuggestions(entry.element, turn: "batch-source-\(entry.offset)", into: items)
+    }
+    let groups = RecommendationBatch.groups(findings, findings: [])
+    precondition(groups.map(\.count) == [5, 1, 1])
+    var large = findings[0]
+    large.userNotes = String(repeating: "a", count: RecommendationBatch.scopeBudget)
+    precondition(RecommendationBatch.groups([large, findings[1]], findings: []).map(\.count) == [1, 1])
+    large.userNotes = "x"
+    let spareBytes = RecommendationBatch.scopeBudget - RecommendationBatch.brief([large, findings[1]]).utf8.count
+    large.userNotes = "x" + String(repeating: "é", count: spareBytes / 2) + String(repeating: "x", count: spareBytes % 2)
+    precondition(RecommendationBatch.groups([large, findings[1]], findings: []).map(\.count) == [2])
+    large.userNotes = (large.userNotes ?? "") + "x"
+    precondition(RecommendationBatch.groups([large, findings[1]], findings: []).map(\.count) == [1, 1])
+    var high = findings[0]
+    high.priority = .high
+    precondition(RecommendationBatch.groups([high, findings[1]], findings: []).map(\.count) == [1, 1])
+    let members = Array(groups[0].prefix(2))
+    let ids = members.map(\.id)
+    project.improvementWorkItems = members
+    project.developmentTaskRun = DevelopmentTaskRun(brief: RecommendationBatch.brief(members), referenceImages: [], includeRoutines: false,
+        turnID: "batch-turn", observedWork: true, workItemID: ids[0], additionalWorkItemIDs: [ids[1]])
+    let first = "Blueprint finding result: \(ids[0]) | complete | Verified first fixture."
+    let second = "Blueprint finding result: \(ids[1]) | blocked | Fixture unavailable."
+    let missing = first + "\nBlueprint task result: complete"
+    precondition(project.recordTaskOutcome(turn: "batch-turn", state: "completed", summary: missing) == .unconfirmed)
+    precondition(RecommendationBatch.results(in: first + "\n" + first).isEmpty)
+    let completedSecond = "Blueprint finding result: \(ids[1]) | complete | Verified second fixture."
+    let complete = [first, completedSecond, "Blueprint task result: complete"].joined(separator: "\n")
+    precondition(project.recordTaskOutcome(turn: "batch-turn", state: "completed", summary: complete) == .complete)
+    let unrelated = "Blueprint finding result: \(findings[2].id) | complete | Outside the approved batch."
+    let extra = [first, completedSecond, unrelated, "Blueprint task result: complete"].joined(separator: "\n")
+    precondition(project.recordTaskOutcome(turn: "batch-turn", state: "completed", summary: extra) == .unconfirmed)
+    let partial = [first, second, "Blueprint task result: incomplete"].joined(separator: "\n")
+    let outcome = project.recordTaskOutcome(turn: "batch-turn", state: "completed", summary: partial)
+    project.recordSuggestedTaskResult(turn: "batch-turn", state: "completed", summary: partial, outcome: outcome)
+    precondition(project.improvementWorkItems?.map(\.status) == [.completed, .blocked])
+    precondition(project.improvementWorkItems?.map(\.detail) == ["Verified first fixture.", "Fixture unavailable."])
+    let restoredBatch = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(project))
+    precondition(restoredBatch.developmentTaskRun?.linkedWorkItemIDs == ids)
+    project.improvementWorkItems = members
+    project.developmentTaskRun?.turnID = "blocked-batch"
+    let unfinished = "Blueprint finding result: \(ids[0]) | incomplete | More verification needed."
+    let blocked = [unfinished, second, "Blueprint task result: blocked"].joined(separator: "\n")
+    let blockedOutcome = project.recordTaskOutcome(turn: "blocked-batch", state: "completed", summary: blocked)
+    project.recordSuggestedTaskResult(turn: "blocked-batch", state: "completed", summary: blocked, outcome: blockedOutcome)
+    precondition(project.improvementWorkItems?.map(\.status) == [.pending, .blocked])
+
 }
 
 /// Handle unavailable metadata without opening a project or claiming a successful build.
@@ -536,6 +588,12 @@ func testPlanningContextAndLinks() throws {
     let renderedCoverage = WorkbookStatusDocument.render(coverage)
     precondition(WorkbookStatusDocument.isManaged(renderedCoverage) && !WorkbookStatusDocument.isManaged(renderedCoverage + "User edit"))
     precondition(renderedCoverage.contains("Outstanding work and review") && renderedCoverage.contains("December review.md"))
+    let validCoverage = #"Blueprint workbook: {"path":".blueprint/design.md","status":"verified","detail":"Checked layout."}"#
+    let invalidCoverage = #"Blueprint workbook: {"path":".blueprint/design.md","status":"done","detail":"Conflicting status."}"#
+    for report in [validCoverage + "\n" + invalidCoverage, invalidCoverage + "\n" + validCoverage] {
+        coverage.record(turn: "fixture-turn", state: "completed", summary: report, evidenceAvailable: true)
+        precondition(coverage.entries.first(where: { $0.path == ".blueprint/design.md" })?.status == nil)
+    }
     var coverageProject = Project(name: "Coverage fixture", root: "/fixture")
     coverageProject.pendingWorkbookCoverage = WorkbookCoverage(artifacts: workbook, revision: "pending")
     coverageProject.buildSubmissionPending = true
@@ -830,13 +888,19 @@ func testPlanningContextAndLinks() throws {
     let metadataRoot = FileManager.default.temporaryDirectory.appendingPathComponent("blueprint-metadata-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: metadataRoot) }
     let bundle = metadataRoot.appendingPathComponent("Blueprint.app")
-    for date in ["2026-12-22 21:07:09 UTC", "2026-12-22 21:16:18 UTC"] {
+    let date = "2026-12-22 21:07:09 UTC"
+    for build in [16, 17] {
         let contents = bundle.appendingPathComponent("Contents")
         try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
-        let info = try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "local.blueprint.desktop", "BlueprintBuildDate": date], format: .xml, options: 0)
+        let info = try PropertyListSerialization.data(fromPropertyList: [
+            "CFBundleIdentifier": "local.blueprint.desktop",
+            "CFBundleShortVersionString": "0.5.10",
+            "CFBundleVersion": String(build),
+            "BlueprintBuildDate": date
+        ], format: .xml, options: 0)
         try info.write(to: contents.appendingPathComponent("Info.plist"), options: .atomic)
-        let observed = try LocalUpdateMetadata.buildDate(at: bundle)
-        precondition(observed == date)
+        let observed = try LocalUpdateMetadata.read(at: bundle)
+        precondition(observed?.label == "0.5.10 build \(build) (\(date))")
         try FileManager.default.removeItem(at: bundle)
     }
     print("Paginated scoped discovery, outcome-first report history and same-path update metadata refresh passed")
@@ -1407,7 +1471,24 @@ func testSustainedImprovementTiming() throws {
     verified.record(["type": "commandExecution", "status": "completed", "command": "python3 scripts/smoke_check.py", "exitCode": 0])
     verified.record(["type": "commandExecution", "status": "completed", "command": "python3 Tests/testFixture.py", "exitCode": 0])
     precondition(verified.verificationActions == 4)
+    let loggedCheck = "./scripts/test.sh model > '/private/tmp/Blueprint test.log' 2>&1"
+    precondition(VerificationCommandKind.recognize(loggedCheck) == .tests)
+    precondition(VerificationCommandKind.confirmed(loggedCheck, exitCode: 0))
+    precondition(VerificationCommandKind.confirmed("./scripts/build.sh >> /private/tmp/build.log", exitCode: 0))
+    precondition(!VerificationCommandKind.confirmed(loggedCheck, exitCode: 1))
+    precondition(!VerificationCommandKind.confirmed(loggedCheck + " || true", exitCode: 0))
+    precondition(!VerificationCommandKind.confirmed(loggedCheck + "; tail /private/tmp/build.log", exitCode: 0))
+    precondition(!VerificationCommandKind.confirmed("./scripts/test.sh model > ", exitCode: 0))
+    precondition(!VerificationCommandKind.confirmed("./scripts/test.sh model > >(tee log)", exitCode: 0))
     precondition(VerificationCommandKind.recognize("pytest --help") == nil)
+    precondition(VerificationCommandKind.recognize("pytest --collect-only") == nil)
+    precondition(!VerificationCommandKind.confirmed("python3 -m pytest --co > collection.log", exitCode: 0))
+    precondition(VerificationCommandKind.recognize("swift test list") == nil)
+    precondition(VerificationCommandKind.recognize("swift test --list-tests") == nil)
+    precondition(VerificationCommandKind.recognize("cargo test --no-run") == .compilation)
+    precondition(VerificationCommandKind.recognize("cargo test -- --list") == nil)
+    precondition(VerificationCommandKind.recognize("cargo test -- --nocapture") == .tests)
+    precondition(VerificationCommandKind.recognize("python3 -m unittest discover") == .tests)
     precondition(VerificationCommandKind.recognize("cargo test --help") == nil)
     precondition(VerificationCommandKind.recognize("tidy -v") == nil)
     precondition(VerificationCommandKind.recognize("python3 test_fixture.py.backup") == nil)
@@ -1431,8 +1512,18 @@ func testSustainedImprovementTiming() throws {
     """
     let citedReport = repeatedReport + "\n" + citationFooter
     precondition(ImprovementTiming.marker(in: citedReport) == "progress")
+    let spacedCitedReport = repeatedReport + "\n \t\n" + citationFooter
+    precondition(ImprovementTiming.marker(in: spacedCitedReport) == "progress")
+    precondition(verified.description(summary: spacedCitedReport).hasSuffix("agent reported progress"))
+    precondition(ImprovementTiming.marker(in: " \t\n" + citationFooter) == nil)
     precondition(verified.description(summary: citedReport).hasSuffix("agent reported progress"))
     precondition(ImprovementTiming.marker(in: citedReport + "\nAdditional report text") == nil)
+    let duplicateClosingTag = citedReport.replacingOccurrences(
+        of: "</rollout_ids>", with: "</rollout_ids>\nAdditional report text\n</rollout_ids>"
+    )
+    precondition(ImprovementTiming.marker(in: duplicateClosingTag) == nil)
+    let emptyRolloutIDs = citedReport.replacingOccurrences(of: "019c6e27-e55b-73d1-87d8-4e01f1f75043\n", with: "")
+    precondition(ImprovementTiming.marker(in: emptyRolloutIDs) == "progress")
     precondition(ImprovementTiming.marker(in: citedReport.replacingOccurrences(of: "</rollout_ids>\n", with: "")) == nil)
     var citationOnly = ImprovementTiming(routine: bundled)
     let noFindingReport = "Blueprint routine result: progress\n" + citationFooter

@@ -90,6 +90,7 @@ Review concrete opportunities reported by a development or improvement pass, wit
 - **Discuss** continues the idea in the planning conversation.
 - **Add to checklist** saves an actionable recommendation to the shared improvement checklist for relevant authorised improvement routines. Add a follow-up note or change its priority as your plans evolve.
 - **Prepare task** creates a scoped development proposal so you can approve it with **Run task** or add it to the development queue with **Queue task**. The recommendation can track the resulting outcome and verification.
+- **Approve** queues the recommendation's existing scope for automatic planning and serial development. **Approve all** applies this to eligible suggestions and can group closely related findings while tracking each result. Open Queue to review the approved scopes.
 - **Dismiss** puts a proposal aside while retaining the original finding for later review.
 
 You can discuss saved recommendations and add checklist follow-ups in Plan. Checklist work remains subject to the current improvement run's authorised scope.
@@ -156,14 +157,22 @@ Version tags trigger the [release workflow](.github/workflows/release.yml). Down
 To build from source, install Swift 6, Apple development tools, Rust and Cargo, and Python 3, then run these commands in the source directory.
 
 ```sh
+swiftc --version
+PATH="$HOME/.cargo/bin:$PATH" cargo --version
+python3 --version
 ./scripts/build.sh
+```
+
+For a first installation, or after quitting any running copy of Blueprint, run the installer and open the installed app.
+
+```sh
 ./scripts/install.sh
 open /Applications/Blueprint.app
 ```
 
 Start a private idea with **New project**, or open an existing project folder. Blueprint tries to reuse your managed ChatGPT session. Connect or sign in through Settings if needed.
 
-The locally signed application bundle is built in `dist/Blueprint.app`. When Blueprint is already installed, build a new candidate, finish or stop active work, then choose **Blueprint → Check for local Blueprint update…** to review and install it with a rollback copy. Wait for Blueprint to save your workspace and reopen automatically. You can also quit Blueprint and use the installer manually, or open the development bundle directly for local testing. See the [complete getting started guide](docs/getting-started.md) for connection settings, design and build workflows, development checks and local distribution limitations.
+The locally signed application bundle is built in `dist/Blueprint.app`. When Blueprint is already installed, build a new candidate, finish or stop active work, then choose **Blueprint → Check for local Blueprint update…** to review and install it with a rollback copy. Wait for Blueprint to save your workspace and reopen automatically. To use the installer manually or open the development bundle directly, quit the existing copy first. Both bundles use the same private workspace store, which only one copy can open at a time. See the [complete getting started guide](docs/getting-started.md) for connection settings, design and build workflows, development checks and local distribution limitations.
 
 <details>
 <summary>Run local development checks</summary>

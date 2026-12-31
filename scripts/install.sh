@@ -117,7 +117,8 @@ if [[ "$publication" == replace ]]; then
     trap - EXIT
 fi
 version="$(plutil -extract CFBundleShortVersionString raw "$destination/Contents/Info.plist")"
-echo "Installed Blueprint $version at $destination"
+build="$(plutil -extract CFBundleVersion raw "$destination/Contents/Info.plist")"
+echo "Installed Blueprint $version build $build at $destination"
 if build_date="$(plutil -extract BlueprintBuildDate raw "$destination/Contents/Info.plist" 2>/dev/null)"; then
     echo "Built $build_date"
 fi

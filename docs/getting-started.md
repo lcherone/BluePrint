@@ -22,6 +22,7 @@ If you are setting up the tools for the first time, follow the [official Codex c
 swiftc --version
 PATH="$HOME/.cargo/bin:$PATH" rustc --version
 PATH="$HOME/.cargo/bin:$PATH" cargo --version
+python3 --version
 codex --version
 ```
 
@@ -49,6 +50,8 @@ open /Applications/Blueprint.app
 The build script compiles the Rust helper and SwiftUI application for the Mac’s native architecture, assembles a fresh bundle with the current icon, skills and default improvement prompt, and verifies its local signature before publishing `dist/Blueprint.app`. A failed build leaves the previous verified bundle available. The installer verifies and copies that bundle to `/Applications/Blueprint.app`. On an update it prints the location of the previous application retained in a hidden rollback folder beside the installed bundle. Keep that path while verifying the newly installed build. Building alone does not change the installed or running application. Settings shows the actual running bundle version, build timestamp and location, which are copyable for comparison. You can open `dist/Blueprint.app` directly for a local test instead. The source-build workflow uses the same ad-hoc signing as the GitHub downloads.
 
 When updating an existing running copy, finish or stop its active work, save your changes and quit Blueprint normally before running the installer and reopening the application. The installer refuses to replace a running local bundle, including an app opened directly from `dist/Blueprint.app`. Normal quit checks that private project metadata and planner instructions are saved before closing the application's owned Codex sessions. If an artifact or generated image is still saving, Blueprint cancels quit. Wait for the save to finish and try again. If a private-state save fails, it keeps the window available to recover your draft. Correct the persistence problem, use **Retry save** and try quitting again. If a final save fails after the owned connection closes, reconnect before deliberately starting new work. An unfinished improvement sequence requires an explicit new run. Waiting development tasks are restored in a paused queue, where you can review them and resume deliberately.
+
+Both the installed app and a source candidate use the same private project store. Quit the open copy before launching a candidate directly. To update from within Blueprint, select the Blueprint source project and choose **Blueprint → Check for local Blueprint update…** once development has finished.
 
 ## Connect Codex
 
@@ -217,6 +220,8 @@ Each part of the workflow has a different purpose.
 - **Development queue** contains approved requests that run in order after the preceding development succeeds.
 - **Improvement checklist** contains findings, priorities and follow-up notes for relevant authorised improvement routines. Choose **Add to checklist** on a recommendation to save it there. To implement an independent recommendation, choose **Prepare task**, review its task, then run or queue it explicitly. The [native recommendation review](screenshots/recommendation-review-20261223.jpg) shows both actions and the source report link.
 
+Use **Approve** to queue a recommendation's existing scope and have Blueprint prepare its plan when the entry reaches the front of the queue. **Approve all** queues eligible suggestions and can group compatible findings into one entry. Each finding retains its own result and verification. Recommendations with saved drafts stay in task review. Open **Queue** to inspect the reviewed scopes or run one entry with **Run next**. A planning failure pauses the queue and keeps the approved scope available for retry.
+
 See the [queue workflow and implementation boundaries](../.blueprint/task-queue.md) and [agent-suggested next steps](../.blueprint/next-steps.md).
 
 ### Review execution and approvals
@@ -337,7 +342,7 @@ These scripts exercise live account access and disposable-project workflows. The
 
 The [release workflow](../.github/workflows/release.yml) runs only when a version tag of the form `vMAJOR.MINOR.PATCH` is pushed to GitHub. Both native macOS builds must pass the regression suite before a release is published with their disk images and SHA-256 checksums. No Apple Developer certificate is required for this ad-hoc distribution.
 
-Set the application version and build number in `scripts/build.sh`, commit the release source, and push a matching version tag, for example:
+Set the application release version in `scripts/build.sh`, commit the release source, and push a matching version tag. Packaging assigns the bundle build number automatically.
 
 ```sh
 git tag -a v0.5.9 -m "Blueprint 0.5.9"

@@ -2,6 +2,7 @@
 """Disposable Codex App Server fixture. No inference, native commands or external writes."""
 import base64
 import json
+import re
 import struct
 import zlib
 from pathlib import Path
@@ -240,6 +241,38 @@ def burst_activity(thread, turn, count=300, pace=0):
             "text": "Synthetic command burst completed."})
         complete(thread, turn, "completed")
 
+def finish_timed_routine_turn(thread, turn, marker, report):
+    """Send the normal terminal report once the fixture releases this turn."""
+    deadline = time.monotonic() + 8
+    while not (folder / marker).exists() and time.monotonic() < deadline and turn["status"] == "inProgress":
+        time.sleep(0.02)
+    with state_lock:
+        if turn["status"] != "inProgress":
+            return
+        if not (folder / marker).exists():
+            complete(thread, turn, "failed")
+            return
+        event_item(thread, turn, {"type": "agentMessage", "id": "timed-report-" + turn["id"],
+            "text": report + "\nBlueprint routine result: progress"})
+        complete(thread, turn, "completed")
+
+def timed_routine_continuation(thread, turn):
+    """Hold the continuation open until the Workspace observes its target."""
+    with state_lock:
+        active_request = request_approval(thread, turn, "command")
+        request_approval(thread, turn, "command")
+        queued_request = request_approval(thread, turn, "question")
+    for request in [queued_request, active_request]:
+        marker = folder / f"resolve-{request}"
+        while not marker.exists() and turn["status"] == "inProgress":
+            time.sleep(0.05)
+        with state_lock:
+            if turn["status"] != "inProgress":
+                return
+            pending.pop(request, None)
+            event("serverRequest/resolved", {"threadId": thread, "requestId": request})
+    finish_timed_routine_turn(thread, turn, "finish-timed-continuation", "Final timed continuation report.")
+
 def request_approval(thread, turn, kind):
     identifier = f"fixture-{kind}-{turn['id']}"
     params = {"threadId": thread, "turnId": turn["id"], "itemId": f"fixture-{kind}"}
@@ -275,6 +308,7 @@ def request_approval(thread, turn, kind):
             "availableDecisions": ["accept", "decline", "cancel"]})
     pending[identifier] = (thread, turn, kind)
     send({"id": identifier, "method": method, "params": params})
+    return identifier
 
 def approval_wait(thread, turn):
     marker = folder / "emit-approval"
@@ -598,6 +632,9 @@ for line in sys.stdin:
             if "Submitted Markdown paths (JSON strings):\n" in prompt:
                 inventory = prompt.rsplit("Submitted Markdown paths (JSON strings):\n", 1)[1].split("Supporting reference paths", 1)[0]
                 turn["workbookPaths"] = [json.loads(line) for line in inventory.splitlines() if line.startswith('"')]
+            if threads.get(thread) == "workspaceWrite" and (folder / "fixture-timed-completion").exists():
+                with (folder / "timed-turn-requests").open("a") as requests:
+                    requests.write(f"{thread} {turn['id']}\n")
             turns[thread] = turn
             text = prompt.rsplit("\nUser: ", 1)[-1].lower()
             if product_test:
@@ -1041,6 +1078,14 @@ for line in sys.stdin:
                         event_item(thread, turn, {"type": "agentMessage", "id": f"routine-result-{turn['id']}",
                             "text": "First routine pass reported success.\nBlueprint routine result: progress"})
                     complete(thread, turn, "completed")
+                elif "blueprint improvement routine:" in text and (folder / "fixture-timed-completion").exists():
+                    if " · continuation 1." in text:
+                        assert "Blueprint did not receive a file-change or artwork event for the previous pass." in prompt
+                        assert "Initial timed pass report." in prompt
+                        threading.Thread(target=timed_routine_continuation, args=(thread, turn), daemon=True).start()
+                    else:
+                        threading.Thread(target=finish_timed_routine_turn,
+                            args=(thread, turn, "finish-timed-pass", "Initial timed pass report."), daemon=True).start()
                 elif "mock sustained routine" in text or "mock allowance pause" in text:
                     event_item(thread, turn, {"type": "commandExecution", "id": f"routine-{turn['id']}",
                         "status": "completed", "command": "fixture verification", "aggregatedOutput": "Verification passed."})
@@ -1060,6 +1105,16 @@ for line in sys.stdin:
                     event("turn/started", {"threadId": thread, "turn": {"id": turn["id"]}})
                     time.sleep(2.5)
                     reply(identifier, {"turn": {"id": turn["id"], "status": "completed"}})
+                elif "mock related findings" in text:
+                    event_item(thread, turn, {"type": "commandExecution", "id": "batch-inspect-" + turn["id"],
+                        "status": "completed", "command": "inspect related fixtures", "exitCode": 0})
+                    start = 1 if "mock related findings first" in text else 4
+                    report = [f"Blueprint next step: review normal | Related fixture {i} | Evidence: Sources/Fixture.swift:42 | Verify fixture {i}." for i in range(start, start + 3)]
+                    if "mock related findings independent" in text:
+                        report = ["Blueprint next step: review normal | Independent fixture | Evidence: docs/guide.md:8 | Verify wording."]
+                    report.append("Blueprint task result: complete")
+                    event_item(thread, turn, {"type": "agentMessage", "id": "batch-findings-" + turn["id"], "text": "\n".join(report)})
+                    complete(thread, turn, "completed")
                 elif "mock next steps primary" in text:
                     event_item(thread, turn, {"type": "commandExecution", "id": f"next-check-{turn['id']}",
                         "status": "completed", "command": "fixture navigation check", "exitCode": 0})
@@ -1146,15 +1201,27 @@ for line in sys.stdin:
                         "status": "completed", "command": "read fixture context", "exitCode": 0})
                     event_item(thread, turn, {"type": "mcpToolCall", "id": "fixture-tool-" + turn["id"], "server": "cua_repl", "tool": "js",
                         "status": "failed", "result": {"content": [{"type": "text", "text": "Computer Use was not approved to use the fixture application"}]}})
-                    event_item(thread, turn, {"type": "agentMessage", "id": "fixture-build-" + turn["id"], "text": "Immediate mock build finished.\nBlueprint task result: complete"})
+                    report = ["Immediate mock build finished."]
+                    if "This approved batch contains exactly these finding IDs:" in prompt:
+                        ids = dict.fromkeys(re.findall(r"Finding ([0-9A-Fa-f-]{36}):", prompt))
+                        report.extend(f"Blueprint finding result: {finding_id} | complete | Verified fixture {finding_id}." for finding_id in ids)
+                    report.append("Blueprint task result: complete")
+                    event_item(thread, turn, {"type": "agentMessage", "id": "fixture-build-" + turn["id"], "text": "\n".join(report)})
                     complete(thread, turn, "completed")
                     if early:
                         reply(identifier, {"turn": {"id": turn["id"], "status": "completed"}})
                 else:
                     threading.Thread(target=approval_wait, args=(thread, turn), daemon=True).start()
         elif method == "turn/interrupt":
-            reply(identifier, {})
             thread = params["threadId"]
+            if thread in turns and (folder / "terminal-before-interrupt").exists():
+                turn = turns[thread]
+                turn["items"].append({"type": "agentMessage", "id": "already-ended-" + turn["id"],
+                                      "text": "The routine report was saved before Stop."})
+                turn["status"] = "completed"
+                send({"id": identifier, "error": {"code": -32000, "message": "Turn already ended"}})
+                continue
+            reply(identifier, {})
             if thread in turns:
                 turn = turns[thread]
                 if (folder / "ignore-interrupt").exists():

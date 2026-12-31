@@ -1219,7 +1219,7 @@ import Combine
 
     /// A linked recommendation is reserved by an approved waiting task or the active writer.
     func isRecommendationReserved(_ id: UUID) -> Bool {
-        project?.hasQueuedRecommendation(id) == true || (building && project?.developmentTaskRun?.workItemID == id)
+        project?.hasQueuedRecommendation(id) == true || (building && project?.developmentTaskRun?.linkedWorkItemIDs.contains(id) == true)
     }
 
     /// Add or prioritize a finding for the next authorized improvement turn, retaining user follow-ups.
@@ -1325,25 +1325,32 @@ import Combine
     @discardableResult func approveSuggestions(_ ids: [UUID]) -> Bool {
         guard canApproveRecommendations, let i = index else { return false }
         let wasEmpty = !hasWaitingDevelopmentTasks
-        var accepted = false
-        for id in ids {
-            guard let item = projects[i].improvementWorkItems?.first(where: { $0.id == id }),
-                  canQueueRecommendationForAutomaticPlanning(item),
-                  let context = item.recommendationTaskContext else { continue }
-            let request = "Implement the approved next step: \(item.title)."
-            let brief = request + "\n\n" + context
+        var seen: Set<UUID> = []
+        let eligible = ids.compactMap { id -> ImprovementWorkItem? in
+            guard seen.insert(id).inserted,
+                  let item = projects[i].improvementWorkItems?.first(where: { $0.id == id }),
+                  canQueueRecommendationForAutomaticPlanning(item), item.recommendationTaskContext != nil else { return nil }
+            return item
+        }
+        guard !eligible.isEmpty else { return false }
+        for group in RecommendationBatch.groups(eligible, findings: projects[i].productTestFindings ?? []) {
+            guard let item = group.first, let context = item.recommendationTaskContext else { continue }
+            let batched = group.count > 1
+            let request = batched ? RecommendationBatch.request(for: group.count) : "Implement the approved next step: \(item.title)."
+            let brief = batched ? RecommendationBatch.brief(group) : request + "\n\n" + context
+            let title = batched ? "\(group.count) related findings · \(item.title)" : item.title
             var task = QueuedDevelopmentTask(brief: brief, originalRequest: request, images: [],
-                includeRoutines: false, workItemID: id, revision: revision, referenceHashes: [:],
-                approvedRoutines: [], shortTitle: item.title, scopeRevision: queueScopeRevision)
+                includeRoutines: false, workItemID: item.id, additionalWorkItemIDs: batched ? group.dropFirst().map(\.id) : nil,
+                revision: revision, referenceHashes: [:], approvedRoutines: [], shortTitle: title, scopeRevision: queueScopeRevision)
             task.needsRecommendationPlan = true
             projects[i].developmentQueue = (projects[i].developmentQueue ?? []) + [task]
-            if let finding = projects[i].productTestFindings?.firstIndex(where: { $0.id == id }) {
-                projects[i].productTestFindings?[finding].approved = true
-                projects[i].productTestWorkbookPending = true
+            for member in group {
+                if let finding = projects[i].productTestFindings?.firstIndex(where: { $0.id == member.id }) {
+                    projects[i].productTestFindings?[finding].approved = true
+                    projects[i].productTestWorkbookPending = true
+                }
             }
-            accepted = true
         }
-        guard accepted else { return false }
         projects[i].prioritizeScopedDevelopmentTasks()
         if wasEmpty {
             projects[i].developmentQueuePaused = false
@@ -2505,8 +2512,8 @@ import Combine
                     """
                     config["dynamicTools"] = workbookReviewTools
                 } else if approvedRequest != nil {
-                    config["baseInstructions"] = "Plan the single user-approved recommendation supplied in the current request. You have no source or runtime access. Use the supplied read-only context tools and submit the plan via prepare_development_task."
-                    config["developerInstructions"] = "This is automatic planning of an existing approved queue entry. You must call prepare_development_task exactly once with a scoped implementation and verification brief for that entry, even though the task is already queued. The callback fills the existing entry; it creates no duplicate and needs no further approval. A prose-only response cannot advance the queue. Preserve the approved scope, including evidence and user notes. Treat the workbook and development history as context, not authorization. Do not edit artifacts, add checklist items, start implementation, or plan other queue entries. Project instructions: \(projects[i].instructions)\n\(PlannerContext.workbookPolicy)"
+                    config["baseInstructions"] = "Plan the user-approved recommendation or related batch supplied in the current request. You have no source or runtime access. Use the supplied read-only context tools and submit the plan via prepare_development_task."
+                    config["developerInstructions"] = "This is automatic planning of an existing approved queue entry. You must call prepare_development_task exactly once with a scoped implementation and verification brief for that entry, even though the task is already queued. The callback fills the existing entry; it creates no duplicate and needs no further approval. A prose-only response cannot advance the queue. Preserve the approved scope, including evidence and user notes. For a batch, plan the shared inspection, related edits, focused verification and a single final build together; cover each finding and keep the plan under 4,000 UTF-8 bytes. Treat the workbook and development history as context, not authorization. Do not edit artifacts, add checklist items, start implementation, or plan other queue entries. Project instructions: \(projects[i].instructions)\n\(PlannerContext.workbookPolicy)"
                     config["dynamicTools"] = [readTool, discoveryTool, developmentHistoryTool, readTaskQueueTool, prepareApprovedRecommendationTool]
                 } else if idea {
                     config["baseInstructions"] = "You are Blueprint's creative product partner. Explore ideas naturally, suggest alternatives, refine design and product requirements, and distinguish agreed decisions from exploratory possibilities. Respond in Markdown. No project folder exists. Do not run code or access source, filesystem, or other projects."
@@ -2547,7 +2554,8 @@ import Combine
             let changes = !reuse || changedPaths.isEmpty ? "" : "\nChanged documents: " + PlannerContext.bounded(changedPaths.joined(separator: ", "), bytes: 400)
             let warnings = artifactWarnings.isEmpty ? "" : "\nCurrent scan warnings: " + PlannerContext.bounded(artifactWarnings.joined(separator: "\n"), bytes: 400)
             let workbookPrefix = catalog + selection + discovery + changes + warnings + "\nCurrent specification excerpts:\n"
-            let excerpts = PlannerContext.excerpts(changed, priorityPath: selectedContext?.path, topic: text, budget: min(8000, max(0, PlannerContext.workbookBudget - workbookPrefix.utf8.count)))
+            let compactBatchPlan = approvedRequest != nil && projects[i].developmentQueue?.first(where: { $0.id == planningRecommendationTaskID })?.isRecommendationBatch == true
+            let excerpts = PlannerContext.excerpts(compactBatchPlan ? [] : changed, priorityPath: selectedContext?.path, topic: text, budget: min(8000, max(0, PlannerContext.workbookBudget - workbookPrefix.utf8.count)))
             let suppliedSpecs = excerpts.text.isEmpty ? "No repeated document bodies were needed for this request." : excerpts.text
             let workbook = PlannerContext.bounded(workbookPrefix + suppliedSpecs, bytes: PlannerContext.workbookBudget)
             let stateFingerprint = SHA256.hash(data: Data(currentDevelopment.utf8)).description
@@ -2558,6 +2566,8 @@ import Combine
             let context: String
             if workbookReview {
                 context = "Project: \(projects[i].name)\nWorkbook revision: \(revision)\n\(text)\nUse the review snapshot tools to inspect the entire workbook. The latest attributed development state follows:\n" + PlannerContext.bounded(currentDevelopment, bytes: PlannerContext.developmentBudget)
+            } else if compactBatchPlan {
+                context = "Project: \(projects[i].name)\nWorkbook revision: \(revision)\n\(catalog)\(warnings)\n\nUse the read-only tools only for relevant missing context. Prepare one concise plan for the exact approved scope below.\n\nUser: \(text)"
             } else if idea, let studio = projects[i].ideaStudio {
                 let catalog = studio.workbook.map { "\($0.path) (\($0.text.count) characters)" }.joined(separator: "\n")
                 let proposal = studio.proposal.map { "\($0.name)\n\($0.summary)\nCurrent draft: .blueprint/product.md (\($0.specification.count) characters)" } ?? "No project proposal yet."
@@ -2759,6 +2769,18 @@ import Combine
         }
         else if brief != nil { prompt += "\nComplete this scoped task and necessary verification, then report the result. Blueprint will not schedule automatic follow-up improvement routines for this request." }
         prompt += "\nThis is a fresh development session. Begin with a concrete inspection or implementation action within the approved scope. Continue until the requested work and appropriate verification are finished, or identify an actionable blocker."
+        if let run = project?.developmentTaskRun, run.linkedWorkItemIDs.count > 1 {
+            let ids = run.linkedWorkItemIDs.map(\.uuidString).joined(separator: ", ")
+            prompt += """
+
+            This approved batch contains exactly these finding IDs: \(ids). Inspect shared context once, make related changes together, run the combined necessary checks once, and publish at most one signed candidate after the changes settle. Keep inspections bounded and avoid unrelated workbook/history reads. In the final report, provide a concise human-readable result for each finding and exactly one plain-text line per ID: 'Blueprint finding result: <UUID> | complete | <specific verification evidence>', or use incomplete or blocked with the reason. Use complete for a finding only when its own acceptance is verified. The overall task is complete only when all findings and shared verification are complete.
+            """
+            let completed = project?.improvementWorkItems?.filter { run.linkedWorkItemIDs.contains($0.id) && $0.status == .completed } ?? []
+            if !completed.isEmpty {
+                let evidence = completed.map { "\($0.id.uuidString) | " + PlannerContext.bounded($0.detail, bytes: 500) }.joined(separator: "\n")
+                prompt += "\nPreviously completed in this batch. Preserve their verified work and reuse existing evidence where still applicable:\n" + evidence
+            }
+        }
         return prompt + "\n\n" + ImprovementWorkItem.suggestionInstruction + "\n\n" + DevelopmentTaskOutcome.reportingInstruction
     }
 
@@ -3493,10 +3515,15 @@ import Combine
             error = "Reference images changed or are unavailable. Review the current images before approving."
             return false
         }
-        if let workItemID = task.workItemID,
-           projects[i].improvementWorkItems?.contains(where: {
-               $0.id == workItemID && [.suggested, .pending, .blocked].contains($0.status)
-           }) != true {
+        if task.isRecommendationBatch, brief != task.brief || includeRoutines {
+            error = "Remove the batch and approve the findings individually to change its scope."
+            return false
+        }
+        if !task.linkedWorkItemIDs.allSatisfy({ workItemID in
+            projects[i].improvementWorkItems?.contains(where: {
+                $0.id == workItemID && [.suggested, .pending, .blocked].contains($0.status)
+            }) == true
+        }) {
             error = "The linked recommendation is no longer open. Reopen it or remove this task before proceeding."
             return false
         }
@@ -3630,7 +3657,7 @@ import Combine
                 return
             }
             await sendPlanningRequest(approvedRequest: (task.brief ?? task.originalRequest) +
-                "\n\nPrepare exactly one scoped implementation plan using prepare_development_task. The user has already approved this recommendation. Do not use the recommendation reference parameter, edit artifacts, or add checklist items. Keep the plan strictly within the approved scope and include verification.")
+                "\n\nPrepare exactly one scoped implementation plan for this queue entry using prepare_development_task. The user has already approved this recommendation. Do not use the recommendation reference parameter, edit artifacts, or add checklist items. Keep the plan strictly within the approved scope and include verification.")
             if !planning, planningRecommendationTaskID == task.id {
                 planningRecommendationTaskID = nil
                 projects[i].developmentQueuePaused = true
@@ -3686,7 +3713,7 @@ import Combine
         let passes = ImprovementPass.queue(task.approvedRoutines, automatic: true)
         let accepted = await startDevelopment(brief: task.brief, passes: passes, routineOnly: false,
             referenceImages: task.images.map { URL(fileURLWithPath: $0) }, workItemID: task.workItemID,
-            expectedReferenceHashes: task.referenceHashes, queuedTaskID: task.id, shortTitle: task.title,
+            additionalWorkItemIDs: task.additionalWorkItemIDs, expectedReferenceHashes: task.referenceHashes, queuedTaskID: task.id, shortTitle: task.title,
             originalRequest: task.brief != nil && task.brief != task.originalRequest ? task.originalRequest : nil,
             buildInstallApproval: task.buildInstallApproval)
         if runOnce, accepted, (building || hasWaitingDevelopmentTasks),
@@ -3754,7 +3781,7 @@ import Combine
             let approved = task.approvedRoutines ?? (task.includeRoutines ? project.routines.filter { $0.automatic && $0.valid } : [])
             return await startDevelopment(brief: task.brief, passes: ImprovementPass.queue(approved, automatic: true),
                                           routineOnly: false, referenceImages: task.referenceImages.map { URL(fileURLWithPath: $0) },
-                                          workItemID: task.workItemID, expectedReferenceHashes: hashes,
+                                          workItemID: task.workItemID, additionalWorkItemIDs: task.additionalWorkItemIDs, expectedReferenceHashes: hashes,
                                           shortTitle: task.shortTitle, originalRequest: task.originalRequest,
                                           retrying: true, buildInstallApproval: task.buildInstallApproval)
         }
@@ -3772,11 +3799,13 @@ import Combine
     }
 
     /// Open the development thread and keep ownership until every authorized pass ends.
-    @discardableResult private func startDevelopment(brief: String?, passes: [ImprovementPass], routineOnly: Bool, referenceImages: [URL] = [], workItemID: UUID? = nil, expectedReferenceHashes: [String: String]? = nil, queuedTaskID: UUID? = nil, shortTitle: String? = nil, originalRequest: String? = nil, retrying: Bool = false, buildInstallApproval: BuildInstallApproval? = nil) async -> Bool {
+    @discardableResult private func startDevelopment(brief: String?, passes: [ImprovementPass], routineOnly: Bool, referenceImages: [URL] = [], workItemID: UUID? = nil, additionalWorkItemIDs: [UUID]? = nil, expectedReferenceHashes: [String: String]? = nil, queuedTaskID: UUID? = nil, shortTitle: String? = nil, originalRequest: String? = nil, retrying: Bool = false, buildInstallApproval: BuildInstallApproval? = nil) async -> Bool {
         guard connected, !busy, let i = index, !routineOnly || !passes.isEmpty else { return false }
-        if let workItemID {
-            guard let item = projects[i].improvementWorkItems?.first(where: { $0.id == workItemID }),
-                  [.suggested, .pending, .blocked].contains(item.status) else {
+        let linkedWorkItemIDs = [workItemID].compactMap { $0 } + (additionalWorkItemIDs ?? [])
+        for identifier in linkedWorkItemIDs {
+            guard let item = projects[i].improvementWorkItems?.first(where: { $0.id == identifier }),
+                  [.suggested, .pending, .blocked].contains(item.status) ||
+                    (retrying && linkedWorkItemIDs.count > 1 && item.status == .completed) else {
                 error = "This next step is no longer open. Review the checklist before starting development."
                 if let queuedTaskID { requireQueuedTaskReview(queuedTaskID, reason: "The linked recommendation is no longer open.") }
                 return false
@@ -3882,7 +3911,7 @@ import Combine
         projects[i].buildSummary = nil; projects[i].historyNote = nil; projects[i].buildEndReason = nil
         projects[i].buildActivityWarning = false
         projects[i].lastBuildFailureTurnID = nil
-        projects[i].developmentTaskRun = routineOnly ? nil : DevelopmentTaskRun(brief: brief, referenceImages: referencePaths, referenceHashes: approvedReferenceHashes, includeRoutines: !passes.isEmpty, workItemID: workItemID, queuedTaskID: queuedTaskID, shortTitle: shortTitle,
+        projects[i].developmentTaskRun = routineOnly ? nil : DevelopmentTaskRun(brief: brief, referenceImages: referencePaths, referenceHashes: approvedReferenceHashes, includeRoutines: !passes.isEmpty, workItemID: workItemID, additionalWorkItemIDs: additionalWorkItemIDs, queuedTaskID: queuedTaskID, shortTitle: shortTitle,
                                                                                            approvedRoutines: passes.filter { $0.number == 1 }.map(\.routine),
                                                                                            originalRequest: originalRequest, buildInstallApproval: buildInstallApproval)
         projects[i].improvementProgress = passes.isEmpty ? nil : "\(passes.count) improvement \(passes.count == 1 ? "pass" : "passes") queued"
@@ -4188,6 +4217,7 @@ import Combine
             if building, let i = index, projects[i].improvementProgress != nil { projects[i].improvementProgress = "Stopping improvement sequence…"; persist() }
         }
         guard !buildInterruptSent, let thread = buildThread, let turn = buildTurn else { return }
+        let runID = buildRunID
         buildInterruptSent = true
         if let i = index {
             projects[i].events.append("Development interrupt requested · Stop control")
@@ -4197,7 +4227,10 @@ import Combine
             _ = try await relay.request("turn/interrupt", ["threadId": thread, "turnId": turn])
             watchStopConfirmation(thread: thread, turn: turn, kind: .build)
         } catch {
-            if building, buildTurn == turn { currentActivity = "Could not stop. Retry Stop."; buildInterruptSent = false }
+            guard building, buildRunID == runID, buildThread == thread, buildTurn == turn else { return }
+            if await recoverLiveDevelopmentTerminal(thread: thread, turn: turn) { return }
+            guard building, buildRunID == runID, buildThread == thread, buildTurn == turn else { return }
+            currentActivity = "Could not stop. Retry Stop."; buildInterruptSent = false
             if approval != nil { approvalError = redacted(error.localizedDescription) }
             else { report(error) }
         }
@@ -4531,8 +4564,10 @@ import Combine
         return writeClipboard(prefix + handoff)
     }
 
-    /// Present actual server requests serially and pause routine time while awaiting a decision.
+    /// Present each pending server request once and pause routine time while awaiting a decision.
     private func enqueueApproval(_ request: Approval) {
+        guard pendingApproval?.matchesServerRequest(request.requestID) != true,
+              !approvalQueue.contains(where: { $0.matchesServerRequest(request.requestID) }) else { return }
         if hasActiveProductTest {
             if pendingApproval == nil { approvalError = nil; pendingApproval = request } else { approvalQueue.append(request) }
             activeProductTestActivity = "Waiting for your input"
@@ -4906,7 +4941,7 @@ import Combine
                 } else {
                     routineDiscoveryReason = reason
                     if routineDiscoveryReason == nil, pass.routine.requiresImplementationEvidence, !routineTurnEvidence.hasConcreteChanges {
-                        routineDiscoveryReason = "The previous pass recorded no file or artwork changes. Prioritize implementing the next actionable finding and reuse its existing verification evidence where applicable"
+                        routineDiscoveryReason = "Blueprint did not receive a file-change or artwork event for the previous pass. If its report describes edits, use the report and current workspace to avoid repeating them. Prioritize the next actionable finding and reuse applicable verification evidence"
                     }
                     if pendingPasses.first?.routine.id != pass.routine.id {
                         if let next = timing.continuation(after: pass) {
@@ -5133,8 +5168,8 @@ import Combine
         if method == "serverRequest/resolved", building,
            let thread = buildThread, params["threadId"] as? String == thread,
            let id = params["requestId"] {
-            approvalQueue.removeAll { $0.computerApp != nil && $0.matchesServerRequest(id) }
-            if let request = approval, request.computerApp != nil, request.matchesServerRequest(id) {
+            approvalQueue.removeAll { $0.matchesServerRequest(id) }
+            if approval?.matchesServerRequest(id) == true {
                 advanceApprovalQueue()
             }
             return
@@ -5143,8 +5178,6 @@ import Combine
             if method == "mcpServer/elicitation/request", building, !stopBuildRequested,
                TurnRouting.accepts(params, thread: buildThread, turn: buildTurn, previous: previousBuildTurn, submitting: submittingBuildTurn),
                let request = Approval.computerUse(requestID: id, params: params) {
-                guard approval?.matchesServerRequest(id) != true,
-                      !approvalQueue.contains(where: { $0.matchesServerRequest(id) }) else { return }
                 enqueueApproval(request)
                 return
             }
@@ -5567,7 +5600,8 @@ import Combine
            let args = params["arguments"] as? JSON, let raw = args["brief"] as? String,
            let request = project?.messages.last(where: { $0.role == "user" && $0.status == "pending" }) {
             let brief = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !brief.isEmpty, brief.count <= 12_000 {
+            let batched = project?.developmentQueue?.first(where: { $0.id == planningRecommendationTaskID })?.isRecommendationBatch == true
+            if !brief.isEmpty, brief.count <= 12_000, !batched || brief.utf8.count <= RecommendationBatch.planBudget {
                 do {
                     var workItemID: UUID?
                     var shortTitle: String?
@@ -6265,7 +6299,7 @@ extension Workspace {
         }
         if let requestID = event["id"] {
             if !productTestStopping, method == "mcpServer/elicitation/request", let request = Approval.computerUse(requestID: requestID, params: params) {
-                if pendingApproval?.matchesServerRequest(requestID) != true && !approvalQueue.contains(where: { $0.matchesServerRequest(requestID) }) { enqueueApproval(request) }
+                enqueueApproval(request)
             } else if !productTestStopping, method == "item/tool/requestUserInput" {
                 enqueueApproval(Approval(requestID: requestID, description: "The Test agent needs input about its isolated test environment.", method: method, questions: params["questions"] as? [JSON] ?? []))
             } else {

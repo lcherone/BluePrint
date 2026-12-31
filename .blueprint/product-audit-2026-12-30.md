@@ -18,12 +18,12 @@ The findings and acceptance criteria below retain the original audit evidence. U
 | AUD-02 | Verified fix. Relative workbook links and section routing passed focused checks, and native clicks reached both same-document and nested document heading targets. [Evidence](state.md#workbook-lifecycle-and-optimisation-30-december-2026) |
 | AUD-03 | Saved delivery warnings implemented and focused recovery checks passed. Native comparison of the warning surfaces remains open. [Evidence](state.md#saved-delivery-warnings-30-december-2026) |
 | AUD-04 | Implemented and verified with the shared classifier, inspector and Workspace recovery fixtures. Live application interaction was outside the recorded verification. [Evidence](state.md#verification-command-evidence) |
-| AUD-05 | Atomic local installer publication implemented and disposable installation checks recorded. Review current installer evidence for remaining acceptance. [Evidence](state.md#local-installer-publication) |
+| AUD-05 | Atomic local installer publication and candidate process-inspection safeguards have disposable checks. Reviewed installation from the running app remains open. [Installer evidence](state.md#local-installer-publication) · [Candidate evidence](state.md#candidate-publication-and-workbook-review--revision-c86740dab4ee) |
 | AUD-06 | Empty routine setup implemented and focused checks passed. Complete the native appearance, compact-height and keyboard acceptance scenarios. [Evidence](state.md#build-reading-geometry-and-routine-setup) |
 | AUD-07 | Compact Build token presentation improved. Pane-proportion stability and the full native acceptance remain outstanding. [Evidence](state.md#build-inspector-layout-and-live-tail) |
-| AUD-08 | Outstanding reference-image ownership and cleanup workflow. |
+| AUD-08 | Proposed reference-image ownership and cleanup workflow. Ownership and discard policy require a product decision. |
 | AUD-09 | Verified improvement. Measured repeated text and raster history, implemented reviewed older-history cleanup, passed focused retention and recovery tests, and verified native previews from Workbook and Storage. [Evidence](state.md#workbook-revision-history-storage) |
-| AUD-10 | Partial documentation refresh. README and the user guide now describe workbook discovery, coverage, optimisation and undo. Complete the wider recommendation documentation and current native screenshots. |
+| AUD-10 | Partial documentation refresh. README and the user guide describe workbook lifecycle, recommendation approvals and batching, the shared private store and the local update menu. The README quick start now checks Swift, Cargo and Python and distinguishes candidate compilation from manual installation. A local file-target scan passed. Current native screenshots and rendered light, dark and narrow layout checks remain open. |
 
 The [confirmed workbook lifecycle](product.md#workbook-lifecycle-and-optimisation) is now a core product requirement. Its implementation and actual managed/native verification are tracked in [current state](state.md#workbook-lifecycle-and-optimisation-30-december-2026).
 

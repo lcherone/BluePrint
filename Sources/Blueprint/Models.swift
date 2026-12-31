@@ -977,6 +977,77 @@ enum DevelopmentTaskOutcome: String, Codable {
     }
 }
 
+/// Bound related approved findings to one writer turn and interpret its individual delivery evidence.
+enum RecommendationBatch {
+    static let maximumCount = 5
+    static let scopeBudget = 10_000
+    static let planBudget = 4_000
+    static let resultPrefix = "Blueprint finding result: "
+
+    /// Group compatible findings within the same priority, preserving the first occurrence of each group.
+    static func groups(_ items: [ImprovementWorkItem], findings: [ProductTestFinding]) -> [[ImprovementWorkItem]] {
+        var groups: [[ImprovementWorkItem]] = []
+        var keys: [String?] = []
+        for item in items {
+            let key = similarityKey(item, finding: findings.first { $0.id == item.id })
+            if let key, let index = groups.indices.reversed().first(where: {
+                keys[$0] == key && groups[$0][0].effectivePriority == item.effectivePriority &&
+                groups[$0].count < maximumCount && brief(groups[$0] + [item]).utf8.count <= scopeBudget
+            }) {
+                groups[index].append(item)
+            } else {
+                groups.append([item])
+                keys.append(key)
+            }
+        }
+        return groups
+    }
+
+    /// Prefer a precise shared source path, falling back to a matching Test area and discipline.
+    private static func similarityKey(_ item: ImprovementWorkItem, finding: ProductTestFinding?) -> String? {
+        let evidence = finding?.evidence ?? item.suggestion?.reason ?? ""
+        let pattern = #"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9]*"#
+        let classification = finding.map { "\($0.discipline.lowercased())|\($0.method.rawValue)" }
+            ?? (item.suggestion?.scope.rawValue ?? "")
+        if let range = evidence.range(of: pattern, options: .regularExpression) {
+            return "file:\(evidence[range])|\(classification)"
+        }
+        if let finding, !finding.area.isEmpty, !finding.discipline.isEmpty {
+            return "area:\(finding.area.lowercased())|\(classification)"
+        }
+        return nil
+    }
+
+    /// Preserve each approved finding's full evidence and identifier in the shared scope.
+    static func brief(_ items: [ImprovementWorkItem]) -> String {
+        let scopes = items.compactMap { item in
+            item.recommendationTaskContext.map { "Finding \(item.id.uuidString):\n" + $0 }
+        }.joined(separator: "\n\n")
+        return request(for: items.count) + "\n\n" + scopes
+    }
+
+    /// Provide the same batch heading for the approval record and its byte budget.
+    static func request(for count: Int) -> String {
+        "Implement \(count) related approved findings."
+    }
+
+    /// Accept one explicit, nonempty evidence record for each exact finding identifier.
+    static func results(in summary: String) -> [UUID: (outcome: DevelopmentTaskOutcome, evidence: String)] {
+        var results: [UUID: (outcome: DevelopmentTaskOutcome, evidence: String)] = [:]
+        var seen: Set<UUID> = []
+        for line in summary.split(whereSeparator: \.isNewline) where line.hasPrefix(resultPrefix) {
+            let fields = line.dropFirst(resultPrefix.count).split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard let first = fields.first, let id = UUID(uuidString: first) else { continue }
+            guard seen.insert(id).inserted else { results.removeValue(forKey: id); continue }
+            guard fields.count == 3, let outcome = DevelopmentTaskOutcome(rawValue: fields[1]),
+                  outcome != .unconfirmed, !fields[2].isEmpty else { continue }
+            results[id] = (outcome, PlannerContext.bounded(fields[2], bytes: 2000))
+        }
+        return results
+    }
+}
+
 /// Persist the original request and the primary turn identity for explicit retry and history recovery.
 struct DevelopmentTaskRun: Codable {
     let brief: String?
@@ -990,6 +1061,8 @@ struct DevelopmentTaskRun: Codable {
     var workbookDeliveryOutcome: DevelopmentTaskOutcome?
     var observedWork: Bool?
     var workItemID: UUID?
+    var additionalWorkItemIDs: [UUID]?
+    var linkedWorkItemIDs: [UUID] { [workItemID].compactMap { $0 } + (additionalWorkItemIDs ?? []) }
     var queuedTaskID: UUID?
     var shortTitle: String?
     var approvedRoutines: [ImprovementRoutine]?
@@ -1025,6 +1098,9 @@ struct QueuedDevelopmentTask: Codable, Identifiable, Equatable {
     let images: [String]
     var includeRoutines: Bool
     let workItemID: UUID?
+    var additionalWorkItemIDs: [UUID]?
+    var linkedWorkItemIDs: [UUID] { [workItemID].compactMap { $0 } + (additionalWorkItemIDs ?? []) }
+    var isRecommendationBatch: Bool { linkedWorkItemIDs.count > 1 }
     var revision: String
     var referenceHashes: [String: String]
     var approvedRoutines: [ImprovementRoutine]
@@ -1144,12 +1220,12 @@ struct Project: Codable, Identifiable {
 
     /// Identify an open recommendation already reserved for a future development turn.
     func hasQueuedRecommendation(_ id: UUID) -> Bool {
-        developmentQueue?.contains { $0.workItemID == id } == true
+        developmentQueue?.contains { $0.linkedWorkItemIDs.contains(id) } == true
     }
 
     /// Checklist suggestions reserved for separately approved development tasks.
     var queuedRecommendationIDs: Set<UUID> {
-        Set((developmentQueue ?? []).compactMap(\.workItemID))
+        Set((developmentQueue ?? []).flatMap(\.linkedWorkItemIDs))
     }
 
     /// Keep approved scoped tasks ahead of general builds without moving a pending submission.
@@ -1280,7 +1356,15 @@ struct Project: Codable, Identifiable {
     mutating func recordTaskOutcome(turn: String, state: String, summary: String) -> DevelopmentTaskOutcome? {
         guard state == "completed", developmentTaskRun?.turnID == turn else { return nil }
         if summary.isEmpty, let previous = developmentTaskRun?.deliveryOutcome { return previous }
-        let reported = DevelopmentTaskOutcome.reported(in: summary)
+        var reported = DevelopmentTaskOutcome.reported(in: summary)
+        let linked = developmentTaskRun?.linkedWorkItemIDs ?? []
+        if linked.count > 1, reported == .complete {
+            let results = RecommendationBatch.results(in: summary)
+            let declarationCount = summary.split(whereSeparator: \.isNewline).count { $0.hasPrefix(RecommendationBatch.resultPrefix) }
+            if declarationCount != linked.count || !linked.allSatisfy({ results[$0]?.outcome == .complete }) {
+                reported = .unconfirmed
+            }
+        }
         developmentTaskRun?.outcome = reported
         if developmentTaskRun?.brief == nil, workbookCoverage?.turnID == turn {
             developmentTaskRun?.workbookDeliveryOutcome = workbookCoverage?.deliveryOutcome
@@ -1300,19 +1384,31 @@ struct Project: Codable, Identifiable {
 
     /// Only a confirmed, explicitly started suggestion task can update its linked finding.
     mutating func recordSuggestedTaskResult(turn: String, state: String, summary: String, outcome: DevelopmentTaskOutcome?) {
-        guard developmentTaskRun?.turnID == turn, let identifier = developmentTaskRun?.workItemID,
-              let index = improvementWorkItems?.firstIndex(where: { $0.id == identifier }),
-              improvementWorkItems?[index].status != .dismissed,
-              improvementWorkItems?[index].suggestion?.resolvedTaskTurn != turn else { return }
-        if state == "completed", outcome == .complete {
-            improvementWorkItems?[index].status = .completed
-            let detail = Self.readableDevelopmentReport(summary)
-            if !detail.isEmpty { improvementWorkItems?[index].detail = PlannerContext.bounded(detail, bytes: 2000) }
-        } else if improvementWorkItems?[index].status != .completed {
-            improvementWorkItems?[index].status = outcome == .blocked || state == "failed" ? .blocked : .pending
-        }
-        if state != "completed" || !summary.isEmpty {
-            improvementWorkItems?[index].suggestion?.resolvedTaskTurn = turn
+        guard let run = developmentTaskRun, run.turnID == turn else { return }
+        let linked = run.linkedWorkItemIDs
+        let results = linked.count > 1 ? RecommendationBatch.results(in: summary) : [:]
+        for identifier in linked {
+            guard let index = improvementWorkItems?.firstIndex(where: { $0.id == identifier }),
+                  improvementWorkItems?[index].status != .dismissed,
+                  improvementWorkItems?[index].suggestion?.resolvedTaskTurn != turn else { continue }
+            let individual = results[identifier]
+            let delivered = linked.count == 1 ? outcome == .complete :
+                run.observedWork == true && outcome != nil && outcome != .unconfirmed && individual?.outcome == .complete
+            if state == "completed", delivered {
+                improvementWorkItems?[index].status = .completed
+                let detail = individual?.evidence ?? Self.readableDevelopmentReport(summary)
+                if !detail.isEmpty { improvementWorkItems?[index].detail = PlannerContext.bounded(detail, bytes: 2000) }
+            } else if improvementWorkItems?[index].status != .completed {
+                let confirmedIndividual = state == "completed" && outcome != nil && outcome != .unconfirmed ? individual : nil
+                let blocked = confirmedIndividual.map { $0.outcome == .blocked } ?? (outcome == .blocked || state == "failed")
+                improvementWorkItems?[index].status = blocked ? .blocked : .pending
+                if let individual = confirmedIndividual {
+                    improvementWorkItems?[index].detail = individual.evidence
+                }
+            }
+            if state != "completed" || !summary.isEmpty {
+                improvementWorkItems?[index].suggestion?.resolvedTaskTurn = turn
+            }
         }
     }
 
@@ -1320,7 +1416,7 @@ struct Project: Codable, Identifiable {
     static func readableDevelopmentReport(_ summary: String) -> String {
         ImprovementWorkItem.removingSuggestionRecords(ActivityText.agentNarrative(summary)).split(separator: "\n", omittingEmptySubsequences: false)
             .filter {
-                !$0.hasPrefix("Blueprint routine result: ") && !$0.hasPrefix(DevelopmentTaskOutcome.reportPrefix) && !$0.hasPrefix(WorkbookCoverage.reportPrefix)
+                !$0.hasPrefix("Blueprint routine result: ") && !$0.hasPrefix(DevelopmentTaskOutcome.reportPrefix) && !$0.hasPrefix(WorkbookCoverage.reportPrefix) && !$0.hasPrefix(RecommendationBatch.resultPrefix)
             }
             .map { line in
                 let prefix = "Blueprint work item: "
@@ -1467,10 +1563,11 @@ struct Project: Codable, Identifiable {
             if let queuedTaskID = developmentTaskRun?.queuedTaskID {
                 removeConfirmedQueuedTask(queuedTaskID)
             }
-            if let workItemID = developmentTaskRun?.workItemID,
-               let index = improvementWorkItems?.firstIndex(where: { $0.id == workItemID }),
-               let status = improvementWorkItems?[index].status, [.suggested, .pending, .blocked].contains(status) {
-                improvementWorkItems?[index].status = .working
+            for workItemID in developmentTaskRun?.linkedWorkItemIDs ?? [] {
+                if let index = improvementWorkItems?.firstIndex(where: { $0.id == workItemID }),
+                   let status = improvementWorkItems?[index].status, [.suggested, .pending, .blocked].contains(status) {
+                    improvementWorkItems?[index].status = .working
+                }
             }
         }
         if buildSubmissionPending == true, buildTurnID != turn, let pendingBuildRevision {
@@ -1619,6 +1716,12 @@ enum VerificationCommandKind {
         exitCode == 0 && classify(command)?.attributable == true
     }
 
+    /// Derive recognition and exit evidence from one classification of a saved command.
+    static func evidence(_ command: String, exitCode: Int?) -> (recognized: Bool, confirmed: Bool) {
+        guard let classification = classify(command) else { return (false, false) }
+        return (true, exitCode == 0 && classification.attributable)
+    }
+
     /// Read an explicit integer exit code from the server item.
     static func reportedExitCode(_ item: JSON) -> Int? {
         guard AccountAccess.reportedBoolean(item["exitCode"]) == nil else { return nil }
@@ -1678,10 +1781,23 @@ enum VerificationCommandKind {
                 comment = true
             } else if character == " " || character == "\t" {
                 finishWord()
-            } else if [";", "&", "|", "\n"].contains(character) {
+            } else if [";", "&", "|", ">", "\n"].contains(character) {
+                if character == ">", literal, started, word == "2" {
+                    word = ""
+                    started = false
+                    tokens.append(.separator("2>"))
+                    adjacentOperator = character
+                    continue
+                }
                 finishWord()
                 // Only adjacent operator characters form a compound shell operator.
-                if previousOperator == character && (character == "&" || character == "|") {
+                if previousOperator == ">", character == "&", tokens.last == .separator("2>") {
+                    tokens.removeLast()
+                    tokens.append(.separator("2>&"))
+                } else if previousOperator == ">", character == ">", tokens.last == .separator(">") {
+                    tokens.removeLast()
+                    tokens.append(.separator(">>"))
+                } else if previousOperator == character && (character == "&" || character == "|") {
                     tokens.removeLast()
                     tokens.append(.separator(String(repeating: String(character), count: 2)))
                 } else {
@@ -1709,10 +1825,20 @@ enum VerificationCommandKind {
         var segments: [([Token], String)] = []
         var words: [Token] = []
         var separator = ""
+        var outputRedirect: String?
         for token in tokens {
+            if let redirect = outputRedirect {
+                guard case .word(let target, _) = token, !target.isEmpty,
+                      redirect != "2>&" || target == "1" else { return nil }
+                outputRedirect = nil
+                continue
+            }
             switch token {
             case .word:
                 words.append(token)
+            case .separator(let operation) where [">", ">>", "2>", "2>&"].contains(operation):
+                guard !words.isEmpty else { return nil }
+                outputRedirect = operation
             case .separator(let operation):
                 if !words.isEmpty {
                     segments.append((words, separator))
@@ -1723,6 +1849,7 @@ enum VerificationCommandKind {
                 }
             }
         }
+        guard outputRedirect == nil else { return nil }
         if !words.isEmpty { segments.append((words, separator)) }
         var kinds: [Self] = []
         var attributable = words.isEmpty ? separator.isEmpty || separator == ";" || separator == "\n" : true
@@ -1792,10 +1919,17 @@ enum VerificationCommandKind {
             })) { return nil }
         switch executable {
         case "test.sh": return .tests
-        case "pytest": return .tests
+        case "pytest": return arguments.contains(where: ["--collect-only", "--collectonly", "--co"].contains) ? nil : .tests
         case "build.sh": return .build
         case "cargo", "swift":
-            if subcommand == "test" { return .tests }
+            if subcommand == "test" {
+                let options = arguments.dropFirst().prefix { $0 != "--" }
+                if executable == "cargo", options.contains("--no-run") { return .compilation }
+                if executable == "cargo", let separator = arguments.firstIndex(of: "--"),
+                   arguments.dropFirst(separator + 1).contains("--list") { return nil }
+                if executable == "swift", options.contains("--list-tests") || arguments.dropFirst().first == "list" { return nil }
+                return .tests
+            }
             if subcommand == "build" { return .build }
             if subcommand == "check" { return .compilation }
         case "npm", "pnpm", "yarn":
@@ -1830,7 +1964,9 @@ enum VerificationCommandKind {
         case "python", "python3":
             let target = arguments.drop(while: { ["-I", "-B", "-E", "-s", "-S", "-u", "-O", "-OO", "-P", "-q"].contains($0) })
             let subcommand = target.first ?? ""
-            if subcommand == "-m", target.dropFirst().first.map({ ["unittest", "pytest"].contains($0) }) == true { return .tests }
+            if subcommand == "-m", let module = target.dropFirst().first, ["unittest", "pytest"].contains(module) {
+                return module == "unittest" ? .tests : classifyExecutable(module, arguments: Array(target.dropFirst(2)))
+            }
             let filename = (subcommand as NSString).lastPathComponent
             let path = subcommand.hasPrefix("./") ? String(subcommand.dropFirst(2)) : subcommand
             if filename == "smoke_check.py" { return .checks }
@@ -1976,8 +2112,14 @@ struct ImprovementTiming {
               lines[footer + 1] == "<citation_entries>",
               let entriesEnd = lines[footer...].firstIndex(of: "</citation_entries>"),
               lines[entriesEnd + 1] == "<rollout_ids>",
-              lines[lines.count - 2] == "</rollout_ids>" else { return lines[...] }
-        return lines[..<footer]
+              lines[lines.count - 2] == "</rollout_ids>",
+              lines[entriesEnd + 2..<(lines.count - 2)].allSatisfy({ UUID(uuidString: String($0)) != nil }) else {
+            return lines[...]
+        }
+        let reportEnd = lines[..<footer].lastIndex {
+            !$0.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+        return reportEnd.map { lines[...$0] } ?? lines[..<0]
     }
 
     /// Recognize the supported values only on the terminal report line.
@@ -2084,8 +2226,7 @@ struct WorkbookCoverage: Codable, Equatable {
         var detail: String?
     }
 
-    private struct Record: Decodable {
-        let path: String
+    private struct Record {
         let status: Status
         let detail: String
     }
@@ -2111,13 +2252,19 @@ struct WorkbookCoverage: Codable, Equatable {
         terminal = state
         guard state == "completed", evidenceAvailable else { return }
         var records: [String: Record] = [:]
+        var seen: Set<String> = []
         var duplicates: Set<String> = []
         for line in summary.split(whereSeparator: \.isNewline) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard trimmed.hasPrefix(Self.reportPrefix),
-                  let record = try? JSONDecoder().decode(Record.self, from: Data(trimmed.dropFirst(Self.reportPrefix.count).utf8)),
-                  !record.detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            if records.updateValue(record, forKey: record.path) != nil { duplicates.insert(record.path) }
+                  let fields = (try? JSONSerialization.jsonObject(with: Data(trimmed.dropFirst(Self.reportPrefix.count).utf8))) as? [String: Any],
+                  let path = fields["path"] as? String else { continue }
+            // Count every attributable declaration before validating its result.
+            if !seen.insert(path).inserted { duplicates.insert(path) }
+            guard let rawStatus = fields["status"] as? String, let status = Status(rawValue: rawStatus),
+                  let detail = fields["detail"] as? String,
+                  !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            records[path] = Record(status: status, detail: detail)
         }
         for index in entries.indices {
             let path = entries[index].path
@@ -2810,13 +2957,24 @@ enum ArtifactLinkDestination: Equatable {
 }
 
 /// Read candidate metadata directly from disk so replacing a bundle at the same path is observable.
-enum LocalUpdateMetadata {
-    static func buildDate(at candidate: URL) throws -> String? {
+struct LocalUpdateMetadata: Equatable, Sendable {
+    let version: String
+    let build: Int
+    let date: String
+
+    var label: String { "\(version) build \(build) (\(date))" }
+
+    /// Read the release, build and date from the current bundle contents.
+    static func read(at candidate: URL) throws -> Self? {
         let plist = candidate.appendingPathComponent("Contents/Info.plist")
         let data = try Data(contentsOf: plist)
         let info = try PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any]
-        guard info?["CFBundleIdentifier"] as? String == "local.blueprint.desktop" else { return nil }
-        return info?["BlueprintBuildDate"] as? String
+        guard info?["CFBundleIdentifier"] as? String == "local.blueprint.desktop",
+              let version = info?["CFBundleShortVersionString"] as? String,
+              let rawBuild = info?["CFBundleVersion"] as? String,
+              let build = Int(rawBuild), build > 0, String(build) == rawBuild,
+              let date = info?["BlueprintBuildDate"] as? String else { return nil }
+        return Self(version: version, build: build, date: date)
     }
 }
 

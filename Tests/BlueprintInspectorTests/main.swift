@@ -397,6 +397,21 @@ import Network
         precondition(command.failureDetail == "Tests.swift:10: error: expected output")
         precondition(command.raw.contains("./scripts/build.sh"))
         precondition(BuildActivity("Command · failed\npython3 fixture.py\nExit code: 3").failureDetail == "Exit code: 3")
+        let legacyWindowsOutput = BuildActivity("Command · failed\npython3 fixture.py\nExit code: 3\r\n")
+        precondition(legacyWindowsOutput.failureDetail == "Exit code: 3")
+        let malformedExitLine = BuildActivity("Command · failed\npython3 fixture.py\nExit status: unknown: 7\nExit status: 3")
+        precondition(malformedExitLine.failureDetail == "Exit status: 3")
+        let recordedWindowsOutput = BuildActivity.commandActivity(command: "python3 fixture.py",
+            status: "failed", exitCode: 3, output: "Error: missing résumé\r\nOther output\r\n")
+        precondition(BuildActivity(recordedWindowsOutput).failureDetail == "Error: missing résumé")
+        let quietFailure = BuildActivity.commandActivity(command: "python3 fixture.py",
+            status: "failed", exitCode: 3, output: "")
+        precondition(BuildActivity(quietFailure).failureDetail == "Exit code: 3")
+        let summarizedFailure = BuildActivity.commandActivity(command: "./scripts/test.sh",
+            status: "failed", exitCode: nil, output: "10 failed")
+        precondition(BuildActivity(summarizedFailure).failureDetail == "10 failed")
+        let testFailure = BuildActivity("Command · failed\n./scripts/test.sh\n42 passed, 0 failed\n32 passed, 10 failed")
+        precondition(testFailure.failureDetail == "32 passed, 10 failed")
         let framedFailure = BuildActivity.commandActivity(command: "printf 'error: example'\n./scripts/test.sh",
             status: "failed", exitCode: 3, output: "One step failed\nExit code: 3\nerror: actual diagnostic")
         precondition(BuildActivity(framedFailure).failureDetail == "error: actual diagnostic",
@@ -405,6 +420,10 @@ import Network
         let verboseFailure = "Command · failed\npython3 fixture.py\nError: " + String(repeating: "x", count: 8_000)
         precondition((BuildActivity(verboseFailure).failureDetail?.count ?? 0) <= 1_201)
         precondition(BuildActivity(verboseFailure).raw == verboseFailure)
+        let exactDiagnostic = "Error: " + String(repeating: "x", count: 1_192) + "👩🏽‍💻"
+        let failureHeader = "Command · failed\npython3 fixture.py\n"
+        precondition(BuildActivity(failureHeader + exactDiagnostic).failureDetail == exactDiagnostic)
+        precondition(BuildActivity(failureHeader + exactDiagnostic + "!").failureDetail == exactDiagnostic + "…")
         precondition(!BuildActivity.isFailure("Failed"), "A terse agent update cannot establish a recorded tool failure.")
         precondition(!BuildActivity.isFailure("The previous approach · failed"), "Narrative two-part updates cannot establish a tool failure.")
         let source = BuildActivity("Command · completed\n/bin/bash -lc 'git diff'\n")
@@ -432,10 +451,18 @@ import Network
         precondition(BuildActivity("Command · completed\npython3 scripts/update.py").title == "Run Python")
         let tool = BuildActivity("image_tool · capture · failed\nError: image unavailable")
         precondition(tool.result == "failed" && tool.failureDetail == "Error: image unavailable")
+        let detailBoundary = String(repeating: "x", count: 1_199) + "👩🏽‍💻"
+        let longTool = BuildActivity("image_tool · capture · failed\r\n\r\n  " + detailBoundary + "extra\r\nLater")
+        precondition(longTool.failureDetail == detailBoundary)
+        precondition(BuildActivity("image_tool · capture · failed\r\nÉchec\r\nLater").failureDetail == "Échec")
         checkToolFailures()
         checkVerificationEvidence()
         let write = BuildActivity("Command · completed\n/bin/zsh -lc 'cat > index.html <<EOF'\n")
         precondition(write.title == "Write file content")
+        let longArguments = String(repeating: "fixture ", count: 500)
+        precondition(BuildActivity("Command · completed\ngit  diff " + longArguments).title == "Inspect source changes")
+        precondition(BuildActivity("Command · completed\nsed  -i " + longArguments).title == "Edit file content")
+        precondition(BuildActivity("Command · completed\ncat " + longArguments + "> result").title == "Write file content")
         let html = BuildActivity("Command · completed\ntidy -errors -quiet index.html && node --check fixture.js\n")
         precondition(html.title == "Validate HTML and script syntax")
         let agent = BuildActivity("Agent /root/quality · completed\ngpt-6.2")
@@ -446,9 +473,14 @@ import Network
         precondition(assignment.title == "Assign follow-up task" && assignment.detail == "Review keyboard navigation")
         let web = BuildActivity("Web search\nfixture query")
         precondition(web.title == "Web search" && web.detail == "fixture query" && web.result == nil && !web.message)
+        let imagePath = "/tmp/fixture-café.png"
+        let imageActivity = BuildActivity("Image generation · completed\n" + imagePath + "\nAdditional output")
+        precondition(imageActivity.detail == imagePath)
         let imageFailure = BuildActivity("Image generation · failed\n\nImage generation unavailable for this account")
         precondition(imageFailure.detail == nil && imageFailure.failureDetail == "Image generation unavailable for this account")
         precondition(BuildActivity("Image generation · failed\n\n").failureDetail == "No additional error details were provided")
+        let imageFailureWithOutput = BuildActivity("Image generation · failed\n\n \t\nÉchec de génération\nTrailing output")
+        precondition(imageFailureWithOutput.failureDetail == "Échec de génération")
         precondition(BuildActivity.isFailure("Dynamic tool · fixture-tool · failed\nUnavailable"))
         let moved = BuildActivity("File changes · completed\nSources/Original.swift\nMove from · Sources/Original.swift\nMove to · Sources/Renamed.swift\n  Update · forged.swift")
         precondition(moved.namedPaths == ["Sources/Original.swift", "Sources/Renamed.swift"])
@@ -494,13 +526,35 @@ import Network
     private static func checkBuildActivityFeed() {
         precondition(BuildActivityGroup.isInspection("Command · completed\nrg -n 'struct Workspace' 'Sources/Blueprint/Workspace.swift'"))
         precondition(BuildActivityGroup.isInspection("Command · completed\nsed -n '3,25p' Sources/Main.swift"))
+        precondition(!BuildActivityGroup.isInspection("Command · completed\nsed -n '' '3,25p' Sources/Main.swift"))
+        precondition(!BuildActivityGroup.isInspection("Command · completed\ngit \"\" status"))
+        precondition(BuildActivityGroup.isInspection("Command · completed\ngit sta''tus"))
+        precondition(BuildActivityGroup.isInspection("Command · completed\ngit\tstatus"))
+        precondition(!BuildActivityGroup.isInspection("Command · completed\ngit\u{00A0}status"))
+        precondition(!BuildActivityGroup.isInspection("Command · completed\nsed -n '3,25p'\u{00A0}Sources/Main.swift"))
+        precondition(BuildActivityGroup.isInspection("Command · completed\nsed -n '3,25p' Sources/My\u{00A0}File.swift"))
+        precondition(!BuildActivityGroup.isInspection("Command · completed\nsed -n '3,25p' # Sources/Main.swift"))
+        precondition(BuildActivityGroup.isInspection("Command · completed\nrg '# heading' docs#draft.md"))
         precondition(BuildActivityGroup.isInspection("Command · completed\n/bin/zsh -lc 'git status --short'"))
+        precondition(BuildActivityGroup.isInspection("Command · completed\n/bin/bash -lc \"sed -n '8p' /dev/null\""))
+        precondition(!BuildActivityGroup.isInspection("Command · completed\n/bin/zsh -lc 'sed -n 8p ' file ''"))
         precondition(!BuildActivityGroup.isInspection("Command · failed\nrg fixture"))
         precondition(!BuildActivityGroup.isInspection("Command · completed\nrg --pre custom fixture"))
+        precondition(!BuildActivityGroup.isInspection("Command · completed\nrg --pre=custom -- fixture"))
+        precondition(!BuildActivityGroup.isInspection("Command · completed\nrg -e -- --pre=custom fixture"))
+        precondition(BuildActivityGroup.isInspection("Command · completed\nrg -- '--pre' fixture"))
+        precondition(!BuildActivityGroup.isInspection("Command · completed\nsed -n '3,25p' Sources/*.swift"))
+        precondition(!BuildActivityGroup.isInspection("Command · completed\ncat file?.txt"))
+        precondition(!BuildActivityGroup.isInspection("Command · completed\ncat /dev/nu[l]l"))
+        precondition(BuildActivityGroup.isInspection("Command · completed\nsed -n '3,25p' 'Sources/[draft]*?.swift'"))
+        precondition(BuildActivityGroup.isInspection("Command · completed\nrg 'todo[0-9]*?' Sources"))
         precondition(!BuildActivityGroup.isInspection("Command · completed\ncat fixture; touch result"))
         precondition(!BuildActivityGroup.isInspection("Command · completed\nsed -n '3,25w result' Sources/Main.swift"))
         precondition(!BuildActivityGroup.isInspection("Command · completed\ncat $(touch result)"))
         precondition(!BuildActivityGroup.isInspection("Command · completed\nrg " + String(repeating: "x", count: 2_000)))
+        let inspectionAtLimit = "Command · completed\nrg " + String(repeating: "👩🏽‍💻", count: 1_197)
+        precondition(BuildActivityGroup.isInspection(inspectionAtLimit))
+        precondition(!BuildActivityGroup.isInspection(inspectionAtLimit + "x"))
         var feed = BuildActivityFeed()
         var history = ["Started: fixture", "Build requested · revision one", "Command · completed\nls",
                        "reasoning: hidden", "Command · completed\nrg fixture", "tools · capture · failed\nUnavailable"]
@@ -553,6 +607,9 @@ import Network
         let failedChecks = BuildActivityFeed.search(failedCommands, excludingSummary: nil, query: "Run tests",
                                                     filter: .failures, allRuns: true)
         precondition(failedChecks.map(\.offset) == [0, 1], "Search must use the same command titles for legacy and framed failures.")
+        let wrappedInspection = "Command · completed\n/bin/zsh -lc 'rg fixture'"
+        precondition(BuildActivityFeed.search([wrappedInspection], excludingSummary: nil, query: "Inspect workspace",
+                                              filter: .commands, allRuns: true).map(\.offset) == [0])
         let previous = BuildActivityFeed.search(history, excludingSummary: "Final summary", query: "rg fixture", filter: .all, allRuns: true)
         precondition(previous.map(\.offset) == [4])
         precondition(BuildActivityFeed.search(history, excludingSummary: "Final summary", query: "rg fixture", filter: .all, allRuns: false).isEmpty)
@@ -729,12 +786,33 @@ import Network
         precondition(empty.groups.isEmpty, "A worker refresh must leave the published snapshot untouched")
         let previous = first!.feed
 
+        let hiddenHistory = initial + ["reasoning: Reviewing activity", "userMessage: Follow-up"]
+        let hidden = await previous.projected(hiddenHistory, excludingSummary: nil)
+        precondition(hidden?.offsetsChanged == false && hidden?.feed.lastFailureOffset == 3)
+        for compact in [false, true] {
+            precondition(hidden?.feed.displayRows(compact: compact, includingEarlier: false, expanded: [])
+                == previous.displayRows(compact: compact, includingEarlier: false, expanded: []))
+        }
+        let hiddenFeed = hidden!.feed
+        let unchangedHiddenHistory = await hiddenFeed.projected(hiddenHistory, excludingSummary: nil)
+        precondition(unchangedHiddenHistory == nil)
+        let afterHidden = await hiddenFeed.projected(hiddenHistory + [command], excludingSummary: nil)
+        precondition(afterHidden?.feed.activity(at: hiddenHistory.count)?.raw == command)
+
         let appended = initial + ["Build requested · revision next", command, "Exact final report"]
         let next = await previous.projected(appended, excludingSummary: appended.last)
         precondition(next?.offsetsChanged == false && next?.feed.currentRunStartOffset == 4)
         precondition(next?.feed.currentGroups.flatMap(\.entries).map(\.offset) == [4, 5])
         precondition(next?.feed.activity(at: 5)?.raw == command)
         precondition(next?.feed.activity(at: 6) == nil, "The terminal summary must stay out of the timeline")
+
+        let extended = appended + [command]
+        let extensionFeed = await next!.feed.projected(extended, excludingSummary: appended.last)
+        precondition(extensionFeed?.feed.activity(at: 6) == nil)
+        precondition(extensionFeed?.feed.activity(at: 7)?.raw == command)
+        let repeated = await extensionFeed!.feed.projected(extended + [appended[6]], excludingSummary: appended.last)
+        precondition(repeated?.feed.activity(at: 6)?.raw == appended[6])
+        precondition(repeated?.feed.activity(at: 8) == nil, "Only the newest occurrence of the saved summary is omitted")
 
         let retained = Array(appended.dropFirst(2)) + [failure]
         let rolled = await next!.feed.projected(retained, excludingSummary: appended.last)
@@ -765,7 +843,9 @@ import Network
         let inspection = "Command · completed\nls"
         let activity = ["Build requested · revision earlier", inspection, inspection,
                         "Build requested · revision current", inspection, inspection, failure, "Final report"]
-        let snapshot = await empty.projected(activity, excludingSummary: activity.last)!.feed
+        let prefix = Array(activity.prefix(5))
+        let prefixFeed = await empty.projected(prefix, excludingSummary: activity.last)!.feed
+        let snapshot = await prefixFeed.projected(activity, excludingSummary: activity.last)!.feed
         let group = snapshot.currentGroups.first(where: \.inspection)!
         let earlierGroup = snapshot.earlierGroups.first(where: \.inspection)!
         for (compact, expanded) in [(false, Set<Int>()), (true, []), (true, [group.id]),

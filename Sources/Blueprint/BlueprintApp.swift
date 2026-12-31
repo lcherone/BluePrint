@@ -118,7 +118,7 @@ final class BlueprintApplicationDelegate: NSObject, NSApplicationDelegate {
                   ArtifactLinkDestination.localUpdateCandidate(root: project.root) == candidate else { return }
             let alert = NSAlert()
             alert.messageText = "Install local Blueprint update?"
-            alert.informativeText = "Running build: \(update.runningDate)\nCandidate build: \(update.candidateDate)\n\n\(candidate.path)\n\nBlueprint saves your workspace, quits, installs the reviewed bundle with a rollback copy, and reopens. Wait for Blueprint to reopen before launching it again."
+            alert.informativeText = "Running build: \(update.running.label)\nCandidate build: \(update.available.label)\n\n\(candidate.path)\n\nBlueprint saves your workspace, quits, installs the reviewed bundle with a rollback copy, and reopens. Wait for Blueprint to reopen before launching it again."
             alert.addButton(withTitle: "Install and restart")
             alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn, workspace.selected == project.id, !workspace.busy,
@@ -161,31 +161,30 @@ extension Workspace {
 }
 
 /// Inspect and stage a signed local candidate using installer code bundled in the running application.
-private struct LocalBlueprintUpdate: Sendable {
+struct LocalBlueprintUpdate: Sendable {
     let candidate: URL
     let destination: URL
-    let runningDate: String
-    let candidateDate: String
+    let running: LocalUpdateMetadata
+    let available: LocalUpdateMetadata
     let codeHash: String
 
-    /// Check bundle identity, build date and signature before presenting the user with the install action.
-    static func inspect(candidate: URL, destination: URL) throws -> Self {
+    /// Check the build sequence and signature before presenting the install action.
+    static func inspect(candidate: URL, destination: URL, runningBundle: URL = Bundle.main.bundleURL) throws -> Self {
         guard candidate.resolvingSymlinksInPath() != destination.resolvingSymlinksInPath(),
-              Bundle.main.bundleIdentifier == "local.blueprint.desktop",
-              let date = try? LocalUpdateMetadata.buildDate(at: candidate),
-              let running = Bundle.main.object(forInfoDictionaryKey: "BlueprintBuildDate") as? String,
-              date > running else {
+              let available = try? LocalUpdateMetadata.read(at: candidate),
+              let running = try? LocalUpdateMetadata.read(at: runningBundle),
+              available.build > running.build else {
             throw BlueprintError(message: "No newer Blueprint bundle was found in the selected project's dist folder. Build the project first from Blueprint.")
         }
         _ = try codeSign(["--verify", "--deep", "--strict", candidate.path])
         let signature = try codeSign(["-d", "--verbose=4", candidate.path])
-        guard try LocalUpdateMetadata.buildDate(at: candidate) == date else {
+        guard try LocalUpdateMetadata.read(at: candidate) == available else {
             throw BlueprintError(message: "The candidate changed during verification. Check for the local update again.")
         }
         guard let line = signature.split(separator: "\n").first(where: { $0.hasPrefix("CDHash=") }) else {
             throw BlueprintError(message: "Could not identify the signed candidate bundle.")
         }
-        return Self(candidate: candidate, destination: destination, runningDate: running, candidateDate: date, codeHash: String(line.dropFirst("CDHash=".count)))
+        return Self(candidate: candidate, destination: destination, running: running, available: available, codeHash: String(line.dropFirst("CDHash=".count)))
     }
 
     /// Execute the platform's signature checker and capture its diagnostic output.
@@ -705,8 +704,8 @@ private struct ImprovementRunOverview: View {
         let allItems = ws.project?.improvementWorkItems ?? []
         let items = allItems.filter(\.isChecklistItem)
         let prepared = Set((ws.project?.preparedTasks ?? []).compactMap(\.workItemID))
-        let activeRecommendation = ws.building ? ws.project?.developmentTaskRun?.workItemID : nil
-        let reserved = prepared.union(ws.project?.queuedRecommendationIDs ?? []).union([activeRecommendation].compactMap { $0 })
+        let activeRecommendations = ws.building ? ws.project?.developmentTaskRun?.linkedWorkItemIDs ?? [] : []
+        let reserved = prepared.union(ws.project?.queuedRecommendationIDs ?? []).union(activeRecommendations)
         let suggestions = ImprovementWorkItem.recommendationPreview(allItems.filter { !reserved.contains($0.id) })
         let hasSuggestionHistory = allItems.contains { $0.suggestion != nil }
         let active = ws.activeImprovementPass
@@ -1330,10 +1329,18 @@ private struct QueuedTaskReviewSheet: View {
             }
             VStack(alignment: .leading, spacing: 5) {
                 Text("Task scope").font(.callout.weight(.medium))
-                BlueprintEditor(text: $brief, placeholder: "Describe the task to implement…")
-                    .frame(height: 200).accessibilityLabel("Task scope")
+                if task.isRecommendationBatch {
+                    ScrollView {
+                        Text(brief).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(height: 200).accessibilityLabel("Approved findings in this batch")
+                    Text("These \(task.linkedWorkItemIDs.count) findings share one approved task. Remove the batch to approve them individually or change their scope.")
+                        .font(.caption).foregroundStyle(BlueprintForm.secondaryText)
+                } else {
+                    BlueprintEditor(text: $brief, placeholder: "Describe the task to implement…")
+                        .frame(height: 200).accessibilityLabel("Task scope")
+                }
             }
-            if passCount > 0 {
+            if passCount > 0 && !task.isRecommendationBatch {
                 Toggle("Include automatic routines (\(passCount) \(passCount == 1 ? "pass" : "passes"))", isOn: $includeRoutines)
                 if includeRoutines && task.includeRoutines && currentRoutines != task.approvedRoutines {
                     Text("This task retains its originally approved routines. New settings apply to newly approved tasks.")
@@ -1366,7 +1373,7 @@ private struct QueuedTaskReviewSheet: View {
                     }
                 }
             }
-            Text("Approving confirms the revised scope against the current specification and references.")
+            Text(task.isRecommendationBatch ? "Confirm the approved findings against the current specification." : "Approving confirms the revised scope against the current specification and references.")
                 .font(.caption).foregroundStyle(BlueprintForm.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
             if let reviewError {

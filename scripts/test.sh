@@ -19,7 +19,7 @@ Usage: ./scripts/test.sh [suite ...]
   workspace        Full Workspace lifecycle and integration checks
   workspace-build-install, workspace-queue, workspace-recommendations,
   workspace-proposals, workspace-delivery, workspace-recovery, workspace-activity,
-  workspace-workbook, workspace-product-test
+  workspace-workbook, workspace-product-test, workspace-routine-duration
                    Focused existing Workspace scenarios
   webkit           Native rendering and network isolation (--webkit-only alias)
   --help           Show available suites
@@ -31,7 +31,7 @@ if [[ $# -eq 0 || ( $# -eq 1 && "$1" == all ) ]]; then
 fi
 for suite in "$@"; do
     case "$suite" in
-        cache|rust|transport|model|relay|view|inspector|build-install|temporary-storage|workspace|workspace-build-install|workspace-queue|workspace-recommendations|workspace-proposals|workspace-delivery|workspace-recovery|workspace-activity|workspace-workbook|workspace-product-test|webkit|--webkit-only) ;;
+        cache|rust|transport|model|relay|view|inspector|build-install|temporary-storage|workspace|workspace-build-install|workspace-queue|workspace-recommendations|workspace-proposals|workspace-delivery|workspace-recovery|workspace-activity|workspace-workbook|workspace-product-test|workspace-routine-duration|webkit|--webkit-only) ;;
         --help|-h) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -112,7 +112,7 @@ run_suite() {
             ensure_helper
             compile_fixture workspace-checks --library Sources/Blueprint/{Models,ProductTesting,MarkdownBlocks,TeamPrompt,Protocol,BuildActivity,BuildAndInstall,TemporaryStorage,Workspace}.swift Tests/BlueprintWorkspaceTests/main.swift
             "$checkdir/workspace-checks" "$helper" "$PWD/Tests/BlueprintWorkspaceTests/mock_codex.py" ;;
-        workspace-build-install|workspace-queue|workspace-recommendations|workspace-proposals|workspace-delivery|workspace-recovery|workspace-activity|workspace-workbook|workspace-product-test)
+        workspace-build-install|workspace-queue|workspace-recommendations|workspace-proposals|workspace-delivery|workspace-recovery|workspace-activity|workspace-workbook|workspace-product-test|workspace-routine-duration)
             ensure_helper
             if [[ ! -x "$checkdir/workspace-focused-checks" ]]; then
                 compile_fixture workspace-focused-checks --library --define BLUEPRINT_WORKSPACE_FOCUSED Sources/Blueprint/{Models,ProductTesting,MarkdownBlocks,TeamPrompt,Protocol,BuildActivity,BuildAndInstall,TemporaryStorage,Workspace}.swift Tests/BlueprintWorkspaceTests/main.swift

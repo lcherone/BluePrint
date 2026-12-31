@@ -27,8 +27,8 @@ extension Workspace {
 
     /// Describe the existing linked task so the recommendation view can expose its actual execution route.
     fileprivate func recommendationDevelopmentStatus(_ id: UUID) -> RecommendationDevelopmentState? {
-        if building, project?.developmentTaskRun?.workItemID == id { return .running }
-        if let task = project?.developmentQueue?.first(where: { $0.workItemID == id }) {
+        if building, project?.developmentTaskRun?.linkedWorkItemIDs.contains(id) == true { return .running }
+        if let task = project?.developmentQueue?.first(where: { $0.linkedWorkItemIDs.contains(id) }) {
             if planningRecommendationTaskID == task.id { return .planning }
             if queuedTaskNeedsReview(task) { return .needsReview }
             if project?.developmentQueuePaused == true { return .paused }
@@ -1434,8 +1434,7 @@ struct BuildInspector: View {
             case let .inspection(offset, count):
                 let expanded = expandedInspectionGroups.contains(offset)
                 Button {
-                    if expanded { expandedInspectionGroups.remove(offset) }
-                    else { expandedInspectionGroups.insert(offset); followLatest = false }
+                    toggleInspectionGroup(offset, expanded: expanded)
                 } label: {
                     HStack {
                         Image(systemName: expanded ? "chevron.down" : "chevron.right")
@@ -1455,6 +1454,23 @@ struct BuildInspector: View {
             }
             Divider().padding(.leading, 32)
         }
+    }
+
+    /// Include a newly expanded group's first step before pausing live following.
+    private func toggleInspectionGroup(_ offset: Int, expanded: Bool) {
+        if expanded {
+            expandedInspectionGroups.remove(offset)
+            return
+        }
+        activityWindow.freeze(total: activityRows(includingEarlier: showEarlierActivity).count)
+        expandedInspectionGroups.insert(offset)
+        let rows = activityRows(includingEarlier: showEarlierActivity)
+        if let header = rows.firstIndex(where: { $0.id == .inspection(offset) }),
+           header + 1 < rows.endIndex {
+            activityWindow.reveal(header + 1 - rows.startIndex, total: rows.count)
+        }
+        activityWindow.freeze(total: rows.count)
+        followLatest = false
     }
 
     private var footer: some View {
@@ -2294,7 +2310,7 @@ struct NextStepSuggestionsView: View {
                     } else if approvableIDs.isEmpty {
                         Text("Every new suggestion already has a saved task draft or approved work.")
                     } else {
-                        Text("Approve eligible new suggestions across all filters for automatic planning and implementation.")
+                        Text("Approve eligible new suggestions across all filters. Related findings can run together in batches of up to five.")
                     }
                 }
                 .font(.callout).foregroundStyle(.secondary)
@@ -2476,7 +2492,7 @@ struct NextStepSuggestionsView: View {
     private func row(_ item: ImprovementWorkItem, suggestion: ImprovementWorkItem.Suggestion, source: Message?) -> some View {
         let developmentStatus = ws.recommendationDevelopmentStatus(item.id)
         let developmentReserved = developmentStatus?.reservesWork == true
-        let queuedTask = ws.project?.developmentQueue?.first(where: { $0.workItemID == item.id })
+        let queuedTask = ws.project?.developmentQueue?.first(where: { $0.linkedWorkItemIDs.contains(item.id) })
         let priorityLabel = item.effectivePriority.rawValue.capitalized + " priority"
         return VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .firstTextBaseline) {

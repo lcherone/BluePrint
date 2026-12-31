@@ -99,7 +99,7 @@ struct ProductTestInspector: View {
             Button("Approve and queue \(approvalIDs.count)") { ws.approveProductTestFindings(approvalIDs) }
             Button("Cancel", role: .cancel) { }
         } message: {
-            Text(approvalIDs.compactMap { id in ws.productTestFindings.first { $0.id == id }?.title }.joined(separator: "\n"))
+            Text(approvalIDs.compactMap { id in ws.productTestFindings.first { $0.id == id }?.title }.joined(separator: "\n") + "\n\nRelated findings may run together in batches of up to five.")
         }
     }
 

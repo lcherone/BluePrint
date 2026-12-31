@@ -82,7 +82,6 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>Blueprint</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.5.10</string>
-<key>CFBundleVersion</key><string>16</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
@@ -98,10 +97,8 @@ lipo "$app/Contents/Resources/blueprint-engine" -verify_arch "$architecture"
 lipo "$app/Contents/Resources/blueprint-build-install" -verify_arch "$architecture"
 codesign --force --sign - "$app/Contents/Resources/blueprint-engine"
 codesign --force --sign - "$app/Contents/Resources/blueprint-build-install"
-codesign --force --sign - "$app"
 codesign --verify --strict "$app/Contents/Resources/blueprint-engine"
 codesign --verify --strict "$app/Contents/Resources/blueprint-build-install"
-codesign --verify --deep --strict "$app"
 
 # The release flow retains its private, previously empty destination.
 if [[ -n "$release_directory" ]]; then
@@ -111,6 +108,5 @@ if [[ -n "$release_directory" ]]; then
         echo "Release destination changed during the build: $destination" >&2
         exit 1
     fi
-    mv "$app" "$destination"
-    echo "$destination"
+    python3 -I scripts/build-snapshot.py "$PWD" --publish-release "$app" "$destination"
 fi

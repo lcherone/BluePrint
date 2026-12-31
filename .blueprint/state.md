@@ -1,5 +1,84 @@
 # Current implementation and evidence
 
+## Candidate publication and workbook review · revision c86740dab4ee
+
+Candidate publication now requires an idle result from process inspection before replacing an existing executable. The direct fixture allowed exit status 1 with empty diagnostic output and rejected a running executable, exit status 1 with a diagnostic, and exit status 2. The fixture checked that the existing executable bytes survived. The Build & Install suite passed for discovery, unsuccessful build and verification, stale candidates, quit failure, signed disposable replacement and candidate-only self-build.
+
+The current scan contains 24 Markdown documents and 17 supporting artifacts. Requirements for planning, workbook maintenance, Build, Test, routines, recommendations, queue and local delivery remain active. The Brand Board selection and system appearance are durable decisions. The other concepts and the five measurement reports retain their design or historical role. Reference-image ownership, optional post-Build Test, active-turn steering, immutable handoff, refresh mechanism and richer preview capabilities remain open or deferred.
+
+The managed Test record has two findings awaiting retest and no entries marked Outstanding confirmed work. The outstanding checks include native pane stability, warning comparisons, recommendation Retry and keyboard focus, VoiceOver, valid and rejected queue drags, native Test presentation and current documentation screenshots. Managed-session incomplete-build queue progression and a sustained one-hour routine still require acceptance. First-frame timing requires a compositor trace tool that is unavailable in this environment.
+
+## Reviewed local candidate build 20 · 30 December 2026
+
+The approved helper ran once and returned success. It built and verified Blueprint 0.5.10 build 20 at `dist/Blueprint.app` at 22:37:11 UTC. Packaging advanced the durable build counter from 19 to 20. Independent strict recursive signature verification passed, and the signed bundle declared `local.blueprint.desktop` and source fingerprint `409d4a4fa4508464c46ccc262ee045bdd7df511c0625f8ebb685923e49c12413`.
+
+The fingerprint matched build 19, so this run reused the recorded regression and WebKit checks below. The installed copy remained at build 19. Installation and relaunch await the user's review through **Check for local Blueprint update…**.
+
+## General specification build · revision 19ddba8f10b1
+
+The recursive workbook inventory found 24 Markdown documents and 17 supporting files. Product, Idea Studio, Test, conversation, interface, queue, recommendations, routines, efficiency and local delivery remain active requirements. The branding selection and native appearance are durable decisions. The five measurement reports and external Test findings copy retain their historical scope. The product audit's current follow-up table governs its original findings. Reference-image ownership, optional post-Build Test, preview interactivity, project-relative preview assets, active-turn steering, refresh mechanism and immutable handoff remain proposals or open decisions. The explicit Brand Board selection remains current while the Studio layout stays exploratory.
+
+Recommendation batch delivery now rejects a completion claim containing extra finding declarations. The model fixture passed for an exact two-finding completion, a missing declaration, an extra unapproved identifier and a partial report retaining its separate complete and blocked outcomes.
+
+Blueprint 0.5.10 build 19 was staged at `dist/Blueprint.app` at 20:35:18 UTC. The build verified source fingerprint `409d4a4fa4508464c46ccc262ee045bdd7df511c0625f8ebb685923e49c12413`. Strict recursive signature verification passed and the bundled icon and mark matched their source assets. Installation and relaunch await local update review.
+
+The regression runner passed all suites through Workspace Product Test, including 20 Rust tests and the Workspace queue, workbook and retest fixtures. The shell sandbox stopped the native WebKit renderer with exit 133. The authorized `./scripts/test.sh --webkit-only` retry passed the 1024- and 390-pixel viewport snapshots, script and network isolation, external navigation blocking and unavailable-state recovery. The Workspace fixture also verified queued continuation after an evidenced incomplete specification turn. Managed-session progression remains open. `xctrace` was unavailable for first-frame measurements.
+
+The two managed findings still require retest through Test. The active acceptance gaps include native pane stability and warning comparisons, recommendation keyboard and VoiceOver flows, valid and rejected queue dragging, first-frame timing, native Test coverage and documentation rendering, and managed one-hour routine delivery and queue progression. Prior evidence remains linked from the index.
+
+## Persistent candidate build numbers · 30 December 2026
+
+The bundle template previously embedded build 16 in every candidate. Build dates and source fingerprints distinguished the resulting bundles, and local update eligibility used the date. Packaging now uses the checkout's durable counter under the publisher lock, writes the build number before final signing and reports the signed bundle metadata. Local update inspection compares numeric build numbers and displays the release version, build number and date.
+
+| Candidate | Build date (UTC) | Code signature hash |
+| --- | --- | --- |
+| Blueprint 0.5.10 build 17 | 20:27:36 | `f187ce3d12648715befbcc985d1bdc070559bbae` |
+| Blueprint 0.5.10 build 18 | 20:29:32 | `53a9fadf458ed67c4d4d762adcceef38288af788` |
+
+Both candidates reported source fingerprint `aad94348cc197e0073763c1870052470097aff95c78232f7146eae8a46b643d2` and passed independent strict recursive signature verification. The second build used fresh compiler output with the first candidate moved out of `dist` and the counter retained. The production inspection code, exercised without launching the app, offered build 18 against builds 17 and 16 and rejected equal and older candidates. Inspection left the counter at 18. The installed app remained build 16 with the same signature. Native menu interaction, installation and relaunch were outside this verification.
+
+The focused model and Build & Install suites passed. A lock contention fixture confirmed that the packaging lock excludes a competing holder.
+
+## Compact Build shell whitespace · 30 December 2026
+
+The current grouping classifier already uses unquoted spaces and tabs to separate shell words and preserves a literal nonbreaking space within a word. The focused inspector suite passed on the current source, covering space- and tab-separated Git status commands, a nonbreaking space in the executable word that keeps the command individually visible, and an inspection command with a nonbreaking space in its filename. Fresh Bash and Zsh argument probes confirmed the same boundaries for all four cases. Source and fixtures were retained as-is, so this verification did not require a new candidate.
+
+## Build inspection disclosure window · 30 December 2026
+
+Expanding a grouped inspection now freezes the current Build history window and brings the first newly revealed step into that window. Previously, an inspection on the final visible row could expand while its children remained beyond the frozen boundary. The focused view and inspector suites passed, including a bounded-window case with 100 inserted steps and one subsequent activity record. The native responsiveness and first presented-frame measurements remain open.
+
+The disposable native Inspection Fixture hosted the changed Build inspector with 100 saved synthetic command records in one group. Collapsed and expanded captures confirmed that clicking the last group exposed command rows in the viewport and offered Latest to return to the tail. The separate signed Blueprint 0.5.10 build 16 candidate was built at 18:16:11 UTC and passed strict signature verification. Native interaction exercised the fixture only.
+
+## General build reconciliation · 30 December 2026
+
+The workspace inventory contains 24 Markdown documents and 17 supporting files. The current Test record contains 12 reported resolutions and two pending retests, for the coverage breakdown and the unreadable-workbook note in the integration guide. The historical external-edits snapshot contains superseded finding statuses. Both managed documents and the historical snapshot were preserved.
+
+Workbook coverage now counts each report declaration with an identifiable path before validating its status and detail. A valid report paired with an invalid declaration for the same path leaves that path unreported in either order. The model checks passed with the new regression, and the Workspace workbook fixture passed exact unindexed reads, stale-review rejection, consolidation, undo, scoped isolation, post-build review and interrupted-removal recovery.
+
+The source quick start now checks the Swift compiler, Cargo and Python using the supported tool lookup, and separates candidate compilation from manual installation. The documented commands resolved locally on Apple silicon. The workbook, README and getting-started guide had no missing local file targets in a scan of 426 references. This scan checked file targets. Rendered appearance and screenshot freshness remain open.
+
+`./scripts/build.sh` produced the signed Apple silicon candidate at `dist/Blueprint.app`, Blueprint 0.5.10 build 16, at 18:08:02 UTC. Its source fingerprint is `d3575f0b579f5239b45b35465d0d75e5070128ce1c9ece928651a1cf24269105`. Independent strict recursive signature verification passed. Installation remains under the local update review.
+
+`./scripts/test.sh` passed all suites through Workspace, workbook lifecycle and Product Test. The native WebKit phase exited 133 after the shell sandbox prevented the renderer from starting. The approved `./scripts/test.sh --webkit-only` retry passed 1024- and 390-pixel renders, script and network isolation, navigation blocking and stalled-renderer recovery. Together the two runs cover the regression gate. Managed-account and installed-app acceptance remain open.
+
+The workbook continues to track native pane stability, delivery warning comparisons, recommendation keyboard and accessibility flows, queue dragging, sustained managed routine completion and live automatic continuation. The product snapshot's preview and handoff decisions remain open. Existing native captures and managed-session results retain their original scope and dates.
+
+## Exact recommendation batch scope · 30 December 2026
+
+Batch grouping now measures the exact saved scope, including its heading and finding separators. The model fixture accepts a pair with multibyte content at exactly 10,000 bytes and keeps a pair exceeding that limit by one byte in separate entries. The README and getting started guide describe recommendation approvals, the shared private store and the in-app update path. All 213 local link targets checked across the guides and four affected workbook documents existed.
+
+`./scripts/build.sh` published Blueprint 0.5.10 build 16 at `dist/Blueprint.app` at 17:59:25 UTC, with source fingerprint `d03d51ef022938fb126ec0f1e5202508c337b51bc7e9c8ae902523bca36a39de`. Independent strict recursive signature verification passed. The running application was left in place.
+
+`./scripts/test.sh` passed through the full Workspace, workbook lifecycle and product Test suites. Its native WebKit phase exited 133 when the shell sandbox prevented the renderer from starting. The authorized `./scripts/test.sh --webkit-only` retry passed both viewports, snapshots, script and network isolation, navigation blocking and stalled-renderer recovery.
+
+The managed Test record contains two entries awaiting retest and no entries marked Outstanding confirmed work. Native interaction and accessibility checks, live sustained routine acceptance, and preview asset loading and interactivity remain open. The [index](index.md#delivery-and-open-checks--30-december-2026) links the current requirements and the retained evidence.
+
+## Reviewed candidate at 17:56:02 UTC · 30 December 2026
+
+The approved Build & Install helper ran once and exited successfully. It built Blueprint 0.5.10 build 16 (`local.blueprint.desktop`) at `dist/Blueprint.app`, with source fingerprint `d811a6d6c80737e4f641282ecefd3ca75d4d39177cdea7ebf023a154470a9957`.
+
+`./scripts/test.sh build-install workspace-build-install` passed. Independent strict recursive signature verification passed. The installed bundle still reported 17:05:05 UTC. The local update menu uses the newer build timestamp for review. Installation and relaunch remain pending the user's in-app review.
+
 ## Historical Test reports · 30 December 2026
 
 Blueprint 0.5.10 build 16 was built at 16:43:33 UTC with source fingerprint `08cbb7bbb6fc56ac62efa8299bb028a77bb702657faf05207d67ec5a4141ae77`. The candidate at `dist/Blueprint.app` passed independent strict recursive signature verification.
@@ -609,7 +688,7 @@ The previous signed build was version 0.5.4 build 9 dated 2026-12-28 14:54:13 UT
 
 - Native/live: recorded managed-account planning, builds, approvals, Stop, selected concepts and preview interactions are described in [integration findings](../docs/integration.md). The approved native WebKit retry verified rendered snapshots and offline isolation. Live interaction latency and all compact/dark states still need acceptance.
 - Fixtures: the documented test suite covers isolated planning, scoped artifacts, persistence, lifecycle, approvals, routine timing and view/inspector behavior. Initial workbook and follow-up fixtures, candidate verification, and subsequent installation evidence are recorded below. Agent reports are reported evidence until independently verified.
-- Open product decisions: immutable handoff versus live files, unreadable artifact blocking, steering an active turn, filesystem watcher versus polling, optional safe interactive/local-resource previews, and Studio versus brand-board association. The explicit current choice remains in `interface.md`. Full managed-account hour-long duration and allowance exhaustion remain unverified.
+- Open product decisions: immutable handoff versus live files, steering an active turn, filesystem watcher versus polling, and Studio versus brand-board association. The explicit current design choice remains in `interface.md`. General builds block on unreadable workbook plans under the [current workbook policy](product.md#workbook-lifecycle-and-optimisation). Safe interactive and project-relative previews, full managed-account hour-long duration and allowance exhaustion remain open.
 
 ## Project temporary storage (23 December 2026)
 

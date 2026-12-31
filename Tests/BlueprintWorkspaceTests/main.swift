@@ -4,11 +4,80 @@ import Combine
 import Observation
 import Synchronization
 
+#if BLUEPRINT_WORKSPACE_FOCUSED
+/// Supply a controlled instant to the timing model while leaving Workspace deadlines on the system clock.
+struct SuspendingClock {
+    typealias Instant = Swift.SuspendingClock.Instant
+    static let routineInstant = Mutex<Instant?>(nil)
+
+    private let usesRoutineInstant: Bool
+    private let system = Swift.SuspendingClock()
+
+    init(file: StaticString = #fileID) {
+        usesRoutineInstant = file.description.hasSuffix("/Models.swift")
+    }
+
+    var now: Instant {
+        if usesRoutineInstant, let instant = Self.routineInstant.withLock({ $0 }) { return instant }
+        return system.now
+    }
+
+    /// Preserve the real clock for Workspace timer deadlines.
+    func sleep(until deadline: Instant) async throws {
+        try await system.sleep(until: deadline)
+    }
+}
+#endif
+
 /// Exercise the real Workspace and Rust transport with a disposable protocol fixture.
 @main struct WorkspaceChecks {
     /// Capture the next activity coordinate before submitting a turn.
     private static func activityEnd(_ project: Project?) -> Int {
         (project?.buildHistoryDiscardedCount ?? 0) + (project?.events.count ?? 0)
+    }
+
+    /// Verify below-target continuation through exhaustion and unsupported reports until allowance pauses it.
+    @MainActor private static func verifyBelowTargetRoutines(workspace: Workspace, directory: URL) async throws {
+        let deny = directory.appendingPathComponent("deny-allowance")
+        let sustained = ImprovementRoutine(name: "Fixture duration", prompt: "mock sustained routine", automatic: false, passes: 2, minimumWorkingMinutes: 1)
+        await workspace.runRoutine(sustained)
+        try await until("sustained continuation past exhaustion until allowance pause") { !workspace.building && !workspace.startingBuild }
+        precondition(workspace.project?.improvementTiming?.contains("minimum unmet") == true)
+        precondition(workspace.project?.events.contains(where: { $0.contains("continuation 2") }) == true)
+        precondition(workspace.project?.improvementSequenceStatus == "Paused")
+        try FileManager.default.removeItem(at: deny)
+        workspace.error = nil
+        let eventOffset = activityEnd(workspace.project)
+        let unproductive = ImprovementRoutine(name: "Fixture unproductive", prompt: "mock unsupported progress", automatic: false, passes: 2, minimumWorkingMinutes: 60)
+        await workspace.runRoutine(unproductive)
+        try await until("unproductive routine continues until allowance pause") { !workspace.building && !workspace.startingBuild }
+        let unproductiveEvents = activity(workspace.project, since: eventOffset)
+        precondition(unproductiveEvents.filter { $0.hasPrefix("Improvement started") }.count == 3)
+        precondition(unproductiveEvents.filter { $0.hasPrefix("Improvement evidence") }.count == 3)
+        precondition(unproductiveEvents.contains(where: {
+            BuildActivity.recordedCommand(in: $0) != nil && BuildActivity.isFailure($0) && $0.contains("exited with code 7")
+        }))
+        precondition(workspace.project?.improvementTiming?.contains("minimum unmet") == true)
+        precondition(workspace.project?.improvementSequenceStatus == "Paused")
+        try FileManager.default.removeItem(at: deny)
+        workspace.error = nil
+        print("Workspace continued a timed routine after unsupported progress claims until the allowance paused")
+
+        let repeatedOffset = activityEnd(workspace.project)
+        var repeatedProgress = ImprovementRoutine.standard
+        repeatedProgress.name = "Fixture repeated progress"
+        repeatedProgress.passes = 1
+        repeatedProgress.minimumWorkingMinutes = 60
+        await workspace.runRoutine(repeatedProgress)
+        try await until("repeated verification-only report triggers further discovery") { !workspace.building && !workspace.startingBuild }
+        let repeatedEvents = activity(workspace.project, since: repeatedOffset)
+        precondition(repeatedEvents.filter { $0.hasPrefix("Improvement started") }.count == 4)
+        precondition(workspace.project?.improvementTiming?.contains("minimum unmet") == true)
+        precondition(workspace.project?.improvementSequenceStatus == "Paused")
+        try FileManager.default.removeItem(at: deny)
+        workspace.error = nil
+        print("Workspace continued despite repeated check-only reports until the allowance paused")
+
     }
 
     /// Read retained activity added since a captured coordinate.
@@ -1018,44 +1087,7 @@ import Synchronization
         try await testComputerInteractionRecovery(workspace, directory: directory)
         try await verifyMissingRoutineReport(workspace)
 
-        let sustained = ImprovementRoutine(name: "Fixture duration", prompt: "mock sustained routine", automatic: false, passes: 2, minimumWorkingMinutes: 1)
-        await workspace.runRoutine(sustained)
-        try await until("sustained continuation past exhaustion until allowance pause") { !workspace.building && !workspace.startingBuild }
-        precondition(workspace.project?.improvementTiming?.contains("minimum unmet") == true)
-        precondition(workspace.project?.events.contains(where: { $0.contains("continuation 2") }) == true)
-        precondition(workspace.project?.improvementSequenceStatus == "Paused")
-        try FileManager.default.removeItem(at: deny)
-        workspace.error = nil
-        let eventOffset = activityEnd(workspace.project)
-        let unproductive = ImprovementRoutine(name: "Fixture unproductive", prompt: "mock unsupported progress", automatic: false, passes: 2, minimumWorkingMinutes: 60)
-        await workspace.runRoutine(unproductive)
-        try await until("unproductive routine continues until allowance pause") { !workspace.building && !workspace.startingBuild }
-        let unproductiveEvents = activity(workspace.project, since: eventOffset)
-        precondition(unproductiveEvents.filter { $0.hasPrefix("Improvement started") }.count == 3)
-        precondition(unproductiveEvents.filter { $0.hasPrefix("Improvement evidence") }.count == 3)
-        precondition(unproductiveEvents.contains(where: {
-            BuildActivity.recordedCommand(in: $0) != nil && BuildActivity.isFailure($0) && $0.contains("exited with code 7")
-        }))
-        precondition(workspace.project?.improvementTiming?.contains("minimum unmet") == true)
-        precondition(workspace.project?.improvementSequenceStatus == "Paused")
-        try FileManager.default.removeItem(at: deny)
-        workspace.error = nil
-        print("Workspace continued a timed routine after unsupported progress claims until the allowance paused")
-
-        let repeatedOffset = activityEnd(workspace.project)
-        var repeatedProgress = ImprovementRoutine.standard
-        repeatedProgress.name = "Fixture repeated progress"
-        repeatedProgress.passes = 1
-        repeatedProgress.minimumWorkingMinutes = 60
-        await workspace.runRoutine(repeatedProgress)
-        try await until("repeated verification-only report triggers further discovery") { !workspace.building && !workspace.startingBuild }
-        let repeatedEvents = activity(workspace.project, since: repeatedOffset)
-        precondition(repeatedEvents.filter { $0.hasPrefix("Improvement started") }.count == 4)
-        precondition(workspace.project?.improvementTiming?.contains("minimum unmet") == true)
-        precondition(workspace.project?.improvementSequenceStatus == "Paused")
-        try FileManager.default.removeItem(at: deny)
-        workspace.error = nil
-        print("Workspace continued despite repeated check-only reports until the allowance paused")
+        try await verifyBelowTargetRoutines(workspace: workspace, directory: directory)
 
         let terminalOffset = activityEnd(workspace.project)
         let terminalEvidence = ImprovementRoutine(name: "Fixture terminal evidence", prompt: "mock terminal evidence", automatic: false, passes: 1, minimumWorkingMinutes: 60)
@@ -1624,6 +1656,9 @@ import Synchronization
         switch CommandLine.arguments[3] {
         case "activity":
             try await verifyActivityCheckpoint(workspace: workspace, directory: directory, state: state, store: store)
+        case "routine-duration":
+            try await verifyTimedRoutineCompletion(workspace: workspace, directory: directory, state: state, store: store)
+            try await verifyBelowTargetRoutines(workspace: workspace, directory: directory)
         case "build-install":
             try await verifyBuildInstallReview(workspace: workspace, directory: directory)
         case "delivery":
@@ -1656,9 +1691,107 @@ import Synchronization
             try await testComputerInteractionRecovery(workspace, directory: directory)
             try await verifyMissingRoutineReport(workspace)
             precondition(workspace.project?.messages.first { $0.developmentTurnID == interruptedTurn }?.text.contains(reason) == true)
+            let terminalBeforeInterrupt = directory.appendingPathComponent("terminal-before-interrupt")
+            try Data().write(to: terminalBeforeInterrupt)
+            let routine = ImprovementRoutine(name: "Stop after terminal", prompt: "mock held routine",
+                                             automatic: false, passes: 2, minimumWorkingMinutes: 1)
+            await workspace.runRoutine(routine)
+            let stoppedTurn = workspace.project?.buildTurnID
+            precondition(workspace.building && stoppedTurn != nil)
+            await workspace.interrupt(plan: false)
+            try await until("rejected Stop recovers the saved terminal turn") { !workspace.building }
+            precondition(workspace.project?.improvementSequenceStatus == "Interrupted")
+            precondition(workspace.project?.improvementTiming?.contains("minimum unmet") == true)
+            precondition(workspace.project?.buildTurnID == stoppedTurn)
+            precondition(workspace.project?.buildSummary == "The routine report was saved before Stop.")
+            try FileManager.default.removeItem(at: terminalBeforeInterrupt)
+            print("Workspace recovered the saved terminal report after a rejected Stop and cancelled future passes")
         default:
             throw BlueprintError(message: "Unknown Workspace case: " + CommandLine.arguments[3])
         }
+    }
+
+    /// Verify serial continuation, the controlled active-time minimum and durable Planning delivery.
+    @MainActor private static func verifyTimedRoutineCompletion(workspace: Workspace, directory: URL, state: URL,
+                                                               store: ProjectStoreWriter) async throws {
+        var routine = ImprovementRoutine.standard
+        routine.passes = 1
+        routine.minimumWorkingMinutes = 1
+        precondition(routine.requiresImplementationEvidence)
+        let start = Swift.SuspendingClock().now
+        SuspendingClock.routineInstant.withLock { $0 = start }
+        defer { SuspendingClock.routineInstant.withLock { $0 = nil } }
+
+        let eventOffset = activityEnd(workspace.project)
+        let requests = directory.appendingPathComponent("timed-turn-requests")
+        let timedFixture = directory.appendingPathComponent("fixture-timed-completion")
+        try Data().write(to: timedFixture, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: timedFixture) }
+        await workspace.runRoutine(routine)
+        guard let thread = workspace.project?.buildThread, let initialTurn = workspace.project?.buildTurnID,
+              workspace.routineTiming?.elapsed(at: start.advanced(by: .seconds(1))) == 1 else {
+            throw BlueprintError(message: "Expected the configured pass to be active.")
+        }
+        let belowTarget = start.advanced(by: .seconds(59))
+        SuspendingClock.routineInstant.withLock { $0 = belowTarget }
+        try Data().write(to: directory.appendingPathComponent("finish-timed-pass"), options: .atomic)
+        try await until("timed continuation is waiting on two requests") { workspace.pendingApprovalCount == 2 }
+        guard let request = workspace.approval, let turn = workspace.project?.buildTurnID,
+              let pausedElapsed = workspace.routineTiming?.elapsed() else {
+            throw BlueprintError(message: "Expected a timed continuation paused for approval.")
+        }
+        precondition(turn != initialTurn && workspace.project?.buildThread == thread)
+        precondition(pausedElapsed == 59 && workspace.project?.improvementSequenceStatus == nil)
+        try Data().write(to: directory.appendingPathComponent("resolve-fixture-question-\(turn)"), options: .atomic)
+        try await until("withdrawn queued request disappears") { workspace.pendingApprovalCount == 1 }
+        precondition(workspace.approval?.id == request.id)
+        precondition(workspace.routineTiming?.elapsed(at: belowTarget.advanced(by: .seconds(2))) == 59)
+        try Data().write(to: directory.appendingPathComponent("resolve-fixture-command-\(turn)"), options: .atomic)
+        try await until("withdrawn active request disappears and the timer resumes") {
+            workspace.pendingApprovalCount == 0 &&
+                workspace.routineTiming?.elapsed(at: belowTarget.advanced(by: .seconds(2))) == 61
+        }
+
+        SuspendingClock.routineInstant.withLock { $0 = belowTarget.advanced(by: .seconds(2)) }
+        precondition(workspace.building && workspace.routineTiming?.elapsed() == 61)
+        precondition(workspace.project?.improvementSequenceStatus == nil)
+        try Data().write(to: directory.appendingPathComponent("finish-timed-continuation"), options: .atomic)
+        try await until("timed routine finished") { !workspace.building && !workspace.startingBuild }
+
+        // The periodic Workspace poll runs scheduling before scanning for artifacts.
+        let pollMarker = ".blueprint/scheduler-cycle.md"
+        let marker = URL(fileURLWithPath: workspace.project!.root).appendingPathComponent(pollMarker)
+        try FileManager.default.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("# Scheduler cycle fixture".utf8).write(to: marker, options: .atomic)
+        try await until("Workspace polled after routine completion") {
+            workspace.artifacts.contains { $0.path == pollMarker }
+        }
+        await workspace.reconcile()
+
+        let checkpoint: Result<Void, Error> = await withCheckedContinuation { continuation in
+            store.flushProjects { continuation.resume(returning: $0) }
+        }
+        try checkpoint.get()
+        guard let saved = ProjectStore.load(from: state).first else {
+            throw BlueprintError(message: "Timed routine project did not survive reload.")
+        }
+        let events = activity(saved, since: eventOffset)
+        let completions = events.filter { $0.hasPrefix(routine.name + " · ") && $0.contains(" · minimum met · ") }
+        let reports = saved.messages.filter { $0.role == "development" }
+        let finalReports = reports.filter { $0.text.contains("Final timed continuation report.") }
+        let capturedRequests = try String(contentsOf: requests, encoding: .utf8).split(separator: "\n")
+        precondition(saved.improvementSequenceStatus == "Completed")
+        precondition(completions.count == 1 && saved.improvementTiming == completions.first)
+        precondition(events.filter { $0.hasPrefix("Improvement started") }.count == 2)
+        precondition(reports.map(\.developmentTurnID) == [initialTurn, turn])
+        precondition(reports.first?.text.contains("Initial timed pass report.") == true)
+        precondition(finalReports.count == 1 && finalReports.first?.developmentTurnID == turn)
+        precondition(finalReports.first?.text.contains("Initial timed pass report.") == false)
+        precondition(saved.buildTurnID == turn && saved.buildSummary?.contains("Final timed continuation report.") == true)
+        precondition(capturedRequests == [Substring(thread + " " + initialTurn), Substring(thread + " " + turn)])
+        precondition(saved.developmentQueue?.isEmpty != false && workspace.routineTiming == nil && workspace.activeImprovementPass == nil)
+        precondition(!workspace.building && !workspace.startingBuild && workspace.pendingApprovalCount == 0)
+        print("Workspace crossed the target at 61 active seconds: 1 saved completion, 1 final Planning report, 2 same-thread starts, 0 extra or queued turns")
     }
 
     /// Exercise isolated review, real event routing, durable findings, workbook conflicts and retest linkage.
@@ -3269,6 +3402,26 @@ import Synchronization
         let requestsAfterReopen = try Data(contentsOf: requestCounter)
         precondition(requestsBeforeReopen == requestsAfterReopen && !workspace.hasWaitingDevelopmentTasks)
         workspace.composer = ""
+        for name in ["first", "second", "independent"] {
+            let related = await workspace.build(brief: "mock related findings \(name)", runImprovements: false)
+            precondition(related)
+            try await until("related fixture recommendations received") { !workspace.busy }
+        }
+        let batchItems = (workspace.project?.improvementWorkItems ?? []).filter {
+            $0.title.hasPrefix("Related fixture ") || $0.title == "Independent fixture"
+        }
+        precondition(batchItems.count == 7)
+        let beforeBatch = Int(try String(contentsOf: requestCounter, encoding: .utf8))!
+        precondition(workspace.approveSuggestions(batchItems.map(\.id)))
+        precondition(workspace.project?.developmentQueue?.map { $0.linkedWorkItemIDs.count } == [5, 1, 1])
+        precondition(batchItems.allSatisfy { workspace.isRecommendationReserved($0.id) })
+        try await until("bounded related batches delivered", timeout: 30) { !workspace.busy && !workspace.hasWaitingDevelopmentTasks }
+        let afterBatch = Int(try String(contentsOf: requestCounter, encoding: .utf8))!
+        precondition(afterBatch - beforeBatch == 6, "Three plans and three writers should cover seven findings")
+        precondition(batchItems.allSatisfy { item in
+            workspace.project?.improvementWorkItems?.first(where: { $0.id == item.id })?.status == .completed
+        })
+        print("Workspace verified batching five related findings, separate scope for unrelated findings and individual completion evidence")
         print("Workspace verified recommendation approval across workbook edits, automatic implementation and reopening completed recommendations")
 
     }

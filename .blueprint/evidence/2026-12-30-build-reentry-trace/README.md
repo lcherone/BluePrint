@@ -45,3 +45,85 @@ A follow-up audit checked the retained logs directly. Each width has six ordered
 
 - [Compact events](compact-events.tsv), [clock](compact-clock.tsv), [host size and scale](compact-viewport-settings.tsv), [process sample](compact-sample.txt.gz).
 - [Regular events](regular-events.tsv), [clock](regular-clock.tsv), [host size and scale](regular-viewport-settings.tsv), [process sample](regular-sample.txt.gz).
+
+## Follow-up fixture setup
+
+A disposable Build Window Probe (0.5.10 build 16) compiled from copied Swift sources after passing `-module-cache-path` with a writable directory inside the run scratch directory. The copied `BlueprintApp.swift` stayed in the compilation with its entry-point attribute removed so its shared views remained available to the probe. The optimized arm64 build targeted macOS 15 and passed strict signature verification.
+
+Direct launch in the managed runner aborted during AppKit application registration, before the fixture initialized its project or presented a window. The native app lookup also timed out. Use a graphical session capable of starting a standalone AppKit application to exercise this fixture. No timings or screenshots were captured, and the installed application and production activity-window capacity were left alone.
+
+## Retention during an active build
+
+When history rolls over, the Build inspector now resolves each open inspection group through its last retained event and binary-searches the ordered groups for that event. The publication path on the main thread previously scanned the prior groups and the current inspection entries even when only one group was open. The inspector suite passed, including rollover with identical event text, preservation of expanded rows after trimming, and project isolation. Native typing, scrolling, and inspector-switching timings were unavailable, so the reduced lookup work has no measured effect on frame latency yet.
+
+## Saved summary lookup during refresh
+
+An unchanged history and summary can now skip summary lookup. When the saved history grows by appending records and the summary is unchanged, the background projection searches the appended records and reuses the previous omission offset when there is no new match. Replaced or trimmed histories still search the full retained history. The inspector fixture passed for unchanged history, ordinary appends, rollover and repeated summary text. Only the latest matching occurrence stays hidden. This verifies the lookup behavior. Native interaction latency remains unmeasured.
+
+## Hidden activity during refresh
+
+An append containing only hidden records now advances the saved history while reusing the prepared compact and full row arrays. Visible records, run boundaries, and replaced histories still update the row projection. The inspector fixture passed for unchanged rows in both modes, preserved failure evidence, repeated refresh of the same snapshot, and the next visible record's saved offset. Native latency remains unmeasured.
+
+## Visible activity during refresh
+
+When saved activity grows without replacing its prefix or changing the omitted summary offset, the background projection preserves prepared rows and adds only the new groups. If the trailing inspection group grows, only that group and the groups that follow it are projected again. Replaced and trimmed histories still rebuild the projection. The inspector fixture passed for a visible append that extends an inspection group, with matching rows and earlier-run counts in both modes and with inspections expanded. The change reduces projection work. Native interaction latency remains unmeasured.
+
+When a trailing inspection grows, the projection now updates its compact header count and appends just the new expanded rows. The existing inspector fixture passed with matching rows, expansion and earlier-run counts across run boundaries. Native frame latency remains unmeasured.
+
+## Command evidence during feed preparation
+
+Build evidence now decodes each saved command once and classifies it once for both check recognition and confirmed success. Previously the evidence pass decoded the record separately for command completion, check recognition and confirmed success. The inspector fixture verified that retained, reloaded records still agree with routine evidence, including ambiguous commands and missing exit codes. This verifies counter behavior. Native latency remains unmeasured.
+
+Compact inspection grouping now reads the saved command and its completion status from the same decoded record. The inspector fixture passed with existing grouping and retention checks. Native latency remains unmeasured.
+
+The feed now shares one decoded command across compact inspection grouping, row preparation, and run evidence when preparing each uncached activity record. The focused inspector suite passed for command disclosures, grouping, evidence, and saved reload. Native frame latency remains unmeasured.
+
+When retained history rolls over or is replaced, Build now reuses cached visible records during projection and repopulates the cache in that walk. This removes the separate history set and cache-filter pass. The inspector fixture passed, including retained history and reload. Native frame latency remains unmeasured.
+
+A repeated event already present in the current Build record cache now reads its prepared record without writing it back. An append containing only cache hits can keep sharing the prior dictionary storage during projection. The focused inspector suite passed. Native frame latency remains unmeasured.
+
+Build now reuses the visibility decision for prepared records during incremental projection and history rollover. The omitted summary is still excluded before any cache lookup. The focused inspector suite passed for hidden activity, summary changes, and retained history. Native frame latency remains unmeasured.
+
+Compact Build rows now return their prepared slice immediately when no inspections are expanded. When expansions are visible, Build sorts their ranges in place before inserting the rows in display order. The focused inspector suite passed for current and earlier runs, including hidden and stale expansion identifiers. Native frame latency remains unmeasured.
+
+The Build feed uses the last run boundary found by its reverse scan and skips reclassifying older events during row projection. The inspector suite passed for scoped evidence, history replacement and prepared rows in both modes across run boundaries. Native frame latency remains unmeasured.
+
+The Specialists activity filter now skips header parsing for records without the `Agent ` prefix shared by both saved specialist formats. The inspector fixture passed for named specialist activity, coordination events and current versus earlier run filtering. Native search latency remains unmeasured.
+
+Build activity search now skips the latest exact summary within the selected history while filtering in a single backward scan. It reverses the matching rows in place to preserve chronological order and original offsets. The focused inspector suite passed for repeated summary text, current and earlier run scope, category filters, and readable command titles. Native search latency remains unmeasured.
+
+Build activity search now skips preparing the shell-stripped command preview when a recognized verification command already supplies the title. The inspector fixture verified readable titles for legacy and framed verification commands and the fallback title for a shell-wrapped inspection. Native search latency remains unmeasured.
+
+Image generation activity now reads the saved path line without splitting the trailing output into strings. The inspector fixture covers a path with a non-ASCII character, trailing output and the existing empty-path failure cases. Native frame latency remains unmeasured.
+
+Failed image generation activity now reads through the first nonblank diagnostic line after the path. It skips splitting and allocating strings for the remaining output. The focused inspector suite passed for a blank line before a Unicode diagnostic, trailing output and the missing-diagnostic fallback. Native frame latency remains unmeasured.
+
+Build file change records now scan saved diff lines as slices and copy only recognized paths or the legacy single-path summary. The focused inspector suite passed for moves, deletions, duplicate paths, and diff content that resembles an operation header. Native responsiveness remains unmeasured.
+
+Build’s failure preview now recognizes a standalone zero-failure count. The inspector fixture verified that a successful summary with zero failures is skipped and a later summary with ten failures is shown. Existing diagnostic precedence checks passed. Native timing and presentation remain unverified.
+
+Build’s failure preview now strips the carriage return from command output with Windows line endings before interpreting diagnostics. The inspector fixture passed for a legacy nonzero exit line and a framed Unicode diagnostic. Native timing and presentation remain unverified.
+
+Build now displays a saved nonzero exit code when a failed command has no explicit diagnostic, including commands with empty output. The inspector fixture passed for empty output, an unknown exit code with a failure summary, legacy exit lines, and explicit diagnostic precedence. Native presentation remains unverified.
+
+Build now requires the entire value after an exit status label to be an integer. The focused inspector suite passed for a malformed line followed by a valid exit status, alongside existing checks for saved exit codes and diagnostic precedence. The selected Command Line Tools still cannot locate `xctrace` for native first-frame verification.
+
+Build now truncates command and failure previews by walking to the 1,200-character boundary instead of counting the entire saved string. The inspector fixture passed with a multi-code-point emoji at the boundary, with and without trailing text, and continued to verify raw-record retention. This is a parser check. Native timing remains open.
+
+Build limits the initial command-title split to the executable, first argument, and unsplit remainder. The inspector fixture passed for long Git and sed commands with repeated whitespace and for a cat write with redirection after a long argument list. Native timing remains open.
+
+Build now applies the 1,200-character limit before scanning for a saved activity detail line ending. The inspector fixture verified that a failed tool's preview skips leading whitespace, preserves a multi-code-point emoji at the limit, and stops at the first Windows line ending. Native timing remains open.
+
+Compact Build grouping checks only the first 1,201 characters to reject an oversized command. The inspector fixture verified that a command containing multi-code-point emoji still groups at 1,200 characters and stays ungrouped at 1,201. Native timing remains open.
+
+Compact Build grouping preserves empty quoted arguments when classifying saved commands. The inspector fixture verified that an empty argument before Git status or in the sed script position keeps the record visible as an individual row. It also verified that adjacent empty quote fragments still form a single word. Native presentation remains open.
+
+Compact Build grouping leaves saved commands with an unquoted shell comment at the start of a word visible as individual rows. The inspector fixture verified that a comment cannot supply the apparent file operand for a sed inspection. Quoted hashes and hashes inside filenames still group. Native presentation remains open.
+
+Compact Build grouping now splits shell words at unquoted spaces and tabs, preserving nonbreaking spaces within arguments. Bash and Zsh both treated a nonbreaking space inside an unquoted word as part of one argument. The inspector suite verified that tab-separated Git status still groups, commands with a nonbreaking space in place of a separator stay visible, and sed can still group with a nonbreaking space inside a filename. Native presentation remains open.
+
+Compact Build grouping keeps commands with unquoted glob patterns visible as individual rows. Zsh expanded `/dev/nu[l]l` to `/dev/null` and preserved the quoted form as literal text. The inspector suite verified unquoted asterisks, question marks and bracket patterns, plus quoted filenames and search expressions. Native presentation remains open.
+
+Compact Build now groups a recognized shell wrapper only when the command string occupies one quoted argument. A Zsh argument probe confirmed that words after the closing quote are separate arguments. The inspector fixture verified that these words cannot supply an apparent sed file operand, and that single-quoted Git and double-quoted sed scripts still group. Native presentation remains open.
+
+Compact Build groups ripgrep searches for literal option text when the first argument is the end-of-options marker. A local ripgrep probe matched the literal `--pre` pattern. The inspector fixture verified that a leading marker allows grouping and that preprocessor options remain visible, including when a preceding pattern option consumes a literal marker. Native presentation remains open.

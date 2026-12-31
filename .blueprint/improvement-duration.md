@@ -61,3 +61,43 @@ While the routine was active, the user-equivalent native interaction approved on
 ## Implementation-first development and verification
 
 Ordinary build handoffs, the bundled mission, generated team prompts and routine continuations use a flexible effort target of 70% implementation, 10% discovery, 15% verification and 5% reporting. Batch related changes before builds, reuse passing evidence for unchanged code, assign shared checks to one owner and reserve broader regressions for integration or release milestones. Explicit review, test, security and project-specific requirements take precedence. A timed implementation pass with no recorded file or artwork changes directs the next pass toward actionable implementation. The active-time commitment and existing terminal, allowance and no-progress handling still apply. Saved exact bundled defaults adopt the new instructions while preserving their configured pass count, duration and custom routines.
+
+## December 30 serial continuation acceptance
+
+`./scripts/test.sh workspace-routine-duration` exercises a one-minute minimum through the production Workspace and Rust relay with a disposable project and synthetic protocol peer. The configured pass ends before the minimum and schedules exactly one continuation. The fixture holds that turn open until the real monotonic clock reaches the target, then releases its terminal report. The persisted project reloads as Completed with the minimum met, both reports in order, and the final continuation's report and turn identity selected. The focused check passed in 71 seconds including compilation.
+
+Managed one-hour completion and report delivery remain open. The focused check uses a synthetic peer and runs independently of the default regression gate.
+
+### Withdrawn approval requests
+
+Build clears server-resolved requests from the active thread's approval queue. A withdrawn queued request leaves the current prompt and paused clock in place. When the current request is withdrawn and the queue is empty, the prompt clears and the routine clock resumes without submitting a decision.
+
+The timed fixture now withdraws a queued question and then the displayed command request before waiting for the one-minute target. Before the fix it timed out waiting for the withdrawn question to leave the queue. After the fix it verified both queue changes, the pause and resume, and the saved reports. The focused check passed in 70 seconds including compilation.
+
+While a server request is displayed or queued, Build and Product Test ignore another delivery with the same request identifier. A repeated delivery cannot leave an extra prompt behind or keep a timed routine paused for a duplicate approval. The timed fixture repeated the command request before sending the separate question and verified that withdrawing the question left exactly one command approval. The timed and Product Test checks passed in 72 and 2 seconds, respectively.
+
+### Stop after a turn has already ended
+
+If Build receives a Stop error after the turn has ended, it checks saved history for that same turn. When history confirms the terminal result, Blueprint recovers the report, marks the routine interrupted, and skips later passes. If the turn still cannot be confirmed, Build keeps Stop available for retry.
+
+`./scripts/test.sh workspace-recovery` passed in 38 seconds. The disposable protocol peer saved the terminal report without sending the completion notification, then rejected Stop. The fixture verified that Build left its active state, kept the same turn and report, and marked the routine interrupted with its minimum unmet. One-hour managed completion and report delivery remain open.
+
+### Evidence in continuation prompts
+
+When Blueprint receives no file-change or artwork event, the next pass gets an explicit statement about the missing events alongside the saved report. Edits performed through a shell command may appear in the report without an individual file-change event. The continuation uses the report and current workspace to avoid repeating completed work. The evidence used to determine routine progress is unchanged.
+
+`./scripts/test.sh workspace-routine-duration` passed with the bundled mission in an isolated Workspace fixture. The mock peer checked that the continuation received both the missing-event wording and the preceding report. The test reached a real one-minute minimum and reloaded both reports. One-hour managed report delivery remains open.
+
+## December 30 verification written to scratch logs
+
+Routine evidence recognizes checks with literal output redirection, including separate error logs and stderr merged into stdout. A check still needs an explicit zero exit code and a command structure that preserves its outcome. The model suite passed for redirected test and build commands, a nonzero exit, a masked failure, sequential log reading, an incomplete redirect and process substitution.
+
+### Distinguishing test discovery from execution
+
+Routine evidence excludes pytest collection-only commands, Swift test listing, and Cargo test harness listing. Cargo test compilation with `--no-run` is recorded as compilation. The focused model suite verified these cases, including redirected Python module collection and ordinary test invocations.
+
+### Routine result markers before citation footers
+
+A whitespace-only separator before a runtime citation footer now preserves the terminal routine result. The focused model suite passed for whitespace separators, citation-only content, malformed footers, and prose after the footer.
+
+The parser also verifies that the rollout list is empty or contains valid rollout identifiers. The focused model suite confirmed that a duplicate closing tag cannot conceal trailing prose and that a valid empty rollout list still preserves the result marker.

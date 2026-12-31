@@ -214,6 +214,12 @@ import Combine
         precondition(activity.range(total: 502) == 485..<501)
         activity.latest()
         precondition(activity.range(total: 502) == 486..<502)
+        // Expanding the last row may insert more children than fit in a page.
+        activity.freeze(total: 502)
+        activity.reveal(502, total: 602)
+        activity.freeze(total: 602)
+        precondition(activity.range(total: 603).contains(501))
+        precondition(activity.range(total: 603).contains(502))
         print("Build activity mounts up to 16 rows with overlapping pages, distant reveals, and a frozen reading window")
 
         // Exercise the actual native editor's key handling without sending a model request.

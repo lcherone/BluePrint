@@ -1,11 +1,13 @@
 """Capture and publish Blueprint's local signed candidate."""
 
+from contextlib import contextmanager
 import ctypes
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import plistlib
 import stat
 import subprocess
@@ -26,6 +28,8 @@ REQUIRED_DIRECTORIES = {"Sources/Blueprint", "Resources/Skills", "engine/src"}
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DIST_NAME = "dist"
 APP_NAME = "Blueprint.app"
+LAST_LEGACY_BUILD = 16
+BUILD_COUNTER = ".blueprint-build-number"
 
 
 class BuildError(Exception):
@@ -192,11 +196,17 @@ def assert_destination(dist, destination):
     if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
         raise BuildError(f"Refusing to replace an unexpected destination: {destination}.")
     executable = destination / "Contents/MacOS/Blueprint"
-    if executable.is_file() and subprocess.run(
+    if not executable.is_file():
+        return
+    inspection = subprocess.run(
         ["/usr/sbin/lsof", "-t", "-a", "-d", "txt", "--", str(executable)],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    ).returncode == 0:
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+    if inspection.returncode == 0:
         raise BuildError("The development bundle is running. Quit that copy before publishing.")
+    if inspection.returncode != 1 or inspection.stderr.strip():
+        raise BuildError(f"Cannot verify that the development bundle is idle at {executable} "
+                         f"(lsof status {inspection.returncode}). Resolve the inspection error and retry.")
 
 
 def bundle_info(app):
@@ -222,25 +232,16 @@ def publish(root, snapshot, staged, expected):
     dist = root / DIST_NAME
     destination = dist / APP_NAME
     assert_destination(dist, destination)
-    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(staged)], check=True)
     info = bundle_info(staged)
     if (info.get("CFBundleIdentifier") != "local.blueprint.desktop" or
             info.get("BlueprintSourceFingerprint") != expected):
-        raise BuildError("Signed candidate identity or source fingerprint does not match.")
-    try:
-        current = bundle_info(destination)
-    except (OSError, plistlib.InvalidFileException, ValueError):
-        current = {}
-    if current.get("CFBundleIdentifier") == "local.blueprint.desktop":
-        current_date = current.get("BlueprintBuildDate")
-        if (isinstance(current_date, str) and current_date >= info["BlueprintBuildDate"] and
-                subprocess.run(
-                    ["/usr/bin/codesign", "--verify", "--deep", "--strict", str(destination)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                ).returncode == 0):
-            raise BuildError("An equally recent or newer local candidate is already published. "
-                             "Start a fresh build if another candidate is needed.")
-    assert_destination(dist, destination)
+        raise BuildError("Staged candidate identity or source fingerprint does not match.")
+    sign_and_publish(root, staged, destination,
+                     recheck=lambda: recheck_sources(root, snapshot, expected))
+
+
+def recheck_sources(root, snapshot, expected):
+    """Reject source drift before replacing the current candidate."""
     try:
         reject_cargo_config(root)
         frozen_entries = inventory(snapshot)
@@ -253,15 +254,89 @@ def publish(root, snapshot, staged, expected):
         raise BuildError(f"Source drift before publication. Start a fresh build "
                          f"(expected {expected}, snapshot {frozen}, live {live})."
                          + drift_details(frozen_entries, live_entries))
-    # The lock coordinates publishers. Editors do not take this lock.
+
+
+@contextmanager
+def publisher_lock(dist):
+    """Serialize numbering, publication and installer snapshots."""
+    lock = os.open(dist / ".blueprint-publish.lock",
+                   os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(lock).st_mode):
+            raise BuildError("Candidate publication lock must be a regular file.")
+        # lockf locks the inherited open file description until we close it.
+        subprocess.run(["/usr/bin/lockf", "-t", "30", str(lock)],
+                       pass_fds=(lock,), check=True)
+        yield
+    finally:
+        os.close(lock)
+
+
+def issued_build(app):
+    """Read the numeric build from an existing Blueprint bundle, if available."""
+    try:
+        info = bundle_info(app)
+    except FileNotFoundError:
+        return 0
+    if info.get("CFBundleIdentifier") != "local.blueprint.desktop":
+        return 0
+    version = info.get("CFBundleVersion")
+    return int(version) if isinstance(version, str) and re.fullmatch(r"[0-9]+", version) else 0
+
+
+def sign_and_publish(root, staged, destination, recheck=None):
+    """Assign and persist a build number under the publisher lock before exposure."""
+    dist = root / DIST_NAME
+    counter = root / BUILD_COUNTER
+    previous = LAST_LEGACY_BUILD
+    try:
+        fd = os.open(counter, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        pass
+    else:
+        with os.fdopen(fd, "r", encoding="ascii") as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                raise BuildError(f"{counter} must be a regular file.")
+            value = file.read(64)
+            if not re.fullmatch(r"[1-9][0-9]*\n", value):
+                raise BuildError(f"Invalid build counter: {counter}. Restore its last issued value.")
+            previous = max(previous, int(value))
+    existing = [dist / APP_NAME, Path("/Applications") / APP_NAME]
+    existing.extend(dist.glob(f"notarized-*/{APP_NAME}"))
+    number = max(previous, *(issued_build(app) for app in existing)) + 1
+
+    plist = staged / "Contents/Info.plist"
+    subprocess.run(["/usr/bin/plutil", "-insert", "CFBundleVersion", "-string",
+                    str(number), str(plist)], check=True)
+    subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(staged)], check=True)
+    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(staged)], check=True)
+    info = bundle_info(staged)
+    if recheck is not None:
+        recheck()
+
+    with tempfile.TemporaryDirectory(prefix=".blueprint-number.", dir=root) as folder:
+        pending = Path(folder) / "number"
+        with pending.open("w", encoding="ascii") as file:
+            file.write(f"{number}\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(pending, counter)
+    # Persist the reservation before exposing the signed bundle. A failed rename may leave a gap.
+    if destination == dist / APP_NAME:
+        assert_destination(dist, destination)
+    elif os.path.lexists(destination):
+        raise BuildError(f"Release destination changed during the build: {destination}.")
     replace(staged, destination)
     print(f'Blueprint {info["CFBundleShortVersionString"]} build {info["CFBundleVersion"]} '
-          f'({info["BlueprintBuildDate"]}), source SHA-256 {expected}')
+          f'({info["BlueprintBuildDate"]})', end="")
+    if expected := info.get("BlueprintSourceFingerprint"):
+        print(f", source SHA-256 {expected}", end="")
+    print()
     print(destination)
 
 
 def build(root):
-    """Compile and sign frozen inputs, then lock only for candidate publication."""
+    """Compile frozen inputs, then lock for numbering, bundle signing and publication."""
     reject_cargo_config(root)
     dist = root / DIST_NAME
     dist.mkdir(exist_ok=True)
@@ -283,21 +358,19 @@ def build(root):
                  str(staged), str(work / "build"), expected],
                 cwd=snapshot, check=True,
             )
-            lock = os.open(dist / ".blueprint-publish.lock",
-                           os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-            try:
-                if not stat.S_ISREG(os.fstat(lock).st_mode):
-                    raise BuildError("Candidate publication lock must be a regular file.")
-                # lockf locks the inherited open file description until we close it.
-                subprocess.run(["/usr/bin/lockf", "-t", "30", str(lock)],
-                               pass_fds=(lock,), check=True)
+            with publisher_lock(dist):
                 publish(root, snapshot, staged, expected)
-            finally:
-                os.close(lock)
 
 
 if __name__ == "__main__":
     try:
-        build(Path(sys.argv[1]).resolve())
+        root = Path(sys.argv[1]).resolve()
+        if len(sys.argv) == 2:
+            build(root)
+        elif len(sys.argv) == 5 and sys.argv[2] == "--publish-release":
+            with publisher_lock(root / DIST_NAME):
+                sign_and_publish(root, Path(sys.argv[3]), Path(sys.argv[4]))
+        else:
+            raise BuildError("Unexpected packaging arguments.")
     except (BuildError, OSError, subprocess.CalledProcessError, KeyError, ValueError) as error:
         sys.exit(f"Blueprint build: {error}")
