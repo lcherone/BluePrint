@@ -1205,6 +1205,12 @@ struct BuildRunEvidence: Sendable {
     private(set) var skippedAutomaticRoutines = false
     private(set) var routineOnly = false
 
+    /// Describe the checks shown in the Build inspector when verification was attempted.
+    var verificationSummary: String? {
+        guard recognizedChecks > 0 else { return nil }
+        return "\(completedChecks) of \(recognizedChecks) checks confirmed"
+    }
+
     /// Count completed command records that contain an actual command.
     static func isCompletedCommand(_ raw: String) -> Bool {
         BuildActivity.completedCommand(in: raw)

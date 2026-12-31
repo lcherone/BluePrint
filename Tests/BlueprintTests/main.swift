@@ -1619,6 +1619,33 @@ func testSustainedImprovementTiming() throws {
     verified.record(["type": "commandExecution", "status": "completed", "command": "python3 Tests/testFixture.py", "exitCode": 0])
     precondition(verified.verificationActions == 4)
     let loggedCheck = "./scripts/test.sh model > '/private/tmp/Blueprint test.log' 2>&1"
+    let signature = "/usr/bin/codesign --verify --deep --strict"
+    for exitCode in [0, 1, nil] as [Int?] {
+        for target in ["Candidate.app", #""$candidate""#] {
+            let command = signature + " " + target
+            let evidence = VerificationCommandKind.evidence(command, exitCode: exitCode)
+            precondition(
+                evidence.recognized && evidence.confirmed == (exitCode == 0),
+                "Unexpected signature evidence for \(command), exit \(String(describing: exitCode)): \(evidence)"
+            )
+        }
+    }
+    for command in [
+        #""$executable" --verify --deep --strict Candidate.app"#,
+        #"/usr/bin/codesign "$action" --deep --strict Candidate.app"#,
+        #"/usr/bin/codesign --verify "$flag" Candidate.app"#,
+        signature + #" "$(resolve_candidate)""#,
+        signature + #" "${candidate}""#,
+        signature + #" "$candidate".app"#,
+        signature + #" "prefix/$candidate""#,
+        signature + #" "$candidate" > "$log""#,
+        #"./scripts/test.sh "$suite""#,
+    ] {
+        let evidence = VerificationCommandKind.evidence(command, exitCode: 0)
+        precondition(!evidence.recognized && !evidence.confirmed, command)
+    }
+    let maskedSignature = VerificationCommandKind.evidence(signature + #" "$candidate" || true"#, exitCode: 0)
+    precondition(maskedSignature.recognized && !maskedSignature.confirmed)
     precondition(VerificationCommandKind.recognize(loggedCheck) == .tests)
     precondition(VerificationCommandKind.confirmed(loggedCheck, exitCode: 0))
     precondition(VerificationCommandKind.confirmed("./scripts/build.sh >> /private/tmp/build.log", exitCode: 0))

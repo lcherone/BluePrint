@@ -1,4 +1,4 @@
-<!-- Blueprint managed test findings SHA256 digest: 6a8e5b25f849648cf56830651a0f4373a5e922c37626a8358e904aac97d66e0b -->
+<!-- Blueprint managed test findings SHA256 digest: 57ea22460969c45456eea77da218fdcd1cac8e2bc48f99c527966a97478348cc -->
 # Test findings
 
 Recorded product-review evidence. Outstanding confirmed work is eligible for the usual specification build. Proposed improvements and features require explicit approval; observations need investigation. Resolved and dismissed records are historical. All test results are attributed to the reviewing agents.
@@ -246,12 +246,12 @@ Recorded product-review evidence. Outstanding confirmed work is eligible for the
 - ID: `F40B2B37-2736-48C9-8B0D-AEC8D6DB11ED` · Key: `design-picker-duplicate-concept-names` · Defect · Normal
 - Status: Outstanding confirmed work
 - Area: Viewing design picker · User experience
-- Tested workbook revision: `6ebd8c805f97`
-- Verification method: Runtime (agent-reported)
+- Tested workbook revision: `a039bcee1902`
+- Verification method: Observation (agent-reported)
 - Requirement: .blueprint/ui-polish.md · Blueprint interface polish — implementation specification → P1 — Daily workspace → 13. Designs as a visual review workspace · Use design source filename/path in secondary details to disambiguate duplicates.
 - Observed: Two nested designs with the same immediate folder name use the same picker title. Relative paths appear on cards and rows but are hidden tags in the picker.
 - Expected: Each duplicate concept is distinguishable in the picker.
-- Evidence: The earlier operator fixture establishes visual disambiguation and independent preview navigation. Spoken VoiceOver remains unverified.
+- Evidence: Spoken VoiceOver remains unverified. Passing pure inspector checks do not satisfy the native acceptance criterion.
 - Proposed change: Use relative paths to disambiguate duplicate picker labels and accessibility names.
 - Acceptance check: With two same-named nested concepts, both paths are identifiable visually and with VoiceOver, and either preview can be opened without changing selected design.
 
@@ -282,3 +282,87 @@ Recorded product-review evidence. Outstanding confirmed work is eligible for the
 - Evidence: All three native states were observed by the operator on the earlier fixture. Build 32 Refresh behavior remains unverified.
 - Proposed change: Carry a failed scan state through to the view and retain the Refresh action.
 - Acceptance check: An unavailable fixture scratch root displays a scan error and unavailable usage. Refresh after recovery shows the measured inventory, and a successfully scanned empty root still shows the empty state.
+
+## Build shortcut presents historical workbook totals as current
+
+- ID: `4217F967-625F-4A79-9A12-0E00BBBADC6A` · Key: `workbook-build-shortcut-undated-coverage` · Defect · Normal
+- Status: Development reported complete; retest outstanding
+- Area: Build · Workbook shortcut · Product testing
+- Tested workbook revision: `a039bcee1902`
+- Verification method: Source (agent-reported)
+- Requirement: .blueprint/product.md · Build Blueprint — a creative AI planning and development workspace → 5. Living specification on the filesystem → Workbook lifecycle and optimisation · Distinguish historical coverage and later document edits from current defects.
+- Observed: The Build shortcut shows 25/25 reported and 13 to review without dating the counts. The Workbook overview identifies them as last-general-build totals.
+- Expected: The shortcut identifies the source of the counts and scoped follow-up results remain separately attributable.
+- Evidence: BuildInspector.swift:629–638 renders the stored totals. Inspector.swift:1534–1552 already explains their historical scope. Models.swift:1465 gates coverage recording by general-build turn identity.
+- Proposed change: Label the shortcut as coverage from the last general build and show scoped follow-up state separately where relevant.
+- Acceptance check: Seed 25 reported, 13 outstanding documents and 20 open checks. Run one scoped follow-up. The shortcut still identifies the original totals as last-general-build coverage, and the Workbook overview retains the original report and shows the scoped result separately.
+
+## Workbook follow-up loses its blocker and reuses the old brief
+
+- ID: `5744C2DE-80E0-47B7-B8C2-439891050463` · Key: `workbook-scoped-follow-up-retry-forgets-blocker` · Defect · High
+- Status: Development reported complete; retest outstanding
+- Area: Workbook · Work to review · Product testing
+- Tested workbook revision: `a039bcee1902`
+- Verification method: Source (agent-reported)
+- Requirement: .blueprint/product.md · Build Blueprint — a creative AI planning and development workspace → 5. Living specification on the filesystem → Workbook lifecycle and optimisation · During development, record verified completed work, partial results, blockers and outstanding checks in the relevant documents.
+- Observed: A blocked scoped attempt re-exposes Add to queue. The approved brief can repeat the same evidence and manual blocker. A completed follow-up label also disappears once another task replaces the latest run.
+- Expected: Each scoped attempt remains visible against its original report and document, with the blocker and evidence available before approving a retry.
+- Evidence: Workspace.swift:3527–3549 checks only queued items and the latest run and recognizes terminal success only. Workspace.swift:4033 replaces that run. Models.swift:1574 preserves a conversation report but the workbook row does not read it. Operator reported a repeated inspector pass and unchanged spoken VoiceOver blocker.
+- Proposed change: Show attributed scoped attempt history on the workbook row and include the previous outcome and remaining evidence prerequisites in the explicit retry review.
+- Acceptance check: Block a scoped follow-up after a passing automated check and an unavailable spoken check. After another scoped task and relaunch, the original row still shows its attempt, passing evidence and manual blocker. A deliberate retry carries that context, requires approval and preserves the historical totals and existing queue order.
+
+## Workbook gives manual-only and actionable follow-ups the same queue action
+
+- ID: `EA07E8B8-7426-40DC-99E7-E1ADAD2B4E47` · Key: `workbook-follow-up-actionability-undifferentiated` · Improvement · Normal
+- Status: Development reported complete; retest outstanding
+- Area: Workbook · Work to review · Product testing
+- Tested workbook revision: `a039bcee1902`
+- Verification method: Source (agent-reported)
+- Requirement: No confirmed requirement cited
+- Observed: Every unresolved document without a recognized current attempt offers Add to queue. A spoken-only requirement is presented like a confirmed implementation gap.
+- Expected: The overview makes actionable development and operator-dependent evidence distinguishable before approval.
+- Evidence: Inspector.swift:1577–1616 filters only on needsFollowUp and renders the same action. Models.swift:2349–2351 has no separate manual state. The saved workbook lists spoken VoiceOver across interface, Test and audit entries.
+- Proposed change: Label manual prerequisites and give actionable work prominence in the overview while preserving explicit approval and the existing queue order.
+- Acceptance check: With a manual-only blocker and a confirmed fixable gap, the overview labels both prerequisites, surfaces the fixable gap and preserves the manual check as outstanding. Existing queued tasks retain order and Run next only dispatches the first approved entry.
+
+## Verification counter drops an explicitly propagated test exit status
+
+- ID: `D46873C3-4088-4A73-8DDF-66BDF2DCFA65` · Key: `verification-loses-propagated-exit-status` · Defect · High
+- Status: Development reported complete; retest outstanding
+- Area: Build · Verification evidence · Engineering
+- Tested workbook revision: `a039bcee1902`
+- Verification method: Automated (agent-reported)
+- Requirement: .blueprint/product.md · Build Blueprint — a creative AI planning and development workspace → 7. Building from the specification → Monitoring · Count success only when a completed command reports zero and its shell structure requires the check to have run successfully.
+- Observed: The classifier excludes a test that saves its exit status and exits with that value even when the completed command carries exit zero.
+- Expected: A narrowly attributable wrapper is counted and confirmed when its recorded exit is zero.
+- Evidence: The extracted production classifier from Models.swift:1815–2035 returned recognized=false for ./scripts/test.sh inspector; result=$?; exit "$result" with recorded exits 0 and 1. A masked failure control remained unconfirmed.
+- Proposed change: Recognize only attributable status propagation and preserve recorded exit evidence through the Build and routine projections.
+- Acceptance check: Replay that exact wrapper with exit 0, exit 1 and absent status through live and recovered activity. Count all as recognized, confirm only completed exit 0, and keep masked failures unconfirmed.
+
+## Strict signature verification disappears when the target is a quoted variable
+
+- ID: `426350F7-DCEF-4CB0-813D-0A425CAA02F0` · Key: `verification-omits-runtime-path-arguments` · Defect · Normal
+- Status: Development reported complete; retest outstanding
+- Area: Build · Verification evidence · Engineering
+- Tested workbook revision: `a039bcee1902`
+- Verification method: Automated (agent-reported)
+- Requirement: .blueprint/product.md · Build Blueprint — a creative AI planning and development workspace → 7. Building from the specification → Monitoring · In Build activity and routine evidence, recognize verification by executable and action, including supported shell wrappers and setup.
+- Observed: Strict codesign verification with a quoted variable target is omitted even though the executable and action are literal.
+- Expected: A quoted target argument preserves recognition of the literal verification action.
+- Evidence: Production-classifier probe with /usr/bin/codesign --verify --deep --strict "$candidate" and exit 0 gave false/false. The same command with literal Candidate.app gave true/true. Models.swift:1886–1930 rejects dollar expansion during tokenization.
+- Proposed change: Support a simple quoted target variable in an argument position while retaining conservative classification for dynamic executables and flags.
+- Acceptance check: Replay literal and quoted variable targets with exit 0, exit 1 and absent status. Both forms produce the same recognition and confirmation results. Dynamic executable and masked-failure cases remain unconfirmed.
+
+## Build verification totals change with inspector width
+
+- ID: `FCDA4669-133E-4C2D-B163-BA5882FEE9D2` · Key: `verification-count-varies-with-inspector-width` · Defect · Normal
+- Status: Development reported complete; retest outstanding
+- Area: Build · Compact and expanded evidence summary · Product testing
+- Tested workbook revision: `a039bcee1902`
+- Verification method: Source (agent-reported)
+- Requirement: No confirmed requirement cited
+- Observed: Compact mode can show 0 of 1 for a failed-only check while expanded mode hides it. A completed inspection-only command can show 0 of 0 only in expanded mode.
+- Expected: The same activity produces equivalent verification totals at both widths.
+- Evidence: BuildInspector.swift:1283–1290 uses completedCommands to show the totals. BuildInspector.swift:1320–1332 uses recognizedChecks in compact mode.
+- Proposed change: Use the same recognized-check condition in both layouts and retain independent recorded failure counts.
+- Acceptance check: Switch between compact and expanded widths using a failed-only check, a successful inspection-only command and a mixed run. Both widths show identical meaningful verification totals and preserve access to the raw failure rows.

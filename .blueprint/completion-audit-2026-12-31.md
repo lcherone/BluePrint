@@ -25,10 +25,12 @@ At audit start the installed running app was 0.5.10 build 20 and the signed loca
 - [ ] **CA-08: Recommendations.** Native retry, save recovery, dismissal navigation, comparison screenshots, Tab traversal and exact initiating-control focus restored in light and compact dark. One additional Tab stop on a restored native row is possible. Spoken VoiceOver approval remains pending.
 - [x] **CA-09: Routines.** Empty/populated editor and keyboard accessibility, actual managed progression after an evidenced incomplete general build, one-hour active-time minimum and durable report delivery with subsequent queued work. Native editor checks and both managed progression exercises passed. The sustained fixture reached 1h 0m 58s active and the separate waiting task delivered its exact handoff bytes.
 - [ ] **CA-10: Test workspace.** Native coverage presentation, actual review-to-build-to-retest lifecycle for fixed and unresolved issues, historical navigation, accessibility, recovery and pending managed retests. Scan-error Refresh, adaptive contrast, regression evidence, compact configuration and three current native managed resolutions passed. The duplicate-design finding retains the original spoken VoiceOver requirement.
-- [ ] **CA-11: Delivery.** Current native screenshots and rendered documentation, full settled-source regression, signed build 32 and read-only local update inspection passed. Reviewed installation and relaunch remain subject to the existing explicit local update approval boundary.
+- [x] **CA-11: Delivery.** Native screenshots, rendered documentation and the earlier full settled-source regression passed. The operator verified the reviewed update from build 40 to 47, safe rollback on premature reopen, automatic relaunch on retry and restoration of the paused queue. Independent signature and current source checks passed for both build 47 bundles. [Evidence](state.md#reviewed-local-installation-and-build-47-workflow).
 - [ ] **CA-12: Managed integration.** Managed sign-in initiation/cancellation, account refresh, user-input and denied-permission callbacks, generated image, native annotation, live batching and sustained allowance passed. Completing fresh sign-in, actual managed expiry/exhaustion and system-wide physical capture region selection remain unverified; the account and system settings were preserved.
 
 ## Scoped follow-up on the general-build report
+
+The build 40 and 41 observations below predate the [reviewed build 47 installation](state.md#reviewed-local-installation-and-build-47-workflow), which closed CA-11.
 
 Reviewed report `01a2cd9a-36c1-7f72-a928-88ac16cecb1a` against the current workbook, implementation and signed bundles. The original acceptance checklist stays open where a manual or live result is still required.
 
@@ -42,19 +44,29 @@ Reviewed report `01a2cd9a-36c1-7f72-a928-88ac16cecb1a` against the current workb
 
 `./scripts/test.sh inspector build-install workspace-recommendations workspace-routine-duration` passed. Both retained Build reentry process sample archives passed integrity checks. The generated Test findings, historical external-edits archive and managed coverage record retained identical hashes. Approval was requested for disposable native keyboard, spoken VoiceOver and physical capture checks. The remaining native and managed observations keep all five checklist items open.
 
+### Remaining native and managed acceptance
+
+CA-11 now has a newer candidate for the reviewed transaction. `./scripts/build.sh` published Blueprint 1.0.0 build 41 at 20:30:50 UTC to `dist/Blueprint.app`. Strict recursive signature verification passed for build 41 and installed build 40. Both embed the same verified source fingerprint recorded above, so the focused source checks still apply. The installed bundle remains build 40. After this run, **Check for local Blueprint update…** can offer build 41. Approval, installation and observed relaunch remain open.
+
+The follow-up found no confirmed source change within the approved scope. The recorded callback and geometry evidence still applies to CA-05. A current `xcrun --find xctrace` check again failed under the selected Command Line Tools. A larger matched run still needs approved native access, and presented-frame timing needs a presentation-capable Instruments session.
+
+For CA-08 and CA-10, the pending native approval covers reproducing the additional recommendation Tab stop and hearing VoiceOver in the recommendation and duplicate-design flows. The duplicate-design retest must confirm both spoken paths and that opening either preview preserves the selected design. Keep the original managed finding open until comparable evidence is recorded.
+
+For CA-12, the existing annotation fixture supplies an image at the native review boundary. Physical region selection still needs approved capture over synthetic content. Completing a fresh isolated sign-in requires the account holder, and real expiry or exhaustion requires an observed managed event. The simulated allowance pause remains valid evidence for local handling.
+
 ## Reconciliation of the earlier managed coverage
 
 The generated [coverage record](workbook-status.md) for revision `bc1032c9d7c8` remains an attributed historical record. The following maps all fourteen outstanding documents in that record to the current audit. Update this mapping as acceptance evidence arrives. Blueprint should regenerate its managed coverage through a later confirmed general specification Build.
 
 | Earlier outstanding document | Current source and acceptance status | Audit items |
 | --- | --- | --- |
-| [Build and install](build-and-install.md) | Delivery workflow and guide checks passed; current signed candidate and locally reviewed installation remain separate. | CA-04, CA-11 |
+| [Build and install](build-and-install.md) | Delivery workflow and guide checks passed. The reviewed build 47 installation and relaunch passed. | CA-04, CA-11 |
 | [Chat flow](chat-flow.md) | Native scrolling, interleaved chronological replies, draft focus and historical warning passed; presentation timing remains open. | CA-05, CA-06 |
 | [Improvement duration](improvement-duration.md) | Serial confirmation and context recovery fixed; deterministic active-time checks and the live one-hour run with serial queue progression passed. | CA-02, CA-09 |
 | [Index](index.md) | Recursive inventory and named criteria reconciliation implemented; native pointer navigation and comparable managed resolution passed. | CA-01, CA-03, CA-04, CA-10 |
 | [Interface](interface.md) | Regular and compact warning, pane recovery and row contrast verified. Spoken VoiceOver remains outstanding. | CA-05, CA-06, CA-08, CA-10 |
 | [Next steps](next-steps.md) | Recommendation retry, save preservation, dismissal and exact keyboard return controls exercised in regular light and compact dark; spoken VoiceOver remains outstanding. | CA-08 |
-| [Product audit](product-audit-2026-12-30.md) | Active findings mapped to current fixes and native evidence; reviewed installation and reference-image ownership remain open. | CA-04, CA-05, CA-06, CA-08, CA-11 |
+| [Product audit](product-audit-2026-12-30.md) | Active findings mapped to current fixes and native evidence. Reviewed installation passed. Reference-image ownership remains open. | CA-04, CA-05, CA-06, CA-08, CA-11 |
 | [Product testing](product-testing.md) | Isolated lifecycle, coverage, comparable reports, exact rejection and legacy recovery verified; one native managed finding remains unresolved for spoken VoiceOver. | CA-10 |
 | [Product](product.md) | General coverage, real staged routine/queue progression and native layout verified; one-hour managed acceptance passed. | CA-01, CA-02, CA-03, CA-06, CA-09 |
 | [State](state.md) | Historical candidate and verification evidence retained; newer acceptance is tracked here. | CA-01–CA-12 |

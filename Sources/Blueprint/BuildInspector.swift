@@ -626,16 +626,27 @@ struct BuildInspector: View {
                 BuildLiveStatus(compactHeight: compactHeight)
             }
             if let coverage = project.workbookCoverage, let onWorkbook {
+                let followUps = ws.workbookShortcutFollowUps(for: coverage)
+                let followUpSummary = followUps.isEmpty ? nil : "Scoped follow-up · " + followUps.joined(separator: "; ")
                 Button(action: onWorkbook) {
                     HStack(spacing: 6) {
-                        Label(coverage.terminal == nil ? "Workbook · \(coverage.entries.count) documents" :
-                              "Workbook · \(coverage.reportedCount)/\(coverage.entries.count) reported · \(coverage.outstandingCount) to review",
-                              systemImage: "books.vertical")
-                            .fixedSize(horizontal: false, vertical: true)
+                        Label {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(coverage.buildShortcutLabel)
+                                if let followUpSummary {
+                                    Text(followUpSummary)
+                                        .foregroundStyle(BlueprintForm.secondaryText)
+                                        .lineLimit(2)
+                                }
+                            }.fixedSize(horizontal: false, vertical: true)
+                        } icon: {
+                            Image(systemName: "books.vertical")
+                        }
                         Spacer(minLength: 0)
                         Image(systemName: "chevron.right").accessibilityHidden(true)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.borderless).font(.caption)
+                    .accessibilityLabel([coverage.buildShortcutLabel, followUpSummary].compactMap { $0 }.joined(separator: ". "))
                     .foregroundStyle(coverage.hasOutstandingWork && coverage.terminal != nil ? BlueprintForm.accent : BlueprintForm.secondaryText)
                     .help("Review workbook coverage and outstanding requirements")
             }
@@ -1285,9 +1296,7 @@ struct BuildInspector: View {
                 evidenceMetric("Completed commands", count: evidence.completedCommands, icon: "terminal", tint: BlueprintForm.success, offset: evidence.lastCommandOffset, proxy: proxy)
                 evidenceMetric("Recorded failures", count: evidence.failedSteps, icon: "exclamationmark.circle", tint: evidence.failedSteps > 0 ? BlueprintForm.failure : .secondary, offset: feedProjection.lastFailureOffset, proxy: proxy)
             }
-            if evidence.completedCommands > 0 {
-                recognizedChecks(evidence, proxy: proxy)
-            }
+            recognizedChecks(evidence, proxy: proxy)
             if developmentActive, let detail = evidence.lastChangeDetail {
                 Text("Latest change: \(detail)").font(.caption).foregroundStyle(BlueprintForm.secondaryText)
                     .lineLimit(1).help(detail)
@@ -1317,19 +1326,19 @@ struct BuildInspector: View {
                         .accessibilityLabel(showEarlierActivity ? "Hide earlier runs" : "Show earlier runs")
                 }
             }
-            if evidence.recognizedChecks > 0 {
-                recognizedChecks(evidence, proxy: proxy)
-            }
+            recognizedChecks(evidence, proxy: proxy)
         }.padding(.horizontal, 14).padding(.top, 8).font(.caption)
             .help(evidenceReportText)
     }
 
-    /// Identify explicit verification commands within the recorded command activity.
-    private func recognizedChecks(_ evidence: BuildRunEvidence, proxy: ScrollViewProxy) -> some View {
-        evidenceAction("Confirmed verification commands", count: evidence.completedChecks, offset: evidence.lastCheckOffset, proxy: proxy) {
-            Label("\(evidence.completedChecks) of \(evidence.recognizedChecks) checks confirmed", systemImage: "checkmark.circle")
-                .font(.caption)
-                .foregroundStyle(evidence.completedChecks > 0 ? BlueprintForm.focus : BlueprintForm.secondaryText)
+    /// Show verification totals for recognized checks in either evidence layout.
+    @ViewBuilder private func recognizedChecks(_ evidence: BuildRunEvidence, proxy: ScrollViewProxy) -> some View {
+        if let summary = evidence.verificationSummary {
+            evidenceAction("Confirmed verification commands", count: evidence.completedChecks, offset: evidence.lastCheckOffset, proxy: proxy) {
+                Label(summary, systemImage: "checkmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(evidence.completedChecks > 0 ? BlueprintForm.focus : BlueprintForm.secondaryText)
+            }
         }
     }
 

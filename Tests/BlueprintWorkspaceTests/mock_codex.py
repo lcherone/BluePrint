@@ -341,13 +341,19 @@ def approval_wait(thread, turn):
                 "status": "completed", "command": f"verify fixture {choice}", "exitCode": 0})
             threading.Thread(target=approval_wait, args=(thread, turn), daemon=True).start()
             return
+        wrapper = './scripts/test.sh inspector; result=$?; exit "$result"'
         if choice == "status-long-complete":
             event_item(thread, turn, {"type": "commandExecution", "id": "status-long", "status": "completed",
-                "command": "swift test", "exitCode": 0, "aggregatedOutput": "Final fixture command output."})
+                "command": wrapper, "exitCode": 0, "aggregatedOutput": "Final fixture command output."})
+            for identifier, exit_fields in (("status-nonzero", {"exitCode": 1}), ("status-missing", {})):
+                event_item(thread, turn, {"type": "commandExecution", "id": identifier, "status": "completed",
+                    "command": wrapper, **exit_fields})
             threading.Thread(target=approval_wait, args=(thread, turn), daemon=True).start()
             return
         if choice in ("status-burst", "status-long", "status-approval"):
             command = "git status" if choice == "status-approval" else "swift test"
+            if choice == "status-long":
+                command = wrapper
             item = {"type": "commandExecution", "id": choice, "status": "inProgress", "command": command}
             event("item/started", {"threadId": thread, "turnId": turn["id"], "item": item})
             if choice != "status-approval":
@@ -1013,12 +1019,23 @@ for line in sys.stdin:
                     event_item(thread, turn, {"type": "commandExecution", "id": "fixture-workbook-check-" + turn["id"],
                         "status": "completed", "command": "verify workbook fixture", "exitCode": 0})
                     report = ["Reviewed the workbook fixture. The external audit remains."]
-                    for path, status, detail in [(".blueprint/product.md", "verified", "Successful fixture check"),
+                    for path, status, detail in [(".blueprint/product.md", "review", "Review a separate fixture requirement"),
                                                   (".blueprint/audits/external.md", "remaining", "Audit work remains"),
                                                   (".blueprint/retired.md", "verified", "Prior fixture evidence")]:
                         report.append("Blueprint workbook: " + json.dumps({"path": path, "status": status, "detail": detail}))
                     report.append("Blueprint task result: complete")
                     event_item(thread, turn, {"type": "agentMessage", "id": "fixture-workbook-report-" + turn["id"], "text": "\n".join(report)})
+                    complete(thread, turn, "completed")
+                elif ("For this turn, implement only this explicitly requested scope:\nReview the last general-build report for " in prompt
+                      and (folder / "workbook-fixture").exists()):
+                    blocked = "explicitly requested scope:\nReview the last general-build report for .blueprint/audits/external.md." in prompt
+                    event_item(thread, turn, {"type": "commandExecution", "id": "follow-up-check-" + turn["id"],
+                        "status": "completed", "command": "./scripts/test.sh inspector", "exitCode": 0})
+                    report = ("Automated inspector check passed. Spoken VoiceOver remains blocked. "
+                              "Requires an approved audible graphical session and spoken confirmation of both design paths.\n"
+                              "Blueprint task result: blocked") if blocked else (
+                              "Independent file check passed.\nBlueprint task result: complete")
+                    event_item(thread, turn, {"type": "agentMessage", "id": "follow-up-report-" + turn["id"], "text": report})
                     complete(thread, turn, "completed")
                 elif "mock held queue build" in text:
                     def finish_held_queue(held_thread, held_turn, with_evidence):

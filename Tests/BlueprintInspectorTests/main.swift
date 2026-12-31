@@ -14,9 +14,12 @@ import Network
             checkDesignSelection()
             checkDesignPickerLabels()
             checkProductTestCoverageSummary()
+            checkWorkbookShortcutLabel()
+            checkWorkbookFollowUpPrerequisites()
             checkBuildActivity()
             checkBuildVisibilityTrace()
             checkBuildActivityFeed()
+            checkBuildVerificationSummary()
             await checkBackgroundActivityProjection()
             try await checkRetainedActivityDisclosures()
             await checkActivityReadingAnchor()
@@ -30,6 +33,68 @@ import Network
             if arguments == ["--pure"] { return }
         }
         try await checkWebKit()
+    }
+
+    /// Verify the shared inspector totals and the independent failure jump target.
+    private static func checkBuildVerificationSummary() {
+        let failed = BuildActivity.commandActivity(command: "./scripts/test.sh", status: "failed", exitCode: 1, output: "Fixture failure")
+        let passed = BuildActivity.commandActivity(command: "./scripts/test.sh", status: "completed", exitCode: 0, output: "")
+        let inspection = BuildActivity.commandActivity(command: "ls", status: "completed", exitCode: 0, output: "")
+        let fixtures: [(records: [String], summary: String?, failures: Int, failureOffset: Int?)] = [
+            ([failed], "0 of 1 checks confirmed", 1, 1),
+            ([inspection], nil, 0, nil),
+            ([passed, failed, inspection], "1 of 2 checks confirmed", 1, 2)
+        ]
+        for fixture in fixtures {
+            var feed = BuildActivityFeed()
+            feed.refresh(["Build requested · verification fixture"] + fixture.records, excludingSummary: nil)
+            precondition(feed.evidence.verificationSummary == fixture.summary)
+            precondition(feed.evidence.failedSteps == fixture.failures)
+            precondition(feed.lastFailureOffset == fixture.failureOffset)
+            if let offset = fixture.failureOffset {
+                let row = feed.currentGroups.flatMap(\.entries).first { $0.offset == offset }
+                precondition(row?.element == failed)
+            }
+        }
+        print("Verified Build totals and failure rows for failed-only, inspection-only and mixed activity")
+    }
+
+    /// Exercise the visible prerequisite text and available review actions.
+    private static func checkWorkbookFollowUpPrerequisites() {
+        var entry = WorkbookCoverage.Entry(path: ".blueprint/example.md", hash: "fixture", status: .remaining,
+            detail: "Focused inspector verified distinct labels. Spoken VoiceOver remains open.")
+        var prerequisites = WorkbookCoverage.FollowUpPrerequisites(entry: entry)
+        let spoken = "Manual check required: Perform the spoken VoiceOver check in an approved audible session."
+        precondition(prerequisites.labels == [spoken] && prerequisites.reviewAction == nil)
+        entry.criteria = [
+            .init(id: "FIX", status: .remaining, evidence: "Development needed: Repair focus return."),
+            .init(id: "CHECK", status: .remaining, evidence: "Spoken VoiceOver remains unverified."),
+            .init(id: "PASSED", status: .verified, evidence: "Manual check required: Already verified.")
+        ]
+        prerequisites = .init(entry: entry)
+        precondition(prerequisites.labels == ["Development needed: Repair focus return.", spoken])
+        precondition(prerequisites.reviewAction == "Add to queue…")
+        entry.criteria = [.init(id: "UNKNOWN", status: .review, evidence: "No specific acceptance result was reported.")]
+        prerequisites = .init(entry: entry)
+        precondition(prerequisites.labels.count == 2 && prerequisites.requiresReview)
+        precondition(prerequisites.reviewAction == "Review follow-up…")
+        entry.criteria = nil
+        entry.detail = "A possible gap still needs clarification."
+        prerequisites = .init(entry: entry, latestAttempt: "Automated check passed. Spoken VoiceOver remains blocked.")
+        precondition(prerequisites.manual.count == 1 && prerequisites.requiresReview && !prerequisites.isManualOnly)
+        entry.detail = "Focus return still fails. Spoken VoiceOver remains open."
+        precondition(WorkbookCoverage.FollowUpPrerequisites(entry: entry).requiresReview)
+    }
+
+    /// Check that the Build shortcut attributes saved counts and preserves its pending label.
+    private static func checkWorkbookShortcutLabel() {
+        var coverage = WorkbookCoverage(artifacts: [], revision: "fixture")
+        coverage.entries = (0..<25).map {
+            .init(path: ".blueprint/fixture-\($0).md", hash: "fixture", status: $0 < 13 ? .remaining : .verified)
+        }
+        precondition(coverage.buildShortcutLabel == "Workbook · 25 documents")
+        coverage.terminal = "completed"
+        precondition(coverage.buildShortcutLabel == "Workbook · Last general build · 25/25 reported · 13 to review")
     }
 
     /// Check normalized title collisions against distinct preview paths and a separate explicit selection.
@@ -389,6 +454,7 @@ import Network
 
     /// Replay identical command records through routine evidence and the saved Build feed.
     private static func checkVerificationEvidence() {
+        let wrapper = #"./scripts/test.sh inspector; result=$?; exit "$result""#
         let cases: [(String, VerificationCommandKind?, Int?, Bool)] = [
             ("./scripts/test.sh workspace", .tests, 0, true),
             ("/bin/zsh -lc 'cd /tmp/project && ./scripts/test.sh workspace'", .tests, 0, true),
@@ -416,32 +482,57 @@ import Network
             ("pytest", .tests, nil, false),
             ("pytest", .tests, 1, false),
             ("pytest || false", .tests, 1, false),
+            (wrapper, .tests, 0, true),
+            (wrapper, .tests, 1, false),
+            (wrapper, .tests, nil, false),
+            ("pytest\ncode=$?\nexit \"$code\"", .tests, 0, true),
+            (#"pytest || true; result=$?; exit "$result""#, nil, 0, false),
+            (#"pytest; result=$?; result=0; exit "$result""#, nil, 0, false),
+            (#"pytest; result=$?; exit "$other""#, nil, 0, false),
+            (#"pytest; true; result=$?; exit "$result""#, nil, 0, false),
+            (#"pytest; result=$?; exit "$result"; true"#, nil, 0, false),
+            (#"pytest \; result=$?; exit "$result""#, nil, 0, false),
+            (#"printf 'pytest; result=$?; exit "$result"'"#, nil, 0, false),
+            (#"pytest; RANDOM=$?; exit "$RANDOM""#, nil, 0, false),
+            (#"pytest; BASH_SUBSHELL=$?; exit "$BASH_SUBSHELL""#, nil, 0, false),
         ]
         var events = ["Build requested · verification fixture"]
+        var items: [JSON] = []
         var routine = ImprovementTurnEvidence()
-        for (command, kind, exitCode, confirmed) in cases {
-            let status = exitCode.map { $0 != 0 } == true ? "failed" : "completed"
+        let records = cases.map { ($0.0, $0.1, $0.2, $0.3, $0.2 == 1 ? "failed" : "completed") }
+            + [(wrapper, .tests, 0, false, "inProgress")]
+        for (command, kind, exitCode, confirmed, status) in records {
             let raw = BuildActivity.commandActivity(command: command, status: status, exitCode: exitCode, output: "fixture")
             precondition(VerificationCommandKind.recognize(command) == kind, command)
             precondition(BuildActivity.verificationKind(in: raw) == kind, command)
             precondition(BuildActivity.recordedCommand(in: raw) == command, command)
             precondition(BuildRunEvidence.isCompletedCheck(raw) == confirmed, command)
-            var item: JSON = ["type": "commandExecution", "command": command, "status": "completed"]
+            var item: JSON = ["type": "commandExecution", "command": command, "status": status]
             if let exitCode { item["exitCode"] = exitCode }
+            items.append(item)
             let before = routine.verificationActions
+            let recognizedBefore = routine.recognizedVerificationCommands
             routine.record(item)
             precondition(routine.verificationActions - before == (confirmed ? 1 : 0), command)
+            precondition(routine.recognizedVerificationCommands - recognizedBefore == (kind == nil ? 0 : 1), command)
             events.append(raw)
         }
         var feed = BuildActivityFeed()
         feed.refresh(events, excludingSummary: nil)
+        precondition(feed.evidence.recognizedChecks == records.filter { $0.1 != nil }.count)
+        precondition(feed.evidence.completedChecks == records.filter { $0.3 }.count)
         let saved = try! JSONEncoder().encode(events)
         let restored = try! JSONDecoder().decode([String].self, from: saved)
-        feed.refresh(restored, excludingSummary: nil)
-        precondition(feed.evidence.recognizedChecks == cases.filter { $0.1 != nil }.count)
-        precondition(feed.evidence.recognizedChecks == routine.recognizedVerificationCommands)
-        precondition(feed.evidence.completedChecks == cases.filter { $0.3 }.count)
-        precondition(feed.evidence.completedChecks == routine.verificationActions)
+        var restoredFeed = BuildActivityFeed()
+        restoredFeed.refresh(restored, excludingSummary: nil)
+        let savedItems = try! JSONSerialization.data(withJSONObject: items)
+        let restoredItems = try! JSONSerialization.jsonObject(with: savedItems) as! [JSON]
+        var restoredRoutine = ImprovementTurnEvidence()
+        for item in restoredItems { restoredRoutine.record(item) }
+        precondition(restoredFeed.evidence.recognizedChecks == restoredRoutine.recognizedVerificationCommands)
+        precondition(restoredFeed.evidence.completedChecks == restoredRoutine.verificationActions)
+        precondition(restoredRoutine.recognizedVerificationCommands == routine.recognizedVerificationCommands)
+        precondition(restoredRoutine.verificationActions == routine.verificationActions)
         print("Verified recognition and confirmed exit evidence across routine and saved Build records")
     }
 

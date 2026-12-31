@@ -1,5 +1,47 @@
 # Current implementation and evidence
 
+## Reviewed local installation and Build 47 workflow
+
+**Operator observation via Computer Use.** Check for local Blueprint update offered running Blueprint 1.0.0 build 40 and candidate 1.0.0 build 47, dated 21:17:57 UTC on 31 December 2026. The first approved attempt safely rolled back after a premature reopen. The operator approved the same review again and let the installer finish. Build 47 relaunched automatically. The operator's read-only process check confirmed `/Applications/Blueprint.app/Contents/MacOS/Blueprint` running with `CFBundleVersion` 47. Strict recursive signature verification of the installed bundle exited 0.
+
+The relaunched app restored BluePrint with one approved waiting task, paused. Build showed **Last general build 25/25**, **13 to review** and separately attributed scoped states. In Workbook, `interface.md` still showed **Task blocked 20:32** after six later tasks and the relaunch. Its disclosure retained the passed inspector evidence and the outstanding spoken VoiceOver blocker. A manual-only row displayed the operator prerequisite without a queue action. The audit retry review showed the exact historical report, previous outcome and evidence prerequisites. Cancelling left the waiting count at one.
+
+**Development command results.** The three commands ran in separate calls in the verification stream.
+
+| Command | Result |
+| --- | --- |
+| `./scripts/test.sh inspector; result=$?; exit "$result"` | Exit 0. Inspector checks passed in 1 second. |
+| `/usr/bin/codesign --verify --deep --strict /Applications/Blueprint.app` | Exit 0. |
+| `/usr/bin/codesign --verify --deep --strict "$target/Absent.app"` | Expected exit 1 with “No such file or directory”. The private temporary parent was created and removed before verification. |
+
+The existing `dist/Blueprint.app` also passed strict recursive signature verification. A recursive content comparison against the installed bundle exited 0 with no differences. Both report the same version, build, build date and embedded production source fingerprint, `50adcbebbed93289bb02ad0b08b9ad146ba79fcccb2b619dde7b4e2bc3cce6fb`, which matched the current checkout's build-input inventory. Process listing from the development shell was denied, so running-process attribution comes from the operator's check. This follow-up used the existing bundles and made workbook edits only.
+
+Reviewed update acceptance is recorded under [CA-11](completion-audit-2026-12-31.md#remaining-acceptance-backlog) and [AUD-05](product-audit-2026-12-30.md#aud-05--strengthen-the-reviewed-local-installation-transaction). The saved VoiceOver blocker still requires spoken verification. This command run records actual exit statuses. Native command-counter interaction remains open.
+
+## Build verification totals across layouts
+
+The compact and expanded Build evidence summaries use the same verification row. It shows confirmed checks out of recognized checks whenever the current activity snapshot includes a recognized check. The separate recorded failure counter in each layout still uses the latest failure offset to navigate to the raw row.
+
+`./scripts/test.sh inspector` passed. The focused fixtures verified **0 of 1** for failed-only verification, no verification total for an inspection-only success, and **1 of 2** for the mixed run. They also verified failure counts of one, zero and one respectively, and matched each failure offset to the original command row in the current activity. Native resizing and clicking the failure counters were not exercised.
+
+`./scripts/build.sh` published Blueprint 1.0.0 build 47 at 21:17:57 UTC to `dist/Blueprint.app`. Strict recursive signature verification passed. The source fingerprint is `50adcbebbed93289bb02ad0b08b9ad146ba79fcccb2b619dde7b4e2bc3cce6fb`.
+
+## Workbook follow-up prerequisites
+
+Work to review puts entries with confirmed development gaps first while retaining report order within each group. It labels development gaps and manual checks independently. A manual-only entry stays outstanding and displays its operator step. Mixed entries keep both prerequisites visible, and uncertain evidence remains reviewable. The projection uses saved open criteria, document evidence and matching scoped attempts. Saved coverage and attempt history are preserved.
+
+`./scripts/test.sh inspector workspace-workbook workspace-queue` passed. The fixtures exercised displayed prerequisite text and action selection, manual evidence after persistence, mixed and uncertain evidence, scoped attempt attribution and duplicate prevention. With two approved tasks waiting, viewing the overview and discarding a preview preserved the queue. Explicit approval appended one entry, and Run next dispatched just the first waiting task and kept the later tasks paused. The fixture checks covered label text. Native layout and the macOS accessibility tree were outside the fixture run, and spoken VoiceOver remains outstanding.
+
+`./scripts/build.sh` published signed Blueprint 1.0.0 build 45 at 21:08:12 UTC to `dist/Blueprint.app`. Strict recursive signature verification passed. The source fingerprint is `cef63354bb4a8c9764a5969a86f5c7406bba2a26d16f071650f0719f9b4b5c19`. Installation awaits the reviewed local update.
+
+## Build shortcut coverage attribution
+
+The Build shortcut identifies the stored totals as **Last general build** in its visible and accessible labels. A separate line shows the queued or running state or latest saved outcome for matching scoped follow-ups, with the document path. The Workbook overview keeps the original report and individual attempt evidence.
+
+`./scripts/test.sh inspector workspace-workbook` passed. The seeded Workspace fixture retained the original report, 25 of 25 reported documents, 13 documents to review and 20 open checks through an approved, queued scoped attempt. The blocked result was attributed to the original general-build turn and the scoped document, and the shortcut omitted results when no follow-up matched. Native shortcut activation, layout and spoken accessibility remain unverified in this run.
+
+`./scripts/build.sh` published Blueprint 1.0.0 build 44 at 21:01:37 UTC on 31 December 2026 to `dist/Blueprint.app`. Strict recursive signature verification passed. The build source fingerprint is `04435019643ad762856b331388dd2c017ac2dbcadf72f78a03f482732faa6fc7`. Installation is available for review through **Check for local Blueprint update…**.
+
 ## Completion audit and candidate · 31 December 2026
 
 The [31 December completion audit](completion-audit-2026-12-31.md) reconciles all fourteen documents outstanding in the earlier managed coverage and records the subsequent sustained improvement round, current implementation and remaining acceptance. The managed Test workbook now contains 19 reported resolutions and one outstanding finding, whose original spoken VoiceOver requirement remains open. The actual subscription-backed one-hour routine completed at 1h 0m 58s active and released its separate queued task. The settled-source regression passed and signed Blueprint 1.0.0 build 32 was published at 16:55:29 UTC. The local update inspector verified the candidate against installed 0.5.10 build 20. [Candidate and regression evidence](completion-audit-2026-12-31.md#candidate-32-delivery-and-final-acceptance). The evidence below retains the earlier chronological record.
@@ -27,6 +69,14 @@ Native acceptance remains open for pane proportions, warning presentation, keybo
 The workbook overview presents each outstanding reported document, its specific evidence and open acceptance criteria with current confirmed requirement titles. It distinguishes implementation work, verification and missing reports. A user-approved document follow-up is added to the existing serial development queue with the exact report scope and no automatic routines. An idle queue remains paused. Waiting duplicates are prevented and later edits are compared with the final observed inventory when available. The Test inspector presents current findings ahead of historical coverage, with explicit individual and batch queue approval and a retest preparation action.
 
 Focused model, Workspace workbook, Product Test and inspector checks passed, including queue approval, duplicate prevention, removal and preservation of an unsent chat draft. A disposable native Blueprint instance using the mock runtime displayed two follow-up documents and three acceptance checks, opened the explicit approval dialog, added one review-only item, displayed its queued state, and showed the precise scoped task in the paused development queue. The full regression suite passed, including the native WebKit checks. The signed build 40 candidate matches the current source fingerprint. The installed application was not updated by this verification.
+
+## Workbook scoped attempt history and retry (31 December 2026)
+
+Work to review shows each saved scoped report against its original general-build turn and document. An attempt retains its outcome and report, including passing checks and blocked prerequisites, when another task takes over Build or the project reopens. A retry opens an explicit review of the exact new brief, including the previous outcome, applicable passing evidence and outstanding access or verification. Approval appends to the serial queue. The original coverage entries and totals remain unchanged.
+
+The focused `./scripts/test.sh workspace-workbook workspace-queue` run passed. Fixtures checked reload after unrelated development, the retained completion label, the automated pass and spoken blocker, distinct retries, isolation between reports for the same path, backward-compatible attribution, an unapproved preview leaving the queue untouched, and the exact approved brief reaching development in queue order. They compared the original coverage snapshot before and after the retries.
+
+Signed Blueprint 1.0.0 build 42 was published at 20:47:29 UTC and passed strict recursive signature verification. It was left available for the reviewed local update. The spoken VoiceOver requirement remains open and needs an approved audible graphical session and spoken confirmation for both design paths.
 
 ## Candidate publication and workbook review · revision c86740dab4ee
 
@@ -1080,6 +1130,24 @@ The [getting-started queue guide](../docs/getting-started.md#manage-the-developm
 The model and inspector suites passed. The inspector fixtures cover all six audit examples, shell quoting and comments, informational flags, ambiguous command chains and missing or nonzero status. The focused Workspace recovery suite passed with four recognized commands, one confirmed check and one recorded failure after replaying the same history twice. These checks exercised saved records and a mock runtime. Live application interaction was outside this verification.
 
 The signed local candidate was published as Blueprint 0.5.7 build 13. Strict recursive signature verification passed.
+
+### Quoted signature verification target
+
+The shared classifier recognizes a whole double-quoted simple variable as the final target after literal `codesign` verification options. The tokenizer preserves it as a distinct operand without evaluating it.
+
+The pre-fix model regression reproduced the quoted target returning false for both recognition and confirmation at exit zero. The model and inspector suites passed after the fix. Production-classifier fixtures recognized both literal and quoted targets at exit zero, exit one and with absent status, and confirmed both only at exit zero. Dynamic executables and flags, command substitution, compound expansions and variable redirects were unrecognized. The masked failure was recognized and remained unconfirmed.
+
+Blueprint 1.0.0 build 46 was published to `dist/Blueprint.app` at 21:12:43 UTC on 31 December 2026 and passed strict recursive signature verification. Its source fingerprint is `bebfe02d8f04cbfa80c7a819cc188ba2b6771f0917641fc75ad9b1c6e4a86594`. No installation or native application interaction was performed.
+
+### Explicit test exit propagation
+
+Build and routine evidence recognize a standalone supported test followed immediately by a capture of `$?` and a final `exit` with a quoted expansion of the same variable. Only a completed record with an explicit zero confirms the check. Alternate execution paths, intervening commands, reassignment and mismatched variables cannot establish success through this wrapper. Existing activity records already preserve the completion state and optional exit code.
+
+The production classifier reproduced the reported false negative before the change. Focused fixtures replayed `./scripts/test.sh inspector; result=$?; exit "$result"` with zero, nonzero, missing and incomplete status across current and saved evidence. They also exercised masked failure, overwritten and mismatched status, and direct-test controls. The generated Test finding remains the managed record.
+
+The model, inspector, Workspace recovery and Workspace activity suites passed. Mock runtime activity recognized all three terminal wrapper records and confirmed one. Repeated history recovery recognized all four wrapper records, including the incomplete record, and confirmed one without duplicating the saved counters. The inspector replay also verified the routine counters after command items were serialized and read back. Native application interaction and a managed development run were outside these checks.
+
+Blueprint 1.0.0 build 43 was published to `dist/Blueprint.app` at 20:55:34 UTC on 31 December 2026 and passed strict recursive signature verification. Its source fingerprint is `3cdca1e6c01b5df56016e67ef225f86251add66d91b61c2f224950091bc18954`. The candidate is available for the reviewed local update.
 
 ## Build reading geometry and routine setup
 

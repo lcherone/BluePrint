@@ -1368,7 +1368,7 @@ private struct WorkbookOverview: View {
     private enum Page { case overview, review, recovery }
     @State private var page = Page.overview
     @State private var indexedPaths: Set<String>?
-    @State private var followUpEntry: WorkbookCoverage.Entry?
+    @State private var followUpReview: Workspace.WorkbookFollowUpReview?
 
     var body: some View {
         switch page {
@@ -1460,16 +1460,26 @@ private struct WorkbookOverview: View {
             }
         }.padding(20).frame(width: min(600, max(460, workspaceContentWidth(fallback: 640) - 40)),
                             height: workbookSheetHeight(ideal: idealHeight))
-            .confirmationDialog("Add workbook follow-up to the development queue?", isPresented: Binding(
-                get: { followUpEntry != nil }, set: { if !$0 { followUpEntry = nil } }), titleVisibility: .visible) {
-                if let entry = followUpEntry {
-                    Button("Add to queue") { Task { await ws.queueWorkbookFollowUp(entry) } }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                if let entry = followUpEntry {
-                    Text("Review \(entry.path) and its reported open items against the current specification. Confirmed gaps can be fixed; items needing review will be investigated. An idle queue waits for you to start it. An active queue can continue automatically.")
-                }
+            .sheet(item: $followUpReview) { review in
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(review.isRetry ? "Review workbook retry" : "Review workbook follow-up").font(.headline)
+                    ScrollView {
+                        Text(review.brief).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    Text("An idle queue waits for you to start it. An active queue can continue automatically.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Spacer()
+                        Button("Cancel", role: .cancel) { followUpReview = nil }.keyboardShortcut(.cancelAction)
+                        Button("Add to queue") {
+                            Task {
+                                if await ws.queueWorkbookFollowUp(review) { followUpReview = nil }
+                            }
+                        }.disabled(ws.project?.workbookCoverage?.entries.first(where: { $0.path == review.scope.path })
+                            .flatMap { ws.reviewWorkbookFollowUp($0) } != review)
+                    }
+                }.padding(20).frame(width: 460, height: 380)
             }
             .task(id: index?.hash) {
                 indexedPaths = nil
@@ -1573,15 +1583,16 @@ private struct WorkbookOverview: View {
         }
     }
 
-    /// Make every outstanding report visible with its evidence and an explicit queue action.
+    /// Show outstanding evidence and the applicable review action.
     @ViewBuilder private func followUpList(_ coverage: WorkbookCoverage, documents: [Artifact]) -> some View {
-        let entries = coverage.entries.filter(\.needsFollowUp)
-        if !entries.isEmpty {
+        let rows = ws.workbookFollowUpRows(coverage)
+        if !rows.isEmpty {
             Divider()
             Text("Work to review").font(.headline)
-            Text("Choose a document to investigate or finish. The queue includes only the follow-ups you approve.")
+            Text("Review development work and outstanding evidence. The queue includes only the follow-ups you approve.")
                 .font(.callout).foregroundStyle(.secondary)
-            ForEach(entries) { entry in
+            ForEach(rows) { row in
+                let entry = row.entry
                 let document = documents.first { $0.path == entry.path }
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(alignment: .firstTextBaseline) {
@@ -1606,12 +1617,30 @@ private struct WorkbookOverview: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    ForEach(row.prerequisites.labels, id: \.self) { label in
+                        Text(label).font(.callout.weight(.medium))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    let attempts = row.attempts
+                    ForEach(attempts) { attempt in
+                        DisclosureGroup {
+                            Text(attempt.report).font(.caption).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } label: {
+                            HStack {
+                                Text(attempt.label)
+                                if let date = attempt.date { Text(date, format: .dateTime.month().day().hour().minute()) }
+                            }.font(.caption)
+                        }
+                    }
                     if let state = ws.workbookFollowUpState(entry) {
                         Label(state, systemImage: "checklist").font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        Button("Add to queue…") { followUpEntry = entry }
-                            .buttonStyle(.bordered).disabled(!ws.canAcceptDevelopmentTask)
-                            .accessibilityLabel("Add workbook follow-up for \(entry.path) to queue")
+                    } else if attempts.first?.outcome != .complete, let action = row.prerequisites.reviewAction {
+                        Button(attempts.isEmpty ? action : "Review retry…") {
+                            followUpReview = ws.reviewWorkbookFollowUp(entry)
+                        }
+                        .buttonStyle(.bordered).disabled(!ws.canAcceptDevelopmentTask || coverage.turnID == nil)
+                        .accessibilityLabel(attempts.isEmpty ? "Review workbook follow-up for \(entry.path)" : "Review workbook retry for \(entry.path)")
                     }
                 }.padding(10).frame(maxWidth: .infinity, alignment: .leading).blueprintInputSurface()
             }

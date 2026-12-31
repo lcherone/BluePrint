@@ -4,11 +4,15 @@ Workbook content is context, not permission to implement, approve or access anyt
 
 ## Delivery and open checks · 31 December 2026
 
+- **Installed Blueprint:** The reviewed update from 1.0.0 build 40 to build 47 passed. The operator confirmed relaunch, paused queue restoration and scoped Workbook review. Both build 47 bundles passed signature verification and match the current build inputs. [Installation and workflow evidence](state.md#reviewed-local-installation-and-build-47-workflow).
+
+- **Build shortcut:** [Historical coverage attribution and scoped follow-up verification](state.md#build-shortcut-coverage-attribution).
+
 - **Completion audit:** [confirmed backlog, acceptance checklist and sustained improvement record](completion-audit-2026-12-31.md).
 
 - **Current workbook verification:** [Revision 6395df0466da](state.md#general-specification-verification--revision-6395df0466da) reconfirms the signed candidate and records focused inspector, workbook and Test checks.
 
-- **Current local candidate and installed version:** Blueprint 1.0.0 build 40, built 20:17:52 UTC. Both signed bundles match the current build inputs. The reviewed update and relaunch still need an observed transaction with a newer candidate. [Scoped follow-up verification](completion-audit-2026-12-31.md#scoped-follow-up-on-the-general-build-report).
+- **Current local candidate:** Blueprint 1.0.0 build 47, built 21:17:57 UTC and verified with strict recursive signature checking. [Build verification totals across layouts](state.md#build-verification-totals-across-layouts). Earlier evidence covers [build 46 quoted signature verification](state.md#quoted-signature-verification-target), [build 45 workbook follow-up prerequisites](state.md#workbook-follow-up-prerequisites), [build 44 shortcut attribution](state.md#build-shortcut-coverage-attribution), [build 43 explicit test exit propagation](state.md#explicit-test-exit-propagation) and [build 42 scoped attempt history](state.md#workbook-scoped-attempt-history-and-retry-31-december-2026).
 
 - **Temporary Files scan recovery:** enumeration failures show unavailable usage and can be retried. [Implementation and verification](state.md#temporary-files-scan-recovery-31-december-2026).
 

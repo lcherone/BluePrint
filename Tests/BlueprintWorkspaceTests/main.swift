@@ -2639,26 +2639,28 @@ struct SuspendingClock {
         precondition(accepted)
         try await until("workbook development coverage") { !workspace.busy && workspace.project?.workbookCoverage?.terminal == "completed" }
         let coverage = workspace.project!.workbookCoverage!
-        precondition(coverage.entries.count == 3 && coverage.reportedCount == 3 && coverage.outstandingCount == 1)
+        precondition(coverage.entries.count == 3 && coverage.reportedCount == 3 && coverage.outstandingCount == 2)
         precondition(coverage.entries.first { $0.path == ".blueprint/audits/external.md" }?.status == .remaining)
         precondition(workspace.project?.taskOutcome == .incomplete && workspace.project?.developmentTaskRun?.outcome == .complete,
                      "A complete claim cannot override outstanding workbook coverage")
         let generated = try String(contentsOf: portableStatus, encoding: .utf8)
         precondition(WorkbookStatusDocument.isManaged(generated) && generated.contains("audits/external.md") && generated.contains("Work remains"))
         precondition(workspace.workbookStatusCurrent)
-        let followUp = coverage.entries.first { $0.needsFollowUp }!
+        let followUp = coverage.entries.first { $0.path == ".blueprint/audits/external.md" }!
+        let otherFollowUp = coverage.entries.first { $0.path == ".blueprint/product.md" }!
         precondition(workspace.workbookFollowUpState(followUp) == nil)
-        let queuedFollowUp = await workspace.queueWorkbookFollowUp(followUp)
+        let firstReview = workspace.reviewWorkbookFollowUp(followUp)!
+        precondition(!firstReview.isRetry && workspace.project?.developmentQueue?.isEmpty != false)
+        let queuedFollowUp = await workspace.queueWorkbookFollowUp(firstReview)
         precondition(queuedFollowUp && workspace.project?.developmentQueuePaused == true)
         let approvedFollowUp = workspace.project!.developmentQueue!.first!
-        precondition(approvedFollowUp.originalRequest == followUp.followUpRequest && approvedFollowUp.brief?.contains(followUp.detail!) == true)
+        precondition(approvedFollowUp.originalRequest == followUp.followUpRequest && approvedFollowUp.brief == firstReview.brief)
         precondition(workspace.workbookFollowUpState(followUp) == "In development queue")
-        let duplicateFollowUp = await workspace.queueWorkbookFollowUp(followUp)
+        let duplicateFollowUp = await workspace.queueWorkbookFollowUp(firstReview)
         precondition(!duplicateFollowUp && workspace.project?.developmentQueue?.count == 1)
         precondition(workspace.composer == "Unsent creative draft" && !workspace.building)
         workspace.removeQueuedTask(approvedFollowUp.id)
         precondition(workspace.workbookFollowUpState(followUp) == nil)
-        precondition(workspace.project?.workbookStatusPendingTurnID == nil)
         let statusIndex = workspace.projects.firstIndex { $0.id == workspace.selected }!
         let statusArtifact = workspace.artifacts.first { $0.path == WorkbookStatusDocument.path }!
         workspace.projects[statusIndex].specificationDraft = SpecificationDraft(original: statusArtifact, text: generated + "\nUnsaved fixture edit")
@@ -2690,7 +2692,13 @@ struct SuspendingClock {
         workspace.setAutomaticWorkbookReview(true)
         let scoped = await workspace.build(brief: "mock immediate build: finish scoped fixture", runImprovements: false)
         precondition(scoped)
-        try await until("automatic post-build workbook review", timeout: 15) { !workspace.busy && workspace.project?.workbookReview != nil }
+        do {
+            try await until("automatic post-build workbook review", timeout: 15) { !workspace.busy && workspace.project?.workbookReview != nil }
+        } catch {
+            let details = "Build: \(workspace.project?.buildStatus ?? "none"); outcome: \(String(describing: workspace.project?.taskOutcome)); busy: \(workspace.busy); can optimise: \(workspace.canOptimiseWorkbook); failed: \(workspace.error ?? "none"); review notice: \(workspace.workbookReviewNotice ?? "none"); report: \(workspace.project?.buildSummary ?? "none")"
+            FileHandle.standardError.write(Data((details + "\n").utf8))
+            throw error
+        }
         precondition(workspace.project?.workbookCoverage == priorCoverage)
         precondition(FileManager.default.fileExists(atPath: retired.path) && workspace.composer == "Unsent creative draft")
         workspace.setAutomaticWorkbookReview(false)
@@ -2725,6 +2733,123 @@ struct SuspendingClock {
         let saved = ProjectStore.load(from: directory.appendingPathComponent("state"))
         precondition(saved.first?.workbookCoverage == workspace.project?.workbookCoverage)
         print("Workspace recovered an interrupted removal into fingerprint-checked history and restored the original document")
+        var shortcutCoverage = coverage
+        shortcutCoverage.entries += (0..<22).map { index in
+            let criteria = index == 0 ? (0..<20).map {
+                WorkbookCoverage.Criterion(id: "FIX-\($0)", status: .remaining, evidence: "Pending fixture check")
+            } : nil
+            return WorkbookCoverage.Entry(path: ".blueprint/fixture-\(index).md", hash: "fixture",
+                                          status: index < 11 ? .remaining : .verified, criteria: criteria)
+        }
+        workspace.projects[statusIndex].workbookCoverage = shortcutCoverage
+        let shortcutLabel = "Workbook · Last general build · 25/25 reported · 13 to review"
+        precondition(shortcutCoverage.buildShortcutLabel == shortcutLabel && shortcutCoverage.outstandingCriterionCount == 20)
+        precondition(workspace.workbookShortcutFollowUps(for: shortcutCoverage).isEmpty)
+        let approvedHistoricalFollowUp = await workspace.queueWorkbookFollowUp(firstReview)
+        precondition(approvedHistoricalFollowUp)
+        precondition(workspace.workbookShortcutFollowUps(for: shortcutCoverage) == ["audits/external.md · In development queue"])
+        workspace.runNextQueuedTask()
+        try await until("blocked Workbook follow-up saved") { !workspace.busy && workspace.workbookFollowUpAttempts(followUp).count == 1 }
+        precondition(workspace.project?.canRetryDevelopmentTask == false)
+        let attempt = workspace.workbookFollowUpAttempts(followUp)[0]
+        precondition(attempt.outcome == .blocked && attempt.report.contains("Automated inspector check passed"))
+        precondition(attempt.report.contains("Spoken VoiceOver remains blocked") && attempt.report.contains("approved audible graphical session"))
+        precondition(workspace.project?.workbookCoverage == shortcutCoverage)
+        precondition(workspace.project?.workbookCoverage?.buildShortcutLabel == shortcutLabel)
+        precondition(workspace.workbookShortcutFollowUps(for: shortcutCoverage) == ["audits/external.md · " + attempt.outcome.label])
+        precondition(workspace.workbookFollowUpAttempts(otherFollowUp).isEmpty)
+        precondition(workspace.project?.messages.contains {
+            $0.developmentTurnID == attempt.id && $0.workbookFollowUpResult?.scope == firstReview.scope
+        } == true)
+        workspace.projects[statusIndex].workbookCoverage = coverage
+        let queuedOther = await workspace.queueWorkbookFollowUp(workspace.reviewWorkbookFollowUp(otherFollowUp)!)
+        precondition(queuedOther)
+        workspace.runNextQueuedTask()
+        try await until("second Workbook follow-up saved") { !workspace.busy && workspace.workbookFollowUpAttempts(otherFollowUp).first?.outcome == .complete }
+        let unrelated = await workspace.build(brief: "mock immediate build: unrelated Workbook fixture", runImprovements: false)
+        precondition(unrelated)
+        try await until("unrelated run replaced latest Workbook task") { !workspace.busy && workspace.project?.taskOutcome == .complete }
+        let state = directory.appendingPathComponent("state")
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in store.flush { continuation.resume() } }
+        let savedProject = ProjectStore.load(from: state).first { $0.id == workspace.selected }!
+        let reopenedState = directory.appendingPathComponent("reopened-workbook-state")
+        try ProjectStore.save([savedProject], to: reopenedState)
+        let reopenedSuite = "local.blueprint.workbook-reopen." + UUID().uuidString
+        let reopenedPreferences = UserDefaults(suiteName: reopenedSuite)!
+        defer { reopenedPreferences.removePersistentDomain(forName: reopenedSuite) }
+        let reopenedRelay = Relay(helper: URL(fileURLWithPath: CommandLine.arguments[1]),
+                                  codex: directory.appendingPathComponent("mock-codex").path, requestTimeout: .seconds(6))
+        let reopened = Workspace(relay: reopenedRelay, storeLocation: reopenedState, preferences: reopenedPreferences)
+        await reopened.connect()
+        reopenedRelay.stop()
+        precondition(reopened.workbookFollowUpAttempts(followUp).first?.report == attempt.report)
+        precondition(reopened.workbookFollowUpAttempts(otherFollowUp).first?.label.hasPrefix("Follow-up completed") == true)
+        precondition(reopened.project?.workbookCoverage == coverage)
+
+        // An older exact approval footprint can identify a report. A matching path alone cannot.
+        let savedMessage = savedProject.messages.firstIndex { $0.developmentTurnID == attempt.id }!
+        workspace.projects[statusIndex].messages[savedMessage].workbookFollowUpResult = nil
+        precondition(workspace.workbookFollowUpAttempts(followUp).first?.outcome == .blocked)
+        workspace.projects[statusIndex].messages[savedMessage].text = savedProject.messages[savedMessage].developmentOutcome!
+        precondition(workspace.workbookFollowUpAttempts(followUp).isEmpty)
+        workspace.projects[statusIndex] = savedProject
+        workspace.projects[statusIndex].workbookCoverage?.turnID = "another-general-report"
+        precondition(workspace.workbookFollowUpAttempts(followUp).isEmpty)
+        precondition(workspace.workbookShortcutFollowUps(for: coverage).isEmpty)
+        precondition(workspace.workbookShortcutFollowUps(for: workspace.project!.workbookCoverage!).isEmpty)
+        workspace.projects[statusIndex] = savedProject
+
+        let waiting = QueuedDevelopmentTask(brief: "mock immediate build: already waiting", originalRequest: "Already waiting",
+            images: [], includeRoutines: false, workItemID: nil, revision: workspace.revision, referenceHashes: [:], approvedRoutines: [])
+        let second = QueuedDevelopmentTask(brief: "mock immediate build: second waiting", originalRequest: "Second waiting",
+            images: [], includeRoutines: false, workItemID: nil, revision: workspace.revision, referenceHashes: [:], approvedRoutines: [])
+        let manual = WorkbookCoverage.Entry(path: ".blueprint/manual.md", hash: "manual", status: .remaining,
+            detail: "Spoken VoiceOver remains open.")
+        var actionable = followUp
+        actionable.detail = "Development needed: Repair focus return."
+        var reviewCoverage = coverage
+        reviewCoverage.entries = [manual] + coverage.entries.map { $0.id == actionable.id ? actionable : $0 }
+        workspace.projects[statusIndex].workbookCoverage = reviewCoverage
+        workspace.projects[statusIndex].developmentQueue = [waiting, second]
+        let rows = workspace.workbookFollowUpRows(reviewCoverage)
+        precondition(rows.first?.entry == actionable && rows.first?.attempts.first?.id == attempt.id)
+        precondition(rows.first?.prerequisites.labels.first == "Development needed: Repair focus return.")
+        precondition(rows.first?.prerequisites.manual.count == 1)
+        let manualRow = rows.first { $0.entry == manual }!
+        precondition(manualRow.prerequisites.labels.first?.hasPrefix("Manual check required:") == true)
+        precondition(manualRow.prerequisites.reviewAction == nil && workspace.reviewWorkbookFollowUp(manual) == nil)
+        precondition(workspace.project?.developmentQueue == [waiting, second])
+        workspace.persist()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in store.flush { continuation.resume() } }
+        let reloadedCoverage = ProjectStore.load(from: state).first { $0.id == workspace.selected }?.workbookCoverage
+        precondition(reloadedCoverage == reviewCoverage && reloadedCoverage?.entries.first?.needsFollowUp == true)
+        let retry = workspace.reviewWorkbookFollowUp(actionable)!
+        precondition(retry.isRetry && retry.brief.contains("Automated inspector check passed"))
+        precondition(retry.brief.contains("approved audible graphical session") && retry.brief.contains("Spoken VoiceOver remains blocked"))
+        // Discarding a preview does not call approval or change the queue.
+        _ = workspace.reviewWorkbookFollowUp(actionable)
+        precondition(workspace.project?.developmentQueue == [waiting, second])
+        let stale = await workspace.queueWorkbookFollowUp(firstReview)
+        precondition(!stale && workspace.project?.developmentQueue == [waiting, second])
+        let retried = await workspace.queueWorkbookFollowUp(retry)
+        let duplicateRetry = await workspace.queueWorkbookFollowUp(retry)
+        precondition(retried && !duplicateRetry && workspace.project?.developmentQueue?.map(\.brief) == [waiting.brief, second.brief, retry.brief])
+        workspace.runNextQueuedTask()
+        try await until("first waiting task finished") { !workspace.busy && workspace.project?.developmentTaskRun?.queuedTaskID == waiting.id }
+        precondition(workspace.project?.developmentQueue?.map(\.brief) == [second.brief, retry.brief])
+        precondition(workspace.project?.developmentQueuePaused == true)
+        workspace.runNextQueuedTask()
+        try await until("second waiting task finished") { !workspace.busy && workspace.project?.developmentTaskRun?.queuedTaskID == second.id }
+        workspace.runNextQueuedTask()
+        try await until("second attempt saved separately") { !workspace.busy && workspace.workbookFollowUpAttempts(actionable).count == 2 }
+        let attempts = workspace.workbookFollowUpAttempts(actionable)
+        precondition(attempts[0].id != attempts[1].id && attempts[1].id == attempt.id)
+        precondition(workspace.project?.developmentTaskRun?.brief == retry.brief)
+        let submitted = try JSONSerialization.jsonObject(with: Data(contentsOf: directory.appendingPathComponent("turn-started.json"))) as! JSON
+        precondition((submitted["text"] as? String)?.contains(retry.brief) == true)
+        precondition(workspace.project?.workbookCoverage == reviewCoverage && workspace.project?.workbookStatusPendingTurnID == nil)
+        workspace.projects[statusIndex].workbookCoverage = coverage
+        print("Workbook kept blocked and completed reports through persistence; reviewed an attributed retry with unchanged coverage and queue order")
         let driftMarker = directory.appendingPathComponent("workbook-completion-drift")
         try Data().write(to: driftMarker)
         defer { try? FileManager.default.removeItem(at: driftMarker) }
@@ -2756,15 +2881,21 @@ struct SuspendingClock {
         precondition(workspace.project?.messages.count == 2 && workspace.project?.messages.last?.id == missing?.id)
 
         let report = "Recovered the request.\nBlueprint task result: complete"
+        let wrapper = #"./scripts/test.sh inspector; result=$?; exit "$result""#
         let expectedCommands = [
             "/bin/zsh -lc 'cd /tmp/project && ./scripts/test.sh workspace'",
             "./scripts/test.sh workspace || true", "python3 -I scripts/test-relay.py", "git diff --check",
+            wrapper, wrapper, wrapper, wrapper,
         ]
         try JSONSerialization.data(withJSONObject: ["threadId": "fixture-report-recovery", "turnId": "fixture-new-turn", "status": "completed", "items": [
             ["type": "commandExecution", "id": "fixture-recovered-command", "command": expectedCommands[0], "status": "completed", "exitCode": 0],
             ["type": "commandExecution", "id": "fixture-masked-command", "command": expectedCommands[1], "status": "completed", "exitCode": 0],
             ["type": "commandExecution", "id": "fixture-failed-command", "command": expectedCommands[2], "status": "completed", "exitCode": 2],
             ["type": "commandExecution", "id": "fixture-unknown-command", "command": expectedCommands[3], "status": "completed"],
+            ["type": "commandExecution", "id": "fixture-wrapper-success", "command": wrapper, "status": "completed", "exitCode": 0],
+            ["type": "commandExecution", "id": "fixture-wrapper-failure", "command": wrapper, "status": "completed", "exitCode": 1],
+            ["type": "commandExecution", "id": "fixture-wrapper-unknown", "command": wrapper, "status": "completed"],
+            ["type": "commandExecution", "id": "fixture-wrapper-incomplete", "command": wrapper, "status": "inProgress", "exitCode": 0],
             ["type": "agentMessage", "id": "fixture-recovered-report", "text": report]
         ]]).write(to: marker, options: .atomic)
         await workspace.reconcile()
@@ -2781,7 +2912,11 @@ struct SuspendingClock {
         for (offset, event) in events.enumerated() {
             evidence.record(event, offset: offset)
         }
-        precondition(evidence.recognizedChecks == 4 && evidence.completedChecks == 1 && evidence.failedSteps == 1)
+        precondition(evidence.recognizedChecks == 8 && evidence.completedChecks == 2 && evidence.failedSteps == 2)
+        let wrapperRecords = events.filter { BuildActivity.recordedCommand(in: $0) == wrapper }
+        precondition(wrapperRecords.map(BuildRunEvidence.isCompletedCheck) == [true, false, false, false])
+        let progress = workspace.project?.messages.last?.developmentProgress?.observedWork
+        precondition(progress?.recognizedChecks == 8 && progress?.confirmedChecks == 2)
         print("Workspace replayed verification commands once and confirmed only the attributable zero exit")
 
         try JSONSerialization.data(withJSONObject: ["threadId": "fixture-report-recovery", "turnId": "fixture-new-turn", "status": "completed"])
@@ -2953,6 +3088,7 @@ struct SuspendingClock {
         precondition(history?.contains(where: { $0.contains("synthetic-disposable-output") }) == false,
                      "Saved output must mask synthetic credentials split between deltas")
         let confirmedBeforeCheck = workspace.developmentProgress.observedWork?.confirmedChecks ?? 0
+        let recognizedBeforeCheck = workspace.developmentProgress.observedWork?.recognizedChecks ?? 0
         try "status-long".write(to: emit, atomically: true, encoding: .utf8)
         try await until("longer command shows live status and output") {
             workspace.currentActivity == "Running tests" && workspace.hasCommandOutput
@@ -2960,11 +3096,15 @@ struct SuspendingClock {
         }
         try "status-long-complete".write(to: emit, atomically: true, encoding: .utf8)
         try await until("completed command replaces the preview with its final saved output") {
-            !workspace.hasCommandOutput && workspace.activityProject?.events.contains(where: {
+            !workspace.hasCommandOutput && workspace.developmentProgress.observedWork?.recognizedChecks == recognizedBeforeCheck + 3
+                && workspace.activityProject?.events.contains(where: {
                 $0.hasSuffix("\nFinal fixture command output.")
             }) == true
         }
         precondition(workspace.developmentProgress.observedWork?.confirmedChecks == confirmedBeforeCheck + 1)
+        let wrapper = #"./scripts/test.sh inspector; result=$?; exit "$result""#
+        let wrapperRecords = workspace.activityProject?.events.filter { BuildActivity.recordedCommand(in: $0) == wrapper }
+        precondition(wrapperRecords?.map(BuildRunEvidence.isCompletedCheck) == [true, false, false])
         try "status-approval".write(to: emit, atomically: true, encoding: .utf8)
         try await until("approval takes precedence over queued command status") { workspace.approval != nil }
         precondition(workspace.currentActivity == "Waiting for your input")

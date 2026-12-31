@@ -22,7 +22,7 @@ The findings and acceptance criteria below retain the original audit evidence. U
 | AUD-02 | Verified fix. Relative workbook links and section routing passed focused checks, and native clicks reached both same-document and nested document heading targets. [Evidence](state.md#workbook-lifecycle-and-optimisation-30-december-2026) |
 | AUD-03 | Saved delivery warnings implemented and focused recovery checks passed. Native comparison of the warning surfaces remains open. [Evidence](state.md#saved-delivery-warnings-30-december-2026) |
 | AUD-04 | Implemented and verified with the shared classifier, inspector and Workspace recovery fixtures. Live application interaction was outside the recorded verification. [Evidence](state.md#verification-command-evidence) |
-| AUD-05 | Atomic local installer publication and candidate process-inspection safeguards have disposable checks. Reviewed installation from the running app remains open. [Installer evidence](state.md#local-installer-publication) · [Candidate evidence](state.md#candidate-publication-and-workbook-review--revision-c86740dab4ee) |
+| AUD-05 | Atomic local installer publication and candidate process-inspection safeguards have disposable checks. Reviewed local update from build 40 to 47 passed, including observed rollback and automatic relaunch. [Build 47 acceptance](state.md#reviewed-local-installation-and-build-47-workflow). [Installer evidence](state.md#local-installer-publication) · [Candidate evidence](state.md#candidate-publication-and-workbook-review--revision-c86740dab4ee) |
 | AUD-06 | Empty routine setup implemented and focused checks passed. Complete the native appearance, compact-height and keyboard acceptance scenarios. [Evidence](state.md#build-reading-geometry-and-routine-setup) |
 | AUD-07 | Compact Build token presentation improved. Pane-proportion stability and the full native acceptance remain outstanding. [Evidence](state.md#build-inspector-layout-and-live-tail) |
 | AUD-08 | Proposed reference-image ownership and cleanup workflow. Ownership and discard policy require a product decision. |
@@ -105,6 +105,8 @@ The standalone [installer](../scripts/install.sh) uses `bundle_running` as a Boo
 **Acceptance criteria**
 
 Differentiate a verified idle executable from an inspection error, surface an actionable failure, and preserve the previous application. Review transactional publication using the existing atomic replacement approach where valid and retain a usable rollback bundle. Exercise failure injection in disposable destinations for an inspection error, publication interruption, changed candidate and running app. The reviewed local update must retain its candidate signature and application identity checks, preserve private state, and surface the actual result. The Blueprint source build remains a candidate preparation workflow with user-reviewed installation.
+
+**Reviewed update acceptance, 31 December 2026.** The operator observed rollback after premature reopen, approved the same update again and observed automatic relaunch into build 47 with the selected project and paused approved queue restored. The installed and candidate bundles passed independent strict recursive signature checks and match the current production source inventory. [Verification record](state.md#reviewed-local-installation-and-build-47-workflow).
 
 ### AUD-06 · Make the empty improvement-routines editor useful
 
