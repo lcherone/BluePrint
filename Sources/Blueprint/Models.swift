@@ -2354,9 +2354,8 @@ enum WorkbookStatusDocument {
 
     /// Preserve unverified and unfinished work as attributed status, with links to durable requirements.
     static func render(_ coverage: WorkbookCoverage) -> String {
-        let entries = coverage.entries.filter { $0.path != path }
-        let outstanding = entries.filter { $0.status == nil || $0.status == .remaining || $0.status == .review }
-        let reference = entries.filter { $0.status == .reference || $0.status == .verified }
+        let outstanding = coverage.entries.filter { $0.status == nil || $0.status == .remaining || $0.status == .review }
+        let reference = coverage.entries.filter { $0.path != path && ($0.status == .reference || $0.status == .verified) }
         func section(_ title: String, entries: [WorkbookCoverage.Entry], empty: String) -> String {
             let rows = entries.map { entry in
                 let relative = String(entry.path.dropFirst(".blueprint/".count))
@@ -2371,7 +2370,7 @@ enum WorkbookStatusDocument {
 
         Last completed general specification turn, submitted revision `\(coverage.revision)`. Results are agent-reported. Confirm them against the actual requirements, code and verification evidence. Paths refer to the submitted files. Durable requirements remain in the current workbook.
 
-        \(coverage.summary) The managed coverage record itself is excluded from the lists below.
+        \(coverage.summary) The coverage record is listed only if it requires further work or review.
 
         \(section("Outstanding work and review", entries: outstanding, empty: "No outstanding documents were reported."))
 

@@ -588,6 +588,20 @@ func testPlanningContextAndLinks() throws {
     let renderedCoverage = WorkbookStatusDocument.render(coverage)
     precondition(WorkbookStatusDocument.isManaged(renderedCoverage) && !WorkbookStatusDocument.isManaged(renderedCoverage + "User edit"))
     precondition(renderedCoverage.contains("Outstanding work and review") && renderedCoverage.contains("December review.md"))
+    let statusArtifact = Artifact(path: WorkbookStatusDocument.path, text: "External edits", hash: "external")
+    var statusCoverage = WorkbookCoverage(artifacts: [statusArtifact], revision: "submitted")
+    statusCoverage.turnID = "fixture-turn"
+    precondition(WorkbookStatusDocument.render(statusCoverage).contains("workbook-status.md · Not reported"))
+    let statusPath = WorkbookStatusDocument.path
+    for status in ["review", "reference"] {
+        let report = """
+        Blueprint workbook: {"path":"\(statusPath)","status":"\(status)","detail":"Checked coverage record ownership."}
+        """
+        statusCoverage.record(turn: "fixture-turn", state: "completed", summary: report, evidenceAvailable: true)
+        let rendered = WorkbookStatusDocument.render(statusCoverage)
+        precondition(rendered.contains("workbook-status.md ·") == (status == "review"))
+        precondition(rendered.contains("Checked coverage record ownership.") == (status == "review"))
+    }
     let validCoverage = #"Blueprint workbook: {"path":".blueprint/design.md","status":"verified","detail":"Checked layout."}"#
     let invalidCoverage = #"Blueprint workbook: {"path":".blueprint/design.md","status":"done","detail":"Conflicting status."}"#
     for report in [validCoverage + "\n" + invalidCoverage, invalidCoverage + "\n" + validCoverage] {

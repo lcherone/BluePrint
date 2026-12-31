@@ -1,10 +1,24 @@
 # Current implementation and evidence
 
+## General specification build · revision bc1032c9d7c8
+
+The recursive inventory matched the submission at 24 Markdown documents and 17 supporting files. The managed Test findings and coverage record were preserved. The external-edits Test snapshot, alternate design concepts, and five interaction reports retain their historical or reference roles. The selected Brand Board and system appearance remain durable decisions. Reference-image ownership and automatic post-Build Test still require product decisions.
+
+The portable coverage summary now lists every unresolved submission it counts. A missing or review-required declaration for the coverage record itself is visible in the outstanding list. A resolved self-entry stays out of the reference list. The model and Workspace workbook suites passed. The model fixture covered the missing, review and reference cases. Workspace fixtures covered exact unindexed plan reads, stale review rejection, reviewed optimisation, undo, interrupted removal recovery and scoped versus general-build coverage.
+
+`./scripts/build.sh` published Blueprint 0.5.10 build 22 at `dist/Blueprint.app` at 14:16:41 UTC on 31 December 2026. The source fingerprint is `077914ad13ee93993c2b396d732e1fc5c94f33b3716bff20ed09b8c693999735`. Independent strict recursive signature verification passed, and the bundled icon and mark matched their source files. Installation and relaunch await **Check for local Blueprint update…**.
+
+Native acceptance remains open for pane proportions, warning presentation, keyboard and VoiceOver behavior, recommendation retry, queue dragging, Test presentation and current documentation captures. The two managed Test findings awaiting retest still require the Test workflow. Managed-session acceptance for continuation after incomplete coverage and for an hour-long improvement routine remains open. First-frame timing requires compositor instrumentation. Both existing reentry trace archives passed integrity checks and provide historical callback and geometry evidence.
+
 ## Candidate publication and workbook review · revision c86740dab4ee
 
 Candidate publication now requires an idle result from process inspection before replacing an existing executable. The direct fixture allowed exit status 1 with empty diagnostic output and rejected a running executable, exit status 1 with a diagnostic, and exit status 2. The fixture checked that the existing executable bytes survived. The Build & Install suite passed for discovery, unsuccessful build and verification, stale candidates, quit failure, signed disposable replacement and candidate-only self-build.
 
+Blueprint 0.5.10 build 21 was published to `dist/Blueprint.app` at 14:05:53 UTC on 31 December 2026. The bundle identifier is `local.blueprint.desktop` and the source fingerprint is `e10bbf935edeab1cd14c5233ea69abac5ca9495b33bea650c2604ab5e5c8f878`. Independent strict recursive signature verification passed, and the bundled icon and mark matched their source files. Installation and relaunch await **Check for local Blueprint update…**.
+
 The current scan contains 24 Markdown documents and 17 supporting artifacts. Requirements for planning, workbook maintenance, Build, Test, routines, recommendations, queue and local delivery remain active. The Brand Board selection and system appearance are durable decisions. The other concepts and the five measurement reports retain their design or historical role. Reference-image ownership, optional post-Build Test, active-turn steering, immutable handoff, refresh mechanism and richer preview capabilities remain open or deferred.
+
+The regression run passed through Workspace Product Test, including 20 Rust tests and the Workspace queue, workbook and Test retest fixtures. The Workspace fixture continued the queue after an evidenced incomplete general build. The shell sandbox stopped WebKit with exit 133. The authorized `./scripts/test.sh --webkit-only` retry passed 1024- and 390-pixel rendering, script and network isolation, external navigation blocking and stalled-preview recovery.
 
 The managed Test record has two findings awaiting retest and no entries marked Outstanding confirmed work. The outstanding checks include native pane stability, warning comparisons, recommendation Retry and keyboard focus, VoiceOver, valid and rejected queue drags, native Test presentation and current documentation screenshots. Managed-session incomplete-build queue progression and a sustained one-hour routine still require acceptance. First-frame timing requires a compositor trace tool that is unavailable in this environment.
 
