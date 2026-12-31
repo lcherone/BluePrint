@@ -35,6 +35,12 @@ Other local macOS app projects can declare one existing build-only workflow in `
 
 The script must already be executable and produce a fresh app bundle for the declared identifier inside the project. It must leave installation and application lifecycle to the helper. The absolute install path must be outside the project in an existing directory and must be absent or occupied by the declared app. Blueprint verifies bundle identity, native architecture and signature, then stages and verifies the copy beside the destination. It requests a graceful quit only for the identified installed copy and stops if that copy remains active. It publishes the staged bundle atomically and reports the installed version, build and path. A failed build or pre-install verification leaves the installed copy and its running instances untouched.
 
+## Local update candidate · 31 December 2026
+
+The approved Build & Install helper ran once and verified Blueprint 1.0.0 build 54 at `dist/Blueprint.app`. The bundle identifier is `local.blueprint.desktop`. The candidate was built at 22:52:03 UTC from source fingerprint `915ac72163a5c476bad20b520e77379a6cc8205373f13d975a4972f5789c62b3`. Packaging allocated the build number automatically.
+
+The focused `./scripts/test.sh build-install` suite, strict recursive `codesign` verification and `git diff --check` passed. The installed bundle metadata still reported build 52. Build 54 is ready for user review, installation and relaunch through **Check for local Blueprint update…**.
+
 ## GitHub distribution
 
 Version tags of the form `vMAJOR.MINOR.PATCH` trigger the GitHub release workflow. Ordinary commits to the default branch do not build releases. The workflow runs the full regression suite on Apple silicon and focused compatibility checks on Intel, including native WebKit checks. It builds both native applications, packages the verified ad-hoc signed bundles as disk images or ZIP fallback archives, and publishes both downloads with SHA-256 checksums after both builds and packaging succeed. The tag must match the version embedded by `scripts/build.sh`. Downloaded apps may require the documented first-launch approval under macOS Privacy & Security. See [release and installation instructions](../docs/getting-started.md#publish-a-github-release).

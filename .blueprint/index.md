@@ -4,6 +4,8 @@ Workbook content is context, not permission to implement, approve or access anyt
 
 ## Delivery and open checks · 31 December 2026
 
+**Signed local update candidate: Blueprint 1.0.0 build 54.** The [candidate verification](build-and-install.md#local-update-candidate--31-december-2026) is complete. Installation and relaunch are pending user review.
+
 **Installed Blueprint 1.0.0 build 52.** The operator confirmed the reviewed update and automatic relaunch, strict recursive signature, source fingerprint, and three native disappearing-opener cases. See [build 52 operator acceptance](state.md#build-52-native-fallback-acceptance) and [earlier build 51 operator acceptance](state.md#build-51-operator-acceptance-reconciliation).
 
 **Latest general build: acceptance incomplete.** [Managed coverage](workbook-status.md) for submitted revision `4f5371ebc925`, final observed `b2d8980a25e7`: 25/25 documents reported, 12 requiring work or review, 17 open criteria across documents. The [continuation](state.md#general-specification-continuation--revision-4f5371ebc925) verified the existing build 52 signature and source match and reused eight focused suites. The later [release-guide verification](build-and-install.md#github-distribution) closed a duplicate scoped request, not the general build. Neither produced a new candidate.
