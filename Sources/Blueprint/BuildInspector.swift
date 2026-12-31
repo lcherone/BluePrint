@@ -277,6 +277,9 @@ struct BuildInspector: View {
     }
     /// Explain the exact stored routine policy when the previous task has an approved snapshot.
     private var retryHelp: String {
+        if project.hasProgressRemaining {
+            return "Continue the remaining work within the original approved task and preserve completed changes and applicable verification evidence."
+        }
         if let saved = project.developmentTaskRun?.approvedRoutines {
             let count = ImprovementPass.queue(saved, automatic: true).count
             return count == 0 ? "Retry the original task in a fresh development session without automatic routines." : "Retry the original task in a fresh development session with its saved \(count) automatic \(count == 1 ? "pass" : "passes") and current workspace."
@@ -284,6 +287,15 @@ struct BuildInspector: View {
         return "Submit the original request in a fresh development session with its saved routine choice and current workspace."
     }
     private var hasFinalSummary: Bool { !developmentActive && BuildCompletionReport.isAvailable(for: project) }
+
+    /// The terminal report must not present a previous or empty projection as the finished evidence.
+    private var evidenceCurrent: Bool {
+        if developmentActive { return true }
+        return feedProjection.matchesSnapshot(project.events, summary: project.buildSummary,
+            history: .init(projectID: project.id, discardedCount: project.buildHistoryDiscardedCount ?? 0))
+            && !activityRefreshPending
+    }
+
 
     private var stopPending: Bool { ws.buildStopStatus == .stopping }
 
@@ -439,7 +451,7 @@ struct BuildInspector: View {
 
     /// Prefer durable evidence and retain timeline-based warnings for older projects.
     private var hasCompletionActivityWarning: Bool {
-        project.buildActivityWarning ?? (feedProjection.evidence.failedSteps > 0)
+        project.buildActivityWarning ?? (evidenceCurrent && feedProjection.evidence.failedSteps > 0)
     }
 
     private var statusIcon: (String, Color) {
@@ -447,6 +459,9 @@ struct BuildInspector: View {
         if ws.approval != nil { return ("exclamationmark.circle.fill", BlueprintForm.warning) }
         if project.buildStatus.lowercased().hasPrefix("disconnected") { return ("wifi.slash", BlueprintForm.warning) }
         if project.buildStatus.contains("still active") { return ("clock.arrow.circlepath", BlueprintForm.warning) }
+        if project.hasProgressRemaining && ["Completed", "Paused"].contains(project.buildStatus) {
+            return ("arrow.forward.circle.fill", BlueprintForm.focus)
+        }
         switch project.buildStatus.lowercased() {
         case "completed":
             return hasCompletionActivityWarning || project.taskOutcome.map { $0 != .complete } == true
@@ -614,14 +629,14 @@ struct BuildInspector: View {
                 Button(action: onWorkbook) {
                     HStack(spacing: 6) {
                         Label(coverage.terminal == nil ? "Workbook · \(coverage.entries.count) documents" :
-                              "Workbook · \(coverage.reportedCount)/\(coverage.entries.count) reported · \(coverage.outstandingCount) outstanding",
+                              "Workbook · \(coverage.reportedCount)/\(coverage.entries.count) reported · \(coverage.outstandingCount) to review",
                               systemImage: "books.vertical")
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 0)
                         Image(systemName: "chevron.right").accessibilityHidden(true)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.borderless).font(.caption)
-                    .foregroundStyle(coverage.outstandingCount > 0 && coverage.terminal != nil ? BlueprintForm.warning : BlueprintForm.secondaryText)
+                    .foregroundStyle(coverage.hasOutstandingWork && coverage.terminal != nil ? BlueprintForm.accent : BlueprintForm.secondaryText)
                     .help("Review workbook coverage and outstanding requirements")
             }
             if project.buildRevision != nil || project.pendingBuildRevision != nil {
@@ -737,20 +752,21 @@ struct BuildInspector: View {
                     .blueprintPrimaryAction().disabled(ws.busy)
             }
         } else if hasRetryableTask {
-            Button("Retry requested task") { Task { await ws.retryDevelopmentTask() } }
+            Button(project.hasProgressRemaining ? "Continue task" : "Retry requested task") { Task { await ws.retryDevelopmentTask() } }
                 .blueprintPrimaryAction().disabled(!ws.canStartDevelopmentFromUI(scoped: retryIsScoped))
                 .help(ws.developmentStartBlockReason(scoped: retryIsScoped) ?? retryHelp)
         } else {
             Button(specificationBuildTitle) {
                 Task { await ws.requestSpecificationBuild() }
             }.blueprintPrimaryAction().disabled(!ws.canRequestSpecificationBuildFromUI)
-                .help(ws.hasWaitingDevelopmentTasks ? "Approve a specification build at the end of the waiting queue." : ws.developmentStartBlockReason() ?? "Start development from the current project handoff.")
+                .help(ws.hasWaitingDevelopmentTasks ? "Approve a specification build at the end of the waiting queue." : ws.developmentStartBlockReason() ?? (project.hasSpecificationWorkRemaining ? "Continue from the current specification and its outstanding requirements, preserving completed work and evidence." : "Start development from the current project handoff."))
         }
     }
 
     /// Distinguish a general build from the previous focused task or manually started routine.
     private var specificationBuildTitle: String {
         if ws.hasWaitingDevelopmentTasks { return "Queue build" }
+        if project.hasSpecificationWorkRemaining { return "Continue development" }
         if project.buildThread == nil { return "Build" }
         if project.developmentTaskRun?.brief != nil || feedProjection.evidence.routineOnly || feedProjection.evidence.skippedAutomaticRoutines { return "Build specification" }
         return "Continue development"
@@ -896,7 +912,7 @@ struct BuildInspector: View {
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
                 BlueprintCopyButton(title: "Copy completion report", text: report.clipboardText + "\n\n" + evidenceReportText, iconOnly: true)
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.borderless).disabled(!evidenceCurrent)
             }
             Label(statusTitle, systemImage: statusIcon.0).font(.callout.weight(.medium))
                 .foregroundStyle(statusIcon.1)
@@ -910,11 +926,18 @@ struct BuildInspector: View {
                 } else if report.status != "Completed", report.status != statusTitle {
                     Text("Development status: " + report.status).font(.caption).foregroundStyle(BlueprintForm.secondaryText)
                 }
-                if statusTitle != outcome.label {
-                    Text(outcome.label).font(.caption.weight(.medium)).foregroundStyle(outcome == .complete ? BlueprintForm.secondaryText : BlueprintForm.warning)
+                let deliveryLabel = report.deliveryLabel ?? outcome.label
+                if statusTitle != deliveryLabel {
+                    Text(deliveryLabel).font(.caption.weight(.medium)).foregroundStyle(outcome == .complete || report.hasProgressRemaining ? BlueprintForm.secondaryText : BlueprintForm.warning)
                 }
                 if outcome == .complete {
                     Text("Review the recorded evidence and agent update to confirm delivery.")
+                        .font(.caption).foregroundStyle(BlueprintForm.secondaryText)
+                } else if report.hasSpecificationWorkRemaining {
+                    Text(report.hasProgressRemaining ? "The turn made progress. Continue development from the current specification and outstanding requirements." : report.noWorkRecorded ? "No successful work activity was recorded. Review the result before continuing development from the current specification." : "Requirements remain. Continue development from the current specification after reviewing the recorded result.")
+                        .font(.caption).foregroundStyle(BlueprintForm.secondaryText)
+                } else if report.hasProgressRemaining {
+                    Text(hasRetryableTask ? "The task made progress. Continue its remaining approved work, or start development from the specification." : "The task made progress. Review its result and continue development from the current specification.")
                         .font(.caption).foregroundStyle(BlueprintForm.secondaryText)
                 } else {
                     Text(report.unsupportedCompletionClaim
@@ -957,7 +980,7 @@ struct BuildInspector: View {
             if let turnCounts = report.turnCounts {
                 Text("Recorded improvement turns: " + turnCounts).font(.caption).foregroundStyle(BlueprintForm.secondaryText)
             }
-            if feedProjection.evidence.skippedAutomaticRoutines {
+            if evidenceCurrent, feedProjection.evidence.skippedAutomaticRoutines {
                 Text("Task only · automatic routines were skipped.").font(.caption).foregroundStyle(BlueprintForm.secondaryText)
             }
             if !report.routineResults.isEmpty {
@@ -969,7 +992,7 @@ struct BuildInspector: View {
                     }.padding(.vertical, 5)
                 }.font(.caption)
             }
-            if !feedProjection.evidence.namedPaths.isEmpty {
+            if evidenceCurrent, !feedProjection.evidence.namedPaths.isEmpty {
                 DisclosureGroup("Named changed paths (\(feedProjection.evidence.namedPaths.count))") {
                     VStack(alignment: .leading, spacing: 5) {
                         Text("Paths named in completed file-change records, including deletions.")
@@ -1027,7 +1050,13 @@ struct BuildInspector: View {
         let tracksReadingPosition = !followLatest || activityRestoreTarget != nil
         return ScrollViewReader { proxy in
             VStack(spacing: 0) {
-                if compactHeight { compactRunEvidence(proxy) }
+                if !evidenceCurrent {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Updating recorded activity…").font(.caption).foregroundStyle(BlueprintForm.secondaryText)
+                        Spacer()
+                    }.padding(.horizontal, 14).padding(.vertical, 10)
+                } else if compactHeight { compactRunEvidence(proxy) }
                 else { runEvidence(proxy) }
                 HStack {
                     Picker("Activity detail", selection: $activityMode) {
@@ -1324,6 +1353,7 @@ struct BuildInspector: View {
 
     /// Include the same scoped, recorded evidence in the copied completion report.
     private var evidenceReportText: String {
+        guard evidenceCurrent else { return "Recorded activity is updating." }
         let evidence = feedProjection.evidence
         let skipped = evidence.skippedAutomaticRoutines ? " Automatic routines skipped for this request." : ""
         return "\(evidenceScopeTitle): \(evidence.changeRecords) completed file-change events, \(evidence.namedPaths.count) named paths, \(evidence.completedCommands) completed command records, \(evidence.recognizedChecks) recognized checks with \(evidence.completedChecks) confirmed successful, \(evidence.failedSteps) failure records. Counts describe available tool records; file changes made through commands may lack separate change records.\(skipped)"
@@ -2237,15 +2267,98 @@ struct ImprovementChecklistView: View {
     }
 }
 
+/// A compact native action whose first responder can be restored after a nested sheet closes.
+private struct RecommendationLinkButton: NSViewRepresentable {
+    let title: String
+    let accessibilityLabel: String
+    let help: String
+    var symbol: String? = nil
+    var enabled = true
+    let restoreFocus: Bool
+    let onFocusRestored: () -> Void
+    let action: () -> Void
+
+    final class FocusButton: NSButton {
+        var pendingFocus = false
+        var onFocusRestored: (() -> Void)?
+        var onAction: (() -> Void)?
+        private var windowObserver: NSObjectProtocol?
+
+        override var acceptsFirstResponder: Bool { isEnabled }
+
+        /// Make the compact native action accessible to Return as well as Space.
+        override func keyDown(with event: NSEvent) {
+            if event.charactersIgnoringModifiers == "\r" || event.charactersIgnoringModifiers == " " {
+                performClick(nil)
+            } else { super.keyDown(with: event) }
+        }
+
+        @objc func activate() { onAction?() }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let windowObserver { NotificationCenter.default.removeObserver(windowObserver) }
+            windowObserver = nil
+            if let window {
+                windowObserver = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.restoreIfReady() }
+                }
+            }
+            restoreIfReady()
+        }
+
+        deinit {
+            if let windowObserver { NotificationCenter.default.removeObserver(windowObserver) }
+        }
+
+        /// Wait for the actual parent window to regain key status before making the button first responder.
+        func restoreIfReady() {
+            guard pendingFocus, isEnabled, window?.isKeyWindow == true else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.pendingFocus, let window = self.window, window.isKeyWindow,
+                      window.makeFirstResponder(self) else { return }
+                self.pendingFocus = false
+                self.onFocusRestored?()
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> FocusButton {
+        let button = FocusButton()
+        button.isBordered = false
+        button.focusRingType = .exterior
+        button.target = button
+        button.action = #selector(FocusButton.activate)
+        return button
+    }
+
+    func updateNSView(_ button: FocusButton, context: Context) {
+        button.title = title
+        button.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: symbol == nil ? .regular : .medium)
+        button.contentTintColor = BlueprintForm.focusColor
+        button.image = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+        button.imagePosition = symbol == nil ? .noImage : .imageLeading
+        button.isEnabled = enabled
+        button.setAccessibilityLabel(accessibilityLabel)
+        button.setAccessibilityHelp(help)
+        button.toolTip = help
+        button.onAction = action
+        button.onFocusRestored = onFocusRestored
+        button.pendingFocus = restoreFocus
+        button.restoreIfReady()
+    }
+}
+
 /// Review agent-reported opportunities while retaining the existing checklist and task confirmation flow.
 struct NextStepSuggestionsView: View {
+    private enum ReviewFocus: Hashable { case filter, note(UUID), report(UUID) }
+
     @Environment(Workspace.self) private var ws
     @Environment(\.dismiss) private var dismiss
     @State private var filter: String
     @State private var recommendationToReveal: UUID?
-    @FocusState private var filterFocused: Bool
-    @FocusState private var focusedNoteButton: UUID?
-    @FocusState private var focusedReportButton: UUID?
+    @FocusState private var reviewFocus: ReviewFocus?
+    @State private var pendingReviewFocus: ReviewFocus?
     @FocusState private var noteEditorFocused: Bool
     @State private var noteItem: ImprovementWorkItem?
     @State private var noteReturnTarget: UUID?
@@ -2318,7 +2431,7 @@ struct NextStepSuggestionsView: View {
                 Spacer()
                 Button(approvableIDs.isEmpty ? "Approve all" : "Approve all (\(approvableIDs.count))") {
                     if ws.approveSuggestions(approvableIDs) {
-                        filterFocused = true
+                        reviewFocus = .filter
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -2333,7 +2446,7 @@ struct NextStepSuggestionsView: View {
                 ForEach(filters, id: \.self) { Text($0).tag($0) }
             }.pickerStyle(.segmented).labelsHidden()
                 .focusable(interactions: .edit)
-                .focused($filterFocused)
+                .focused($reviewFocus, equals: .filter)
                 .onKeyPress(keys: [.leftArrow, .rightArrow]) { press in
                     guard let selected = filters.firstIndex(of: filter) else { return .ignored }
                     let next = selected + (press.key == .leftArrow ? -1 : 1)
@@ -2354,9 +2467,15 @@ struct NextStepSuggestionsView: View {
                 }.font(.caption)
             }
             if ws.projectPersistenceError != nil {
-                Label("Recommendation changes are unavailable until private state is saved successfully.", systemImage: "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(BlueprintForm.warning)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Label("Recommendation changes are unavailable until private state is saved successfully.", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(BlueprintForm.warning).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button("Retry save") {
+                        ws.checkpointPrivateState()
+                        reviewFocus = .filter
+                    }.buttonStyle(.bordered).fixedSize()
+                }.font(.caption)
             }
             if hasDraft {
                 Label("Your unsent draft is preserved. Finish it before discussing a recommendation.", systemImage: "text.bubble")
@@ -2388,15 +2507,15 @@ struct NextStepSuggestionsView: View {
                 }
             }
         }.padding(20).frame(minWidth: 520, minHeight: 440, idealHeight: 540)
-            .defaultFocus($filterFocused, true)
+            .defaultFocus($reviewFocus, .filter)
             .blueprintBlockingDialog("recommendation-review")
             .sheet(item: $noteItem, onDismiss: {
-                if let id = noteReturnTarget, !decisionsUnavailable, items.contains(where: { $0.id == id }) {
-                    focusedNoteButton = id
-                } else {
-                    filterFocused = true
-                }
+                let target = noteReturnTarget
                 noteReturnTarget = nil
+                let destination: ReviewFocus = if let target, !decisionsUnavailable, items.contains(where: { $0.id == target }) {
+                    .note(target)
+                } else { .filter }
+                restoreReviewFocus(destination)
             }) { item in
                 let note = ImprovementWorkItem.validateFollowUpNote(noteText)
                 let noteTooLong = note.textToSave == nil
@@ -2435,14 +2554,12 @@ struct NextStepSuggestionsView: View {
                     .blueprintBlockingDialog("recommendation-note")
             }
             .sheet(item: $sourceReport, onDismiss: {
-                if let id = reportReturnTarget,
-                   let item = items.first(where: { $0.id == id }),
-                   sourceReports[item.id] != nil {
-                    focusedReportButton = id
-                } else {
-                    filterFocused = true
-                }
+                let target = reportReturnTarget
                 reportReturnTarget = nil
+                let destination: ReviewFocus = if let target, items.contains(where: { $0.id == target }), sourceReports[target] != nil {
+                    .report(target)
+                } else { .filter }
+                restoreReviewFocus(destination)
             }) { report in
                 FullMessageReader(message: report, query: nil, onOpenURL: ws.openArtifactLink,
                                   onDone: { sourceReport = nil })
@@ -2465,7 +2582,7 @@ struct NextStepSuggestionsView: View {
     /// Confirm a saved dismissal while keeping the current filter available for review.
     private func acknowledgeDismissal(_ id: UUID) {
         dismissedRecommendationID = id
-        filterFocused = true
+        reviewFocus = .filter
         AccessibilityNotification.Announcement("Recommendation moved to Dismissed.").post()
     }
 
@@ -2473,7 +2590,7 @@ struct NextStepSuggestionsView: View {
     private func reveal(_ item: ImprovementWorkItem, in destination: String) {
         filter = destination
         recommendationToReveal = item.id
-        filterFocused = true
+        reviewFocus = .filter
     }
 
     /// Explain when follow-up notes are captured by a separately reviewed development task.
@@ -2548,27 +2665,37 @@ struct NextStepSuggestionsView: View {
                     Text("· \(item.status == .pending ? "In checklist" : item.status.rawValue.capitalized)")
                 }
                 Spacer()
-                Button(item.userNotes == nil ? "Add note" : "Edit note") {
-                    noteText = item.userNotes ?? ""
-                    noteReturnTarget = item.id
-                    noteItem = item
-                }.buttonStyle(.borderless).font(.caption).foregroundStyle(BlueprintForm.focus).disabled(decisionsUnavailable)
-                    .focused($focusedNoteButton, equals: item.id)
-                    .accessibilityLabel((item.userNotes == nil ? "Add note for " : "Edit note for ") + item.title)
+                RecommendationLinkButton(title: item.userNotes == nil ? "Add note" : "Edit note",
+                                         accessibilityLabel: (item.userNotes == nil ? "Add note for " : "Edit note for ") + item.title,
+                                         help: "Edit the saved follow-up for this recommendation", enabled: !decisionsUnavailable,
+                                         restoreFocus: pendingReviewFocus == .note(item.id),
+                                         onFocusRestored: { if pendingReviewFocus == .note(item.id) { pendingReviewFocus = nil } },
+                                         action: { openNote(for: item) })
+                    .fixedSize()
+                    .focusable(interactions: .edit)
+                    .focused($reviewFocus, equals: .note(item.id))
+                    .onKeyPress(keys: [.space, .return]) { _ in
+                        guard !decisionsUnavailable else { return .ignored }
+                        openNote(for: item)
+                        return .handled
+                    }
             }.font(.caption2).foregroundStyle(.secondary)
                 .help("Source development turns: " + suggestion.sourceTurns.joined(separator: ", "))
             if let source {
                 let isEvidenceReport = source.developmentTurnID == item.recommendationEvidenceTurn
                 let reportLabel = isEvidenceReport ? "View source report" : "View related report"
-                Button {
-                    reportReturnTarget = item.id
-                    sourceReport = source
-                } label: {
-                    Label(reportLabel, systemImage: "doc.text")
-                }.buttonStyle(.borderless).font(.caption.weight(.medium)).foregroundStyle(BlueprintForm.focus)
-                    .focused($focusedReportButton, equals: item.id)
-                    .accessibilityLabel("\(reportLabel) for \(item.title)")
-                    .help(isEvidenceReport ? "Open the report behind this evidence" : "The evidence report is unavailable. Open a related saved report.")
+                RecommendationLinkButton(title: reportLabel, accessibilityLabel: "\(reportLabel) for \(item.title)",
+                                         help: isEvidenceReport ? "Open the report behind this evidence" : "The evidence report is unavailable. Open a related saved report.",
+                                         symbol: "doc.text", restoreFocus: pendingReviewFocus == .report(item.id),
+                                         onFocusRestored: { if pendingReviewFocus == .report(item.id) { pendingReviewFocus = nil } },
+                                         action: { openReport(source, for: item.id) })
+                    .fixedSize()
+                    .focusable(interactions: .edit)
+                    .focused($reviewFocus, equals: .report(item.id))
+                    .onKeyPress(keys: [.space, .return]) { _ in
+                        openReport(source, for: item.id)
+                        return .handled
+                    }
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 14) {
@@ -2580,6 +2707,29 @@ struct NextStepSuggestionsView: View {
             }.buttonStyle(.borderless).font(.callout)
         }.padding(.vertical, 7)
             .environment(\.openURL, OpenURLAction { ws.openArtifactLink($0) ? .handled : .systemAction })
+    }
+
+    /// Restore the exact native row action, or return to the filter when it no longer exists.
+    private func restoreReviewFocus(_ destination: ReviewFocus) {
+        if destination == .filter { reviewFocus = .filter }
+        else { pendingReviewFocus = destination }
+    }
+
+    /// Return focus to the originating note control when its editor closes.
+    private func openNote(for item: ImprovementWorkItem) {
+        noteText = item.userNotes ?? ""
+        noteReturnTarget = item.id
+        pendingReviewFocus = nil
+        reviewFocus = nil
+        noteItem = item
+    }
+
+    /// Return focus to the originating evidence control when its reader closes.
+    private func openReport(_ report: Message, for itemID: UUID) {
+        reportReturnTarget = itemID
+        pendingReviewFocus = nil
+        reviewFocus = nil
+        sourceReport = report
     }
 
     /// Keep every recommendation action reachable when the horizontal row runs out of room.
@@ -2619,7 +2769,7 @@ struct NextStepSuggestionsView: View {
                 if ws.canQueueRecommendationForAutomaticPlanning(item) {
                     Button(item.status == .blocked ? "Retry" : "Approve") {
                         if ws.approveSuggestions([item.id]) {
-                            filterFocused = true
+                            reviewFocus = .filter
                         }
                     }
                     .buttonStyle(.borderedProminent)

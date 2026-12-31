@@ -1,4 +1,4 @@
-<!-- Blueprint managed test findings SHA256 digest: 99310cd2027f85e603a3db343a22f67877f95ebe11433e4febdd09eb52551996 -->
+<!-- Blueprint managed test findings SHA256 digest: 6a8e5b25f849648cf56830651a0f4373a5e922c37626a8358e904aac97d66e0b -->
 # Test findings
 
 Recorded product-review evidence. Outstanding confirmed work is eligible for the usual specification build. Proposed improvements and features require explicit approval; observations need investigation. Resolved and dismissed records are historical. All test results are attributed to the reviewing agents.
@@ -104,14 +104,14 @@ Recorded product-review evidence. Outstanding confirmed work is eligible for the
 ## Coverage summary omits inapplicable checks
 
 - ID: `331C6ABB-837B-4540-9C83-0722969C640E` · Key: `test-coverage-summary-omits-inapplicable` · Improvement · Low
-- Status: Development reported complete; retest outstanding
+- Status: Resolved by reported retest
 - Area: Test inspector coverage · User experience
-- Tested workbook revision: `3fde8d6e6f11`
-- Verification method: Source (agent-reported)
+- Tested workbook revision: `2e1243d5c68c`
+- Verification method: Automated (agent-reported)
 - Requirement: No confirmed requirement cited
 - Observed: The overview includes inapplicable checks in the total without showing their count.
 - Expected: The breakdown reconciles the total and every result state.
-- Evidence: Source supports the expected count and labels. A rendered report containing one check of each status remains unverified.
+- Evidence: The staged inspector fixture passed the full five-status acceptance criterion. The original artifact identity is unavailable. Native presentation was not exercised. The original artifact identity is unavailable; the recorded acceptance check passed on the verified current artifact.
 - Proposed change: Show the number of inapplicable checks.
 - Acceptance check: A run with one item of each status reports three of five covered and identifies all five statuses.
 
@@ -188,13 +188,97 @@ Recorded product-review evidence. Outstanding confirmed work is eligible for the
 ## Integration guide describes the unreadable-workbook policy as undecided
 
 - ID: `F8E54D88-9AA9-4662-93FD-4351DEA255E3` · Key: `integration-guide-unreadable-workbook-policy` · Defect · Low
-- Status: Development reported complete; retest outstanding
+- Status: Resolved by reported retest
 - Area: General Build and workbook warnings · Documentation
-- Tested workbook revision: `3fde8d6e6f11`
-- Verification method: Source (agent-reported)
+- Tested workbook revision: `2e1243d5c68c`
+- Verification method: Automated (agent-reported)
 - Requirement: No confirmed requirement cited
 - Observed: The integration guide says it remains open whether unreadable specification files should block development.
 - Expected: Readers can tell when unreadable workbook files block a general build and how scoped work differs.
-- Evidence: The staged integration guide still presents the policy as undecided.
+- Evidence: Staged integration guide passed the full wording check. Original artifact identity is unavailable. The original artifact identity is unavailable; the recorded acceptance check passed on the verified current artifact.
 - Proposed change: Update the integration guide to describe the current general-build rule and label the earlier open discussion as historical.
 - Acceptance check: The integration guide states that unreadable workbook files block general builds and distinguishes the policy for scoped work.
+
+## An unverified open retest can reopen a resolved finding
+
+- ID: `6C5E202E-BEFB-44B6-A353-149B20FB5527` · Key: `test-open-retest-lacks-evidence-validation` · Defect · Normal
+- Status: Resolved by reported retest
+- Area: Test retest handling · Security and privacy
+- Tested workbook revision: `637f0bad269d`
+- Verification method: Automated (agent-reported)
+- Requirement: .blueprint/product-testing.md · Test workspace → Findings and the living specification · Mark verified fixes resolved, keep failed or blocked retests open, and reopen previously resolved findings when evidence establishes a regression.
+- Observed: The open branch clears the resolution and can return completed work to pending even when the record has no verified artifact or failing acceptance check.
+- Expected: Reopen a resolved finding when evidence establishes a regression.
+- Evidence: The staged Workspace Product Test regression passed all six open-retest evidence scenarios, stable-key identity checks and persisted lifecycle assertions on the comparable changed artifact.
+- Proposed change: Require matching regression evidence before reopening a resolved finding.
+- Acceptance check: An observation-only or mismatched-artifact open retest preserves the resolved state. A failing acceptance check on an identified artifact reopens exactly the corresponding finding.
+
+## Workbook Index link misses the private screenshot review section
+
+- ID: `27799DEA-A920-43B0-9D1E-C264CD32D7E7` · Key: `workbook-private-screenshot-anchor-stale` · Defect · Low
+- Status: Resolved by reported retest
+- Area: Workbook Index navigation · Documentation and delivery
+- Tested workbook revision: `6ebd8c805f97`
+- Verification method: Runtime (agent-reported)
+- Requirement: No confirmed requirement cited
+- Observed: The current link has a single hyphen before the date. The staged resolver returns no heading for that fragment.
+- Expected: The link resolves to the private screenshot review heading.
+- Evidence: Earlier native click and scroll evidence is attributed to the build 29-derived fixture. The current workbook bytes and build identity differ.
+- Proposed change: Correct the current Index fragment to match the portable heading resolver.
+- Acceptance check: The current Index link opens state.md and scrolls to the private Test screenshot review heading.
+
+## Release guides overstate the Intel gate and omit ZIP delivery
+
+- ID: `61FE0B1C-BD63-4C1C-A757-FC4FEF6A2171` · Key: `release-guide-overstates-intel-regression-gate` · Defect · Low
+- Status: Resolved by reported retest
+- Area: GitHub release instructions · Documentation and delivery
+- Tested workbook revision: `637f0bad269d`
+- Verification method: Automated (agent-reported)
+- Requirement: No confirmed requirement cited
+- Observed: Getting started and Build & Install describe full regression on both architectures and disk images. The workflow runs the full suite on Apple silicon, selects a subset on Intel and accepts a ZIP fallback.
+- Expected: The guides match the test gates and package variants in the workflow.
+- Evidence: Both original guides passed the exact release-documentation acceptance assertions against the staged workflow. Independent hashing confirmed a comparable changed artifact with the original empty custom exclusion policy.
+- Proposed change: Update the two guides to describe actual architecture-specific gates and alternate archive delivery.
+- Acceptance check: Both guides state the full Apple silicon gate, focused Intel coverage, disk image or ZIP delivery, and checksums.
+
+## Design picker gives distinct concepts identical labels
+
+- ID: `F40B2B37-2736-48C9-8B0D-AEC8D6DB11ED` · Key: `design-picker-duplicate-concept-names` · Defect · Normal
+- Status: Outstanding confirmed work
+- Area: Viewing design picker · User experience
+- Tested workbook revision: `6ebd8c805f97`
+- Verification method: Runtime (agent-reported)
+- Requirement: .blueprint/ui-polish.md · Blueprint interface polish — implementation specification → P1 — Daily workspace → 13. Designs as a visual review workspace · Use design source filename/path in secondary details to disambiguate duplicates.
+- Observed: Two nested designs with the same immediate folder name use the same picker title. Relative paths appear on cards and rows but are hidden tags in the picker.
+- Expected: Each duplicate concept is distinguishable in the picker.
+- Evidence: The earlier operator fixture establishes visual disambiguation and independent preview navigation. Spoken VoiceOver remains unverified.
+- Proposed change: Use relative paths to disambiguate duplicate picker labels and accessibility names.
+- Acceptance check: With two same-named nested concepts, both paths are identifiable visually and with VoiceOver, and either preview can be opened without changing selected design.
+
+## Workbook pending-review text uses fixed cobalt in both appearances
+
+- ID: `4CC9286D-047A-4E0B-B193-2B315F6B7AC0` · Key: `workbook-review-status-fixed-cobalt` · Improvement · Normal
+- Status: Resolved by reported retest
+- Area: Workbook review status · Accessibility
+- Tested workbook revision: `6ebd8c805f97`
+- Verification method: Runtime (agent-reported)
+- Requirement: .blueprint/branding.md · Blueprint brand identity → Reference colour palette · Use the appearance-specific accents above.
+- Observed: The Workbook pending-review text uses a fixed accent. The design defines separate light and dark accents. Native text contrast has not been measured.
+- Expected: Status text remains readable in each supported appearance and follows the adaptive palette.
+- Evidence: Both recorded contrast measurements passed on the earlier operator fixture. No rendered measurement establishes the criterion for the staged artifact.
+- Proposed change: Use an adaptive foreground for the pending-review status.
+- Acceptance check: A pending-review fixture shows an appearance-appropriate foreground with at least 4.5:1 contrast on its actual light and dark backgrounds.
+
+## Temporary Files reports zero usage when enumeration fails
+
+- ID: `8A08C0F6-9223-4AA3-95DE-CA887378BA65` · Key: `temporary-files-scan-failure-shows-empty` · Defect · Normal
+- Status: Resolved by reported retest
+- Area: Temporary Files inventory · Functionality and reliability
+- Tested workbook revision: `6ebd8c805f97`
+- Verification method: Runtime (agent-reported)
+- Requirement: No confirmed requirement cited
+- Observed: A directory enumeration error becomes an empty inventory and the view presents an empty-state message and zero measured usage.
+- Expected: A failed scan exposes that usage is unavailable and allows recovery.
+- Evidence: All three native states were observed by the operator on the earlier fixture. Build 32 Refresh behavior remains unverified.
+- Proposed change: Carry a failed scan state through to the view and retain the Refresh action.
+- Acceptance check: An unavailable fixture scratch root displays a scan error and unavailable usage. Refresh after recovery shows the measured inventory, and a successfully scanned empty root still shows the empty state.

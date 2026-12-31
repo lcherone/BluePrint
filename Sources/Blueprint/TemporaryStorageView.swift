@@ -5,12 +5,13 @@ struct TemporaryStorageView: View {
     @Environment(Workspace.self) private var ws
     @Environment(\.dismiss) private var dismiss
     let project: Project
-    @State private var inventory: TemporaryStorage.Inventory?
+    @State private var scanResult: Result<TemporaryStorage.Inventory, Error>?
     @State private var selectedPaths: Set<String> = []
     @State private var scanning = false
     @State private var confirming = false
     @State private var results: [String] = []
 
+    private var inventory: TemporaryStorage.Inventory? { try? scanResult?.get() }
     private var entries: [TemporaryStorage.Entry] { inventory?.entries ?? [] }
     private var selected: [TemporaryStorage.Entry] { entries.filter { selectedPaths.contains($0.path) } }
     private var selectedBytes: Int64 { selected.compactMap(\.bytes).reduce(0, +) }
@@ -28,9 +29,9 @@ struct TemporaryStorageView: View {
                     .disabled(scanning || ws.cleaningTemporaryFiles)
             }
             HStack(spacing: 18) {
-                usage("Project temporary files", value: inventory.map { TemporaryStorage.size($0.bytes) } ?? "Measuring…")
+                usage("Project temporary files", value: inventory.map { TemporaryStorage.size($0.bytes) } ?? (scanResult == nil ? "Measuring…" : "Unavailable"))
                 Divider().frame(height: 36)
-                usage("Free disk space", value: TemporaryStorage.size(inventory?.freeBytes))
+                usage("Free disk space", value: inventory.map { TemporaryStorage.size($0.freeBytes) } ?? (scanResult == nil ? "Measuring…" : "Unavailable"))
                 Spacer()
             }
             Text("Completed runs automatically remove their managed scratch folders when idle. Older name-matched files may belong to another task. Review them before selecting them for cleanup.")
@@ -39,7 +40,11 @@ struct TemporaryStorageView: View {
                 Label("Cleanup is available when development and history reconciliation are idle.", systemImage: "lock")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if scanning && inventory == nil {
+            if case .failure(let error) = scanResult {
+                ContentUnavailableView("Couldn’t scan temporary files", systemImage: "exclamationmark.triangle",
+                                       description: Text("\(error.localizedDescription) Use Refresh to try again."))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if scanResult == nil {
                 ProgressView("Measuring disk usage…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if entries.isEmpty {
                 ContentUnavailableView("No temporary files found", systemImage: "internaldrive", description: Text("Managed scratch folders and older files matching this project appear here."))
@@ -75,7 +80,9 @@ struct TemporaryStorageView: View {
             }
             HStack {
                 if ws.cleaningTemporaryFiles || scanning { ProgressView().controlSize(.small) }
-                Text("\(selected.count) selected · \(TemporaryStorage.size(selectedBytes))").font(.caption).foregroundStyle(.secondary)
+                if inventory != nil {
+                    Text("\(selected.count) selected · \(TemporaryStorage.size(selectedBytes))").font(.caption).foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("Done") { dismiss() }.disabled(ws.cleaningTemporaryFiles)
                 Button("Clean up…", role: .destructive) { confirming = true }
@@ -126,9 +133,10 @@ struct TemporaryStorageView: View {
         scanning = true
         let id = project.id, root = project.root, name = project.name
         let previous = entries.filter { selectedPaths.contains($0.path) }
-        let updated = await Task.detached(priority: .utility) { TemporaryStorage.scan(project: id, projectRoot: root, name: name) }.value
-        inventory = updated
-        selectedPaths = Set(updated.entries.filter { entry in
+        scanResult = await Task.detached(priority: .utility) {
+            try TemporaryStorage.scan(project: id, projectRoot: root, name: name)
+        }.result
+        selectedPaths = Set(entries.filter { entry in
             previous.contains { $0.path == entry.path && $0.device == entry.device && $0.inode == entry.inode }
         }.map(\.path))
         scanning = false

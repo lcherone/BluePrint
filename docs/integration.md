@@ -213,7 +213,7 @@ The full design preview reports loading, ready and unavailable rendering states,
 
 ## Remaining interface acceptance
 
-The earlier restricted execution environment prevented some native checks. The subsequent 0.3.0 native fixture and managed-account exercises recorded above resolved several of those gaps. The remaining scenarios below require further direct evidence; successful headless checks establish only the behavior they actually exercise.
+The earlier restricted execution environment prevented some native checks. The subsequent 0.3.0 native fixture and managed-account exercises recorded above resolved several of those gaps. The table records that historical acceptance baseline. For newer evidence, including the completed managed one-hour routine and native queue, layout and Test checks, see the [31 December completion audit](../.blueprint/completion-audit-2026-12-31.md).
 
 | Workflow | Recorded evidence through 0.3.0 | Further checks |
 | --- | --- | --- |

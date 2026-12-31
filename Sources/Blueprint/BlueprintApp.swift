@@ -246,6 +246,79 @@ private enum RequestMode: String, CaseIterable {
     case build = "Build task"
 }
 
+/// Reapply the user's last pane widths once when SwiftUI inserts a native split pane.
+private struct WorkspaceSplitRestorer: NSViewRepresentable {
+    enum Edge { case leading, trailing }
+    let edge: Edge
+    let leadingWidth: CGFloat
+    let trailingWidth: CGFloat
+
+    func makeNSView(context: Context) -> RestoreView {
+        RestoreView(edge: edge, leadingWidth: leadingWidth, trailingWidth: trailingWidth)
+    }
+
+    func updateNSView(_ nsView: RestoreView, context: Context) {}
+
+    final class RestoreView: NSView {
+        private let edge: Edge
+        private let leadingWidth: CGFloat
+        private let trailingWidth: CGFloat
+        private var attempted = false
+
+        init(edge: Edge, leadingWidth: CGFloat, trailingWidth: CGFloat) {
+            self.edge = edge
+            self.leadingWidth = leadingWidth
+            self.trailingWidth = trailingWidth
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        /// SwiftUI creates the split hierarchy before its first completed native layout.
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil, !attempted, leadingWidth > 0 || trailingWidth > 0 else { return }
+            attempted = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.window != nil else { return }
+                var ancestor = self.superview
+                while let view = ancestor {
+                    if let split = view as? NSSplitView, split.isVertical,
+                       split.arrangedSubviews.count >= 2 {
+                        let outer = self.edge == .leading ? split.arrangedSubviews.first : split.arrangedSubviews.last
+                        if let outer, self.isDescendant(of: outer) {
+                            self.restore(split)
+                            return
+                        }
+                    }
+                    ancestor = view.superview
+                }
+            }
+        }
+
+        /// Respect native minimum and maximum positions at the current window size.
+        private func restore(_ split: NSSplitView) {
+            split.layoutSubtreeIfNeeded()
+            let threePanes = split.arrangedSubviews.count == 3
+            if trailingWidth > 0, threePanes || edge == .trailing {
+                let position = split.bounds.width - trailingWidth - split.dividerThickness
+                set(position, divider: split.arrangedSubviews.count - 2, in: split)
+            }
+            if leadingWidth > 0, threePanes || edge == .leading {
+                set(leadingWidth, divider: 0, in: split)
+            }
+        }
+
+        private func set(_ position: CGFloat, divider: Int, in split: NSSplitView) {
+            let lower = split.minPossiblePositionOfDivider(at: divider)
+            let upper = split.maxPossiblePositionOfDivider(at: divider)
+            if lower <= upper {
+                split.setPosition(min(upper, max(lower, position)), ofDividerAt: divider)
+            }
+        }
+    }
+}
+
 struct MainView: View {
     /// Keep the two project panes distinct while replacing each pane when the project changes.
     private enum ProjectPaneIdentity: Hashable {
@@ -265,8 +338,9 @@ struct MainView: View {
     @State private var composerFocused = false
     @State private var requestMode = RequestMode.plan
     @State private var includeImprovementRoutines = false
-    @State private var preferConversationGrowth = false
     @State private var scrollingConversationProject: UUID?
+    @AppStorage("projectSidebarWidth") private var rememberedSidebarWidth = 0.0
+    @AppStorage("projectContextWidth") private var rememberedContextWidth = 0.0
 
     var body: some View {
         let _ = BuildTimingTrace.observeVisibleBuild(
@@ -332,7 +406,6 @@ struct MainView: View {
         if ws.privateStoreError != nil {
             PrivateStoreUnavailableView()
         } else {
-            let threeProjectPanes = sidebar && inspector && ws.project != nil && !ws.isIdea
             VStack(spacing: 0) {
                 if ws.preparingToQuit {
                     HStack(spacing: 8) {
@@ -353,6 +426,7 @@ struct MainView: View {
                 HSplitView {
                     if sidebar {
                         projects.frame(minWidth: 180, idealWidth: 190, maxWidth: 220)
+                            .background(sidebarWidthRestoration)
                     }
                     ConversationPane(inspector: $inspector, requestMode: $requestMode,
                                      includeImprovementRoutines: $includeImprovementRoutines,
@@ -360,11 +434,12 @@ struct MainView: View {
                                      composerFocus: $composerFocused, onPreparePlanningStarter: preparePlanningStarter)
                         .id(ProjectPaneIdentity.conversation(ws.selected))
                         .frame(minWidth: 360, idealWidth: 620, maxWidth: .infinity, maxHeight: .infinity)
-                        .layoutPriority(preferConversationGrowth ? 1 : 0)
+                        .layoutPriority(1)
                     if inspector, ws.isIdea, let studio = ws.project?.ideaStudio,
                        studio.proposal != nil || !studio.documents.isEmpty || !studio.importedPrompts.isEmpty {
                         IdeaWorkbookInspector(studio: studio)
                             .id(ws.selected).frame(minWidth: 280, idealWidth: 360, maxWidth: 750)
+                            .background(contextWidthRestoration)
                     } else if inspector, ws.project != nil, !ws.isIdea {
                         Inspector(scrollingConversationProject: $scrollingConversationProject, onExploreDesignConcept: {
                             preparePlanningStarter(hasSpecification ?
@@ -374,16 +449,27 @@ struct MainView: View {
                             preparePlanningStarter(item.discussionPrompt)
                         }).id(ProjectPaneIdentity.inspector(ws.selected))
                             .frame(minWidth: 280, idealWidth: 370, maxWidth: 750)
+                            .background(contextWidthRestoration)
                     }
-                }.onGeometryChange(for: Bool.self) { proxy in
-                    threeProjectPanes && proxy.size.width > 0 && proxy.size.width <= 860
-                } action: { compact in
-                    // Once the panes have condensed to their minimums, let the conversation grow on expansion.
-                    // Keep the priority stable so subsequent manual divider positions remain respected.
-                    if compact && !preferConversationGrowth { preferConversationGrowth = true }
                 }
             }
         }
+    }
+
+    /// Restore the last visible context width when its native split pane is recreated.
+    private var contextWidthRestoration: some View {
+        WorkspaceSplitRestorer(edge: .trailing, leadingWidth: rememberedSidebarWidth, trailingWidth: rememberedContextWidth)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                if width >= 280 { rememberedContextWidth = width }
+            }
+    }
+
+    /// Restore the project list width independently of the conversation and context.
+    private var sidebarWidthRestoration: some View {
+        WorkspaceSplitRestorer(edge: .leading, leadingWidth: rememberedSidebarWidth, trailingWidth: rememberedContextWidth)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                if width >= 180 { rememberedSidebarWidth = width }
+            }
     }
 
     /// Keep the native window actions separate from workspace layout state.
@@ -434,7 +520,7 @@ struct MainView: View {
                         .help(ws.developmentStartBlockReason(scoped: true) ?? "Prepare a focused development request. Choose Build in the composer when ready.")
                 } else {
                     Button { Task { await ws.requestSpecificationBuild() } } label: {
-                        Label(ws.shouldQueueDevelopmentTask ? "Queue build" : "Build",
+                        Label(ws.shouldQueueDevelopmentTask ? "Queue build" : ws.project?.hasSpecificationWorkRemaining == true ? "Continue development" : "Build",
                               systemImage: ws.shouldQueueDevelopmentTask ? "text.badge.plus" : "hammer")
                     }.blueprintPrimaryAction().disabled(!ws.canRequestSpecificationBuildFromUI)
                         .help(ws.canRequestSpecificationBuildFromUI ? generalBuildHelp : ws.specificationBuildIssue ?? ws.developmentStartBlockReason() ?? generalBuildHelp)
@@ -480,7 +566,7 @@ struct MainView: View {
     private var generalBuildHelp: String {
         guard let project = ws.project else { return "Build the current specification" }
         let plan = BuildAutomaticPlan(project.routines)
-        let action = ws.shouldQueueDevelopmentTask ? "Queue the current specification build" : "Build the current specification"
+        let action = ws.shouldQueueDevelopmentTask ? "Queue the current specification build" : project.hasSpecificationWorkRemaining ? "Continue development from the current specification and remaining requirements" : "Build the current specification"
         if plan.passes > 0 { return "\(action), then run \(plan.summary.lowercased()). For a single task, choose Build task in chat." }
         return "\(action). Automatic routines are disabled."
     }
@@ -693,6 +779,7 @@ private struct ImprovementRunOverview: View {
     let onDiscuss: (ImprovementWorkItem) -> Void
     let onOpenAgents: () -> Void
     let onReviewTask: (RecommendationTaskDestination) -> Void
+    let onReadDevelopment: (Message) -> Void
     @State private var showChecklist = false
     @State private var showSuggestions = false
     @State private var taskToReview: RecommendationTaskDestination?
@@ -709,11 +796,22 @@ private struct ImprovementRunOverview: View {
         let suggestions = ImprovementWorkItem.recommendationPreview(allItems.filter { !reserved.contains($0.id) })
         let hasSuggestionHistory = allItems.contains { $0.suggestion != nil }
         let active = ws.activeImprovementPass
-        if ws.building || ws.startingBuild || active != nil || !items.isEmpty || hasSuggestionHistory {
+        let developing = ws.building || ws.startingBuild
+        let latestReport = developing ? nil : ws.project?.messages.last { $0.role == "development" && $0.productTestUpdate != true }
+        let latestEvidence = latestReport?.developmentProgress?.observedWork
+        let hasLatestResults = (latestEvidence?.changeEvents ?? 0) > 0 || (latestEvidence?.confirmedChecks ?? 0) > 0
+        let earlierWork = !hasLatestResults && latestReport != nil
+            ? ws.project?.messages.last { message in
+                guard message.role == "development", message.productTestUpdate != true,
+                      let evidence = message.developmentProgress?.observedWork else { return false }
+                return evidence.changeEvents > 0 || evidence.confirmedChecks > 0
+            }
+            : nil
+        if developing || active != nil || !items.isEmpty || hasSuggestionHistory || latestReport != nil {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     if ws.building || ws.startingBuild { ProgressView().controlSize(.small).accessibilityLabel("Development running") }
-                    Text(active?.title ?? (ws.building || ws.startingBuild ? "Development" : "Improvements")).font(.caption.weight(.semibold)).lineLimit(1)
+                    Text(active?.title ?? (developing ? "Development" : "Improvements")).font(.caption.weight(.semibold)).lineLimit(1)
                     Spacer(minLength: 4)
                     if hasSuggestionHistory {
                         Button {
@@ -724,7 +822,12 @@ private struct ImprovementRunOverview: View {
                                 .font(.caption.weight(.medium))
                         }.buttonStyle(.bordered)
                             .accessibilityLabel(ImprovementWorkItem.recommendationReviewLabel(suggestions.count))
+                            .focusable(interactions: .edit)
                             .focused($focusedRecommendationEntry, equals: .count)
+                            .onKeyPress(keys: [.space, .return]) { _ in
+                                openRecommendationReview()
+                                return .handled
+                            }
                     }
                     Button {
                         showChecklist = true
@@ -743,6 +846,12 @@ private struct ImprovementRunOverview: View {
                                 Text(started, style: .timer).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                             }
                         }
+                    }
+                    if let evidence = ws.developmentProgress.observedWork {
+                        Text(evidence.summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                    if active == nil, !ws.latestDevelopmentUpdate.isEmpty {
+                        Text(InlineMarkdown.parse(ws.latestDevelopmentUpdate)).font(.caption).lineLimit(2)
                     }
                     if !ws.specialists.isEmpty {
                         Button(action: onOpenAgents) {
@@ -763,6 +872,42 @@ private struct ImprovementRunOverview: View {
                         }
                     }
                 }
+                if let latestReport, let report = DevelopmentReportPresentation(message: latestReport, preview: latestReport.developmentOutcome ?? latestReport.text) {
+                    Button { onReadDevelopment(latestReport) } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "doc.text").foregroundStyle(BlueprintForm.focus)
+                                Text("Latest development").fontWeight(.medium)
+                                Text(report.deliveryLabel ?? report.state)
+                                    .foregroundStyle(report.outcome == .complete ? BlueprintForm.success : .secondary).lineLimit(1)
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.right").font(.caption2)
+                            }.font(.caption)
+                            Text(report.title).font(.caption.weight(.semibold)).lineLimit(1)
+                            if let evidence = latestReport.developmentProgress?.observedWork {
+                                Text(evidence.summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                if !evidence.recentPaths.isEmpty {
+                                    Text(evidence.recentPaths.suffix(3).joined(separator: ", "))
+                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                }
+                            } else {
+                                Text(InlineMarkdown.parse(String(report.narrative.prefix(280))))
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    }.buttonStyle(.plain).help("Read the completed development report and its remaining work")
+                }
+                if let earlierWork, let evidence = earlierWork.developmentProgress?.observedWork {
+                    Button { onReadDevelopment(earlierWork) } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: "checkmark.circle").foregroundStyle(BlueprintForm.focus)
+                            Text("Previous recorded work").fontWeight(.medium)
+                            Text(evidence.summary).foregroundStyle(.secondary).lineLimit(2)
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.right").font(.caption2)
+                        }.font(.caption).contentShape(Rectangle())
+                    }.buttonStyle(.plain).help("Read the earlier report containing recorded changes and checks")
+                }
                 if let next = suggestions.first {
                     Button {
                         openRecommendationReview(featuring: next.id)
@@ -778,7 +923,12 @@ private struct ImprovementRunOverview: View {
                     }.buttonStyle(.plain)
                         .help(next.suggestion?.reason ?? "Review the recommendation")
                         .accessibilityLabel("Suggested next step: \(next.title)")
+                        .focusable(interactions: .edit)
                         .focused($focusedRecommendationEntry, equals: .featured)
+                        .onKeyPress(keys: [.space, .return]) { _ in
+                            openRecommendationReview(featuring: next.id)
+                            return .handled
+                        }
                 }
                 if active != nil {
                     if let timing = ws.routineTiming, timing.target > 0 {
@@ -830,6 +980,7 @@ private struct ImprovementRunOverview: View {
     private func openRecommendationReview(featuring id: UUID? = nil) {
         reviewingProjectID = ws.selected
         featuredSuggestionID = id
+        focusedRecommendationEntry = nil
         showSuggestions = true
     }
 
@@ -848,7 +999,12 @@ private struct ImprovementRunOverview: View {
         } else if let destination {
             onReviewTask(destination)
         } else {
-            focusedRecommendationEntry = sourceID != nil && sourceID == visibleFeaturedID ? .featured : .count
+            let target: RecommendationEntry = sourceID != nil && sourceID == visibleFeaturedID ? .featured : .count
+            Task { @MainActor in
+                await Task.yield()
+                guard ws.selected == projectID, !showSuggestions else { return }
+                focusedRecommendationEntry = target
+            }
         }
     }
 }
@@ -978,7 +1134,9 @@ private struct DevelopmentQueueView: View {
     @State private var removing: QueuedDevelopmentTask?
     @State private var queueContentHeight: CGFloat?
     @State private var visibleTaskID: UUID?
-    @State private var reorderToken = UUID()
+    @State private var queueRowFrames: [UUID: CGRect] = [:]
+    @State private var queueViewport = CGRect.zero
+    @State private var queueDropTarget: UUID?
     let onReviewHistory: () -> Void
     var destination: RecommendationTaskDestination?
 
@@ -1033,7 +1191,9 @@ private struct DevelopmentQueueView: View {
                         }
                         ForEach(Array(tasks.enumerated()), id: \.element.id) { offset, task in
                             QueuedTaskRow(task: task, offset: offset,
-                                          dragPrefix: "\(reorderToken.uuidString)/\(ws.selected?.uuidString ?? "")/",
+                                          dropTargeted: queueDropTarget == task.id,
+                                          onDrag: { point, finished in updateQueueDrag(task.id, point: point, finished: finished) },
+                                          onCancelDrag: { queueDropTarget = nil },
                                           canMoveUp: offset > 0 && tasks[offset - 1].dispatching != true && tasks[offset - 1].isSpecificationBuild == task.isSpecificationBuild,
                                           canMoveDown: offset < tasks.count - 1 && tasks[offset + 1].dispatching != true && tasks[offset + 1].isSpecificationBuild == task.isSpecificationBuild,
                                           onReview: { review(task) },
@@ -1048,6 +1208,9 @@ private struct DevelopmentQueueView: View {
                                             .allowsHitTesting(false)
                                             .accessibilityHidden(true)
                                     }
+                                }
+                                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                                    queueRowFrames[task.id] = frame
                                 }
                                 .id(task.id)
                         }
@@ -1069,6 +1232,7 @@ private struct DevelopmentQueueView: View {
                     if let availableApprovedTaskID { visibleTaskID = availableApprovedTaskID }
                 }
                 .frame(height: min(400, max(80, queueContentHeight ?? CGFloat(tasks.count * 106 + drafts.count * 185))))
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { queueViewport = $0 }
             }
         }
         .padding(22).frame(width: 560)
@@ -1087,6 +1251,26 @@ private struct DevelopmentQueueView: View {
         } message: { _ in
             Text("Only remove this entry after reviewing the previous build history. A submitted task may have already run.")
         }
+    }
+
+    /// Resolve drag locations within this sheet and retain the Workspace's approval and dispatch guards.
+    private func updateQueueDrag(_ id: UUID, point: CGPoint, finished: Bool) {
+        let tasks = ws.project?.developmentQueue ?? []
+        let target = tasks.first { task in
+            task.id != id && queueViewport.contains(point) && queueRowFrames[task.id]?.contains(point) == true
+        }
+        let validTarget: UUID?
+        if let source = tasks.firstIndex(where: { $0.id == id }),
+           let target, let destination = tasks.firstIndex(where: { $0.id == target.id }),
+           tasks[source].isSpecificationBuild == target.isSpecificationBuild,
+           tasks[min(source, destination)...max(source, destination)].allSatisfy({ $0.dispatching != true }),
+           ws.planningRecommendationTaskID == nil {
+            validTarget = target.id
+        } else { validTarget = nil }
+        if finished {
+            queueDropTarget = nil
+            if let validTarget { ws.moveQueuedTask(id, to: validTarget) }
+        } else { queueDropTarget = validTarget }
     }
 
     /// Pause waiting work before opening its scope editor so the previous approval cannot dispatch mid-review.
@@ -1182,10 +1366,12 @@ private struct DevelopmentQueueView: View {
 /// A waiting task retains plain-text scope, numbered order, routine context and explicit actions.
 private struct QueuedTaskRow: View {
     @Environment(Workspace.self) private var ws
-    @State private var dropTargeted = false
+    @GestureState private var dragging = false
     let task: QueuedDevelopmentTask
     let offset: Int
-    let dragPrefix: String
+    let dropTargeted: Bool
+    let onDrag: (CGPoint, Bool) -> Void
+    let onCancelDrag: () -> Void
     let canMoveUp: Bool
     let canMoveDown: Bool
     let onReview: () -> Void
@@ -1204,7 +1390,11 @@ private struct QueuedTaskRow: View {
                         .foregroundStyle(BlueprintForm.secondaryText)
                         .frame(width: 22, height: 22)
                         .contentShape(Rectangle())
-                        .draggable(dragPrefix + task.id.uuidString)
+                        .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
+                            .updating($dragging) { _, state, _ in state = true }
+                            .onChanged { onDrag($0.location, false) }
+                            .onEnded { onDrag($0.location, true) })
+                        .onChange(of: dragging) { _, active in if !active { onCancelDrag() } }
                         .help("Drag task to reorder")
                         .accessibilityHidden(true)
                 }
@@ -1268,15 +1458,6 @@ private struct QueuedTaskRow: View {
             RoundedRectangle(cornerRadius: 9)
                 .strokeBorder(dropTargeted ? BlueprintForm.focus : BlueprintForm.border.opacity(0.45))
                 .allowsHitTesting(false)
-        }
-        .dropDestination(for: String.self) { items, _ in
-            guard canReorder, items.count == 1, items[0].hasPrefix(dragPrefix),
-                  let id = UUID(uuidString: String(items[0].dropFirst(dragPrefix.count))) else {
-                return false
-            }
-            return ws.moveQueuedTask(id, to: task.id)
-        } isTargeted: { targeted in
-            dropTargeted = targeted && canReorder
         }
         .accessibilityElement(children: .contain)
     }
@@ -1493,7 +1674,7 @@ private struct ConversationPane: View {
                     }, onOpenAgents: {
                         inspector = true
                         ws.tab = "Build"
-                    }, onReviewTask: { openDevelopmentQueue(at: $0) })
+                    }, onReviewTask: { openDevelopmentQueue(at: $0) }, onReadDevelopment: openMessageReader)
                 }
                 if showConversationSearch { conversationSearchBar(project) }
                 if project.isIdea && project.messages.isEmpty && !ws.planning && !ws.startingPlan && !ws.imageGenerating {
@@ -2094,6 +2275,7 @@ private struct ComposerPane: View {
     let composerFocus: Binding<Bool>
     let onImportIdea: () -> Void
     @State private var captureDraft: ScreenCaptureDraft?
+    @State private var captureSelectionTask: Task<Void, Never>?
     @State private var captureSaving = false
     @State private var captureError: String?
 
@@ -2299,27 +2481,32 @@ private struct ComposerPane: View {
     /// Begin a native screen-region selection without placing image data in the composer until review.
     private var composerCapture: some View {
         Button {
+            if let selection = captureSelectionTask {
+                selection.cancel()
+                return
+            }
             guard let projectID = ws.beginScreenCapture() else { return }
             captureError = nil
-            Task {
+            captureSelectionTask = Task {
+                defer { captureSelectionTask = nil }
                 do {
-                    if let draft = try await ScreenRegionCapture.select(projectID: projectID) {
+                    if let draft = try await ScreenRegionCapture.select(projectID: projectID), !Task.isCancelled {
                         NSApp.activate(ignoringOtherApps: true)
                         captureDraft = draft
                     } else { ws.endScreenCapture(); composerFocus.wrappedValue = true }
                 } catch {
                     ws.endScreenCapture()
-                    ws.error = error.localizedDescription
+                    if !Task.isCancelled { ws.error = error.localizedDescription }
                 }
             }
         } label: {
-            Image(systemName: "viewfinder")
+            Image(systemName: captureSelectionTask == nil ? "viewfinder" : "xmark.circle")
                 .font(.system(size: 15, weight: .medium))
                 .frame(width: BlueprintForm.controlHeight, height: BlueprintForm.controlHeight)
         }.buttonStyle(.borderless)
-            .help("Capture and annotate a screen region")
-            .accessibilityLabel("Capture and annotate screenshot")
-            .disabled(!ws.canComposeRequest)
+            .help(captureSelectionTask == nil ? "Capture and annotate a screen region" : "Cancel screen capture")
+            .accessibilityLabel(captureSelectionTask == nil ? "Capture and annotate screenshot" : "Cancel screen capture")
+            .disabled(!ws.canComposeRequest && captureSelectionTask == nil)
     }
 
     /// Render the accepted annotations off the main thread, then import into the original project's draft.
@@ -2895,7 +3082,7 @@ private struct ConversationReportPreview: View {
         if let report = DevelopmentReportPresentation(message: message, preview: text) {
             VStack(alignment: .leading, spacing: 7) {
                 let title = Text(report.title).font(.body.weight(.semibold))
-                let status = reportStatus(state: report.state, outcome: report.outcome, activityWarning: report.activityWarning)
+                let status = reportStatus(report)
                 let heading = ViewThatFits(in: .horizontal) {
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
                         title.fixedSize(horizontal: true, vertical: false)
@@ -2918,27 +3105,22 @@ private struct ConversationReportPreview: View {
         }
     }
 
-    /// Use a single native text layout in changing history; the saved reader retains full block formatting.
+    /// Keep block formatting independent of the selection overlays used in idle history.
     @ViewBuilder private func narrative(_ value: String) -> some View {
-        if selectable {
-            MarkdownView(text: value, typography: .conversation).equatable()
-        } else {
-            Text(InlineMarkdown.parse(value)).font(.body).lineSpacing(3)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
+        MarkdownView(text: value, selectable: selectable, typography: .conversation).equatable()
     }
 
     /// Attribute the delivery result separately from the lifecycle state, including an icon for non-color recognition.
-    private func reportStatus(state: String, outcome: DevelopmentTaskOutcome?, activityWarning: Bool) -> some View {
+    private func reportStatus(_ report: DevelopmentReportPresentation) -> some View {
         HStack(spacing: 6) {
-            if let outcome {
-                let success = outcome == .complete && !activityWarning
-                Label(outcome == .complete && activityWarning ? Project.activityWarningStatus : outcome.label,
-                      systemImage: success ? "checkmark.circle" : "exclamationmark.circle")
-                    .foregroundStyle(success ? BlueprintForm.success : BlueprintForm.warning)
+            if let outcome = report.outcome {
+                let success = outcome == .complete && !report.activityWarning
+                Label(outcome == .complete && report.activityWarning ? Project.activityWarningStatus : (report.deliveryLabel ?? outcome.label),
+                      systemImage: success ? "checkmark.circle" : report.hasProgressRemaining ? "arrow.forward.circle" : "exclamationmark.circle")
+                    .foregroundStyle(success ? BlueprintForm.success : report.hasProgressRemaining ? BlueprintForm.focus : BlueprintForm.warning)
                 Text("·").foregroundStyle(BlueprintForm.secondaryText).accessibilityHidden(true)
             }
-            Text(state).foregroundStyle(BlueprintForm.secondaryText)
+            Text(report.state).foregroundStyle(BlueprintForm.secondaryText)
         }.font(.caption).accessibilityElement(children: .combine)
     }
 }
@@ -2953,17 +3135,18 @@ private struct LiveDevelopmentProgressCard: View {
             HStack(spacing: 8) {
                 if ws.approval == nil { ProgressView().controlSize(.small) }
                 else { Image(systemName: "exclamationmark.circle").foregroundStyle(BlueprintForm.warning) }
-                Text(ws.approval != nil ? "Waiting for your input" : ws.activeImprovementPass?.title ?? "Development in progress")
+                Text(ws.approval != nil ? "Waiting for your input" : ws.activeImprovementPass?.title ?? ws.project?.developmentTaskRun?.displayTitle ?? "Development in progress")
                     .font(.callout.weight(.semibold))
                 Spacer(minLength: 4)
                 if let start = ws.buildStarted { Text(start, style: .timer).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
             }
-            if ws.approval != nil || ws.developmentProgress.steps.isEmpty {
+            if ws.approval != nil || !ws.currentActivity.isEmpty || ws.developmentProgress.steps.isEmpty {
                 Text(ws.currentActivity.isEmpty ? "Preparing development…" : ws.currentActivity)
                     .font(.callout).foregroundStyle(.secondary)
             }
             DevelopmentProgressContent(progress: ws.developmentProgress, live: true,
                                        streamingUpdate: String(ws.buildStream.suffix(1000)))
+                .environment(\.openURL, OpenURLAction { ws.openArtifactLink($0) ? .handled : .systemAction })
         }.padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(BlueprintForm.focus.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
@@ -2977,11 +3160,29 @@ private struct DevelopmentProgressContent: View {
     let progress: DevelopmentProgress
     let live: Bool
     let streamingUpdate: String
+    var finishedNarrative: String? = nil
     @State private var showEarlier = false
 
     var body: some View {
-        if progress.hasContent || !streamingUpdate.isEmpty || live {
+        let updates = visibleUpdates
+        if progress.observedWork != nil || !progress.steps.isEmpty || !progress.explanation.isEmpty || !updates.isEmpty || live {
             VStack(alignment: .leading, spacing: 9) {
+                if let evidence = progress.observedWork {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(live ? "Work recorded so far" : "Work recorded in this turn").font(.caption.weight(.semibold))
+                        Text(evidence.summary).font(.callout).foregroundStyle(.secondary)
+                        if !evidence.recentPaths.isEmpty {
+                            Text("Changed files").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                            ForEach(evidence.recentPaths.suffix(5), id: \.self) { path in
+                                Label(path, systemImage: "doc.badge.gearshape").font(.caption)
+                                    .lineLimit(1).truncationMode(.middle).help(path)
+                            }
+                            if evidence.recentPaths.count > 5 {
+                                Text("More changed paths in Build activity").font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
                 if !progress.steps.isEmpty {
                     HStack {
                         Text(live ? "Work checklist" : "Work checklist at finish").font(.caption.weight(.semibold))
@@ -3004,24 +3205,33 @@ private struct DevelopmentProgressContent: View {
                 if !progress.explanation.isEmpty {
                     Text(progress.explanation).font(.callout).foregroundStyle(.secondary).lineLimit(4)
                 }
-                if progress.updates.count > 1 {
-                    DisclosureGroup("Earlier updates (\(progress.updates.count - 1))", isExpanded: $showEarlier) {
+                if updates.count > 1 {
+                    DisclosureGroup("Earlier milestones (\(updates.count - 1))", isExpanded: $showEarlier) {
                         VStack(alignment: .leading, spacing: 7) {
-                            ForEach(Array(progress.updates.dropLast().enumerated()), id: \.offset) { _, update in
-                                Text(InlineMarkdown.parse(update)).font(.callout).foregroundStyle(.secondary)
+                            ForEach(Array(updates.dropLast().enumerated()), id: \.offset) { _, update in
+                                MarkdownView(text: update, selectable: false, typography: .compact).equatable()
                             }
                         }.padding(.top, 6)
                     }.font(.caption)
                 }
-                if let update = streamingUpdate.isEmpty ? progress.updates.last : streamingUpdate as String? {
-                    Text(live ? "Latest update" : "Last progress update").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    Text(InlineMarkdown.parse(update)).font(.callout).lineLimit(live ? 7 : 4)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                if let update = updates.last {
+                    Text(live ? "Latest update" : "Earlier milestone").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    MarkdownView(text: update, selectable: false, typography: .compact).equatable()
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
                 .padding(live ? 0 : 12)
                 .background(live ? Color.clear : BlueprintForm.focus.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
         }
+    }
+
+    /// Avoid repeating a final agent report that is already visible in the saved message.
+    private var visibleUpdates: [String] {
+        if live {
+            return streamingUpdate.isEmpty ? progress.updates : progress.updates + [streamingUpdate]
+        }
+        guard let finishedNarrative else { return progress.updates }
+        let report = finishedNarrative.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return progress.updates.filter { !report.contains($0.split(whereSeparator: \.isWhitespace).joined(separator: " ")) }
     }
 
     /// Match visible and accessible status labels to the actual reported step.
@@ -3057,7 +3267,8 @@ private struct ActiveConversationRow: View, Equatable {
         lhs.message.text == rhs.message.text && lhs.message.images == rhs.message.images &&
         lhs.message.recordedAt == rhs.message.recordedAt && lhs.message.status == rhs.message.status &&
         lhs.message.changedFiles == rhs.message.changedFiles && lhs.message.developmentOutcome == rhs.message.developmentOutcome && lhs.message.developmentActivityWarning == rhs.message.developmentActivityWarning &&
-        lhs.message.developmentProgress == rhs.message.developmentProgress
+        lhs.message.developmentProgress == rhs.message.developmentProgress &&
+        lhs.message.developmentSpecificationBuild == rhs.message.developmentSpecificationBuild && lhs.message.developmentObservedWork == rhs.message.developmentObservedWork
     }
 
     var body: some View {
@@ -3084,11 +3295,12 @@ private struct ActiveConversationRow: View, Equatable {
                         .foregroundStyle(status == "pending" ? BlueprintForm.secondaryText : BlueprintForm.warning)
                 }
             }
-            if let progress = message.developmentProgress {
-                DevelopmentProgressContent(progress: progress, live: false, streamingUpdate: "")
-            }
             if !preview.text.isEmpty {
                 ConversationReportPreview(text: preview.text, message: message, selectable: false)
+                    .environment(\.openURL, OpenURLAction { onOpenURL($0) ? .handled : .systemAction })
+            }
+            if let progress = message.developmentProgress {
+                DevelopmentProgressContent(progress: progress, live: false, streamingUpdate: "", finishedNarrative: message.developmentOutcome ?? message.text)
                     .environment(\.openURL, OpenURLAction { onOpenURL($0) ? .handled : .systemAction })
             }
             if preview.truncated || message.developmentPreview != nil {
@@ -3162,7 +3374,9 @@ struct MessageView: View, Equatable {
         lhs.message.images == rhs.message.images && lhs.message.changedFiles == rhs.message.changedFiles &&
         lhs.message.recordedAt == rhs.message.recordedAt && lhs.message.developmentOutcome == rhs.message.developmentOutcome &&
         lhs.message.developmentActivityWarning == rhs.message.developmentActivityWarning &&
-        lhs.message.developmentProgress == rhs.message.developmentProgress && lhs.streaming == rhs.streaming && lhs.precedingRequest?.id == rhs.precedingRequest?.id &&
+        lhs.message.developmentProgress == rhs.message.developmentProgress &&
+        lhs.message.developmentSpecificationBuild == rhs.message.developmentSpecificationBuild && lhs.message.developmentObservedWork == rhs.message.developmentObservedWork &&
+        lhs.streaming == rhs.streaming && lhs.precedingRequest?.id == rhs.precedingRequest?.id &&
         lhs.selectable == rhs.selectable
     }
 
@@ -3188,14 +3402,10 @@ struct MessageView: View, Equatable {
                 }
                 if let status = message.status { Text(status.capitalized).font(.caption).foregroundStyle(status == "pending" ? BlueprintForm.secondaryText : BlueprintForm.warning) }
             }
-            if let progress = message.developmentProgress {
-                DevelopmentProgressContent(progress: progress, live: false, streamingUpdate: "")
-            }
             if streaming {
                 let preview = MarkdownBlocks.activePreview(message.text, streaming: true)
                 if preview.truncated { Text("Earlier text is omitted from this live preview.").font(.caption).foregroundStyle(BlueprintForm.secondaryText) }
-                Text(InlineMarkdown.parse(preview.text)).font(.body).lineSpacing(3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                MarkdownView(text: preview.text, selectable: false, typography: .conversation).equatable()
                     .environment(\.openURL, OpenURLAction { url in onOpenURL(url) ? .handled : .systemAction })
             } else if let preview = message.developmentPreview ?? MarkdownBlocks.inlinePreview(message.text) {
                 ConversationReportPreview(text: preview, message: message, selectable: selectable)
@@ -3210,6 +3420,10 @@ struct MessageView: View, Equatable {
                     .environment(\.openURL, OpenURLAction { url in
                         onOpenURL(url) ? .handled : .systemAction
                     })
+            }
+            if let progress = message.developmentProgress {
+                DevelopmentProgressContent(progress: progress, live: false, streamingUpdate: "", finishedNarrative: message.developmentOutcome ?? message.text)
+                    .environment(\.openURL, OpenURLAction { onOpenURL($0) ? .handled : .systemAction })
             }
             if let changed = message.changedFiles, !changed.isEmpty {
                 MessageArtifactLinks(paths: changed, onOpenURL: onOpenURL)
@@ -3332,7 +3546,7 @@ struct FullMessageReader: View {
             .onAppear { ws.setBlockingDialog("fullMessageReader-\(message.id)", presented: true) }
             .onDisappear { ws.setBlockingDialog("fullMessageReader-\(message.id)", presented: false) }
             .task(id: message.id) {
-                let text = renderedText ?? message.text
+                let text = renderedText ?? message.developmentReaderText
                 let search = query?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let worker = Task.detached(priority: .userInitiated) {
                     let parsed = MarkdownBlocks.readerPages(text, query: search)

@@ -430,12 +430,12 @@ struct Inspector: View {
                         Image(systemName: "books.vertical")
                         Text("Workbook").fontWeight(.medium)
                         if let review = ws.project?.workbookReview, !review.changes.isEmpty || !review.issues.isEmpty {
-                            Text(!review.changes.isEmpty ? "\(review.changes.count) to review" : "Review issues").foregroundStyle(BlueprintForm.accent)
+                            Text(!review.changes.isEmpty ? "\(review.changes.count) to review" : "Review issues").foregroundStyle(BlueprintForm.focus)
                         } else {
                             Text("\(docs.count) \(docs.count == 1 ? "document" : "documents")").foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 0)
-                        if let coverage = ws.project?.workbookCoverage, coverage.outstandingCount > 0 {
+                        if let coverage = ws.project?.workbookCoverage, coverage.hasOutstandingWork {
                             Image(systemName: "exclamationmark.circle").foregroundStyle(BlueprintForm.warning)
                                 .accessibilityLabel("Outstanding workbook coverage")
                         }
@@ -646,7 +646,7 @@ struct Inspector: View {
 
     /// Distinguish documents with identical basenames without exposing an absolute project path.
     private func artifactName(_ artifact: Artifact) -> String {
-        artifact.path.hasPrefix(".blueprint/") ? String(artifact.path.dropFirst(".blueprint/".count)) : artifact.path
+        artifact.workbookRelativePath
     }
 
     /// Display exact recorded fingerprints on demand rather than in the reading column.
@@ -1019,9 +1019,7 @@ struct Inspector: View {
 
     /// Human-readable concept names, including when a design folder contains several previews.
     private func designTitle(_ design: Artifact) -> String {
-        let url = URL(fileURLWithPath: design.path)
-        let name = design.name == "preview.html" ? url.deletingLastPathComponent().lastPathComponent : url.deletingPathExtension().lastPathComponent
-        return name.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ").capitalized
+        design.designTitle
     }
 
     /// Identify the current explicit choice without treating every exploratory reference as selected.
@@ -1122,11 +1120,13 @@ struct Inspector: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 if alternatives.count > 1 {
+                    let options = DesignPickerOption.options(for: alternatives)
                     Picker("Viewing design", selection: Binding(get: { design.path }, set: { viewDesign($0) })) {
-                        ForEach(alternatives) { alternative in
-                            Text(designTitle(alternative)).tag(alternative.path)
+                        ForEach(options) { option in
+                            Text(option.label).accessibilityLabel(option.label).tag(option.path)
                         }
-                    }.labelsHidden().font(.headline).help(designTitle(design))
+                    }.labelsHidden().font(.headline)
+                        .help(options.first { $0.path == design.path }?.label ?? designTitle(design))
                 } else if comparing {
                     Text(designTitle(design)).font(.headline).lineLimit(1).truncationMode(.middle)
                         .help(designTitle(design))
@@ -1368,6 +1368,7 @@ private struct WorkbookOverview: View {
     private enum Page { case overview, review, recovery }
     @State private var page = Page.overview
     @State private var indexedPaths: Set<String>?
+    @State private var followUpEntry: WorkbookCoverage.Entry?
 
     var body: some View {
         switch page {
@@ -1403,7 +1404,10 @@ private struct WorkbookOverview: View {
                     if let reason = ws.workbookOptimisationBlockReason, !ws.canOptimiseWorkbook, !ws.optimisingWorkbook {
                         Text(reason).font(.caption).foregroundStyle(.secondary)
                     }
-                    coverageStatus(coverage, changedCount: changed.count)
+                    coverageStatus(coverage, changed: changed)
+                    if let coverage {
+                        followUpList(coverage, documents: documents)
+                    }
                     if !ws.artifactWarnings.isEmpty {
                         Label("Resolve unreadable files before a general build.", systemImage: "exclamationmark.triangle")
                             .font(.callout).foregroundStyle(BlueprintForm.warning)
@@ -1418,7 +1422,8 @@ private struct WorkbookOverview: View {
                         Text("No Markdown documents discovered.").font(.callout).foregroundStyle(.secondary)
                     }
                     VStack(alignment: .leading, spacing: 0) {
-                        ForEach(documents) { document in
+                        Text("Workbook documents").font(.headline)
+                        ForEach(documents.filter { reports[$0.path]?.needsFollowUp != true }) { document in
                             documentRow(document, report: reports[document.path], changed: changed.contains(document.path),
                                         managed: document.path == managed?.path,
                                         unindexed: index != nil && document.path != index?.path && document.path != managed?.path &&
@@ -1455,6 +1460,17 @@ private struct WorkbookOverview: View {
             }
         }.padding(20).frame(width: min(600, max(460, workspaceContentWidth(fallback: 640) - 40)),
                             height: workbookSheetHeight(ideal: idealHeight))
+            .confirmationDialog("Add workbook follow-up to the development queue?", isPresented: Binding(
+                get: { followUpEntry != nil }, set: { if !$0 { followUpEntry = nil } }), titleVisibility: .visible) {
+                if let entry = followUpEntry {
+                    Button("Add to queue") { Task { await ws.queueWorkbookFollowUp(entry) } }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                if let entry = followUpEntry {
+                    Text("Review \(entry.path) and its reported open items against the current specification. Confirmed gaps can be fixed; items needing review will be investigated. An idle queue waits for you to start it. An active queue can continue automatically.")
+                }
+            }
             .task(id: index?.hash) {
                 indexedPaths = nil
                 if let index {
@@ -1513,16 +1529,27 @@ private struct WorkbookOverview: View {
     }
 
     /// Present status for the submitted inventory and distinguish the generated record from authored edits.
-    @ViewBuilder private func coverageStatus(_ coverage: WorkbookCoverage?, changedCount: Int) -> some View {
+    @ViewBuilder private func coverageStatus(_ coverage: WorkbookCoverage?, changed: Set<String>) -> some View {
         if let coverage {
             Label("Last general build · \(coverage.reportedCount) of \(coverage.entries.count) reported", systemImage: "checklist")
                 .font(.callout.weight(.medium))
-            Text(coverage.outstandingCount == 1 ? "1 document requires further work or review." : "\(coverage.outstandingCount) documents require further work or review.")
-                .font(.callout).foregroundStyle(coverage.outstandingCount > 0 ? BlueprintForm.warning : .secondary)
-            Text("Agent-reported results at the submitted revision.").font(.caption).foregroundStyle(.secondary)
-            if changedCount > 0 {
-                Label(changedCount == 1 ? "1 authored document changed since handoff." : "\(changedCount) authored documents changed since handoff.", systemImage: "exclamationmark.circle")
-                    .font(.caption).foregroundStyle(BlueprintForm.warning)
+            Text(coverage.outstandingCount == 0 ? "All reported documents are accounted for." : "\(coverage.outstandingCount) documents have follow-up items from this build.")
+                .font(.callout).foregroundStyle(.secondary)
+            if coverage.outstandingCriterionCount > 0 {
+                Text("\(coverage.outstandingCriterionCount) acceptance checks are awaiting work or verification. See the individual items below.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let issue = coverage.finalInventoryIssue {
+                Label(issue, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
+            }
+            Text("This is the last general-build report. Scoped fixes and later edits may need fresh verification.").font(.caption).foregroundStyle(.secondary)
+            if !changed.isEmpty {
+                DisclosureGroup("\(changed.count) documents changed since the recorded inventory") {
+                    ForEach(changed.sorted(), id: \.self) { path in
+                        Text(path).font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    Text("These edits may be intentional. A general build can refresh their coverage.").font(.caption).foregroundStyle(.secondary)
+                }.font(.caption)
             }
             if coverage.terminal == "completed" {
                 let current = ws.workbookStatusCurrent
@@ -1546,6 +1573,51 @@ private struct WorkbookOverview: View {
         }
     }
 
+    /// Make every outstanding report visible with its evidence and an explicit queue action.
+    @ViewBuilder private func followUpList(_ coverage: WorkbookCoverage, documents: [Artifact]) -> some View {
+        let entries = coverage.entries.filter(\.needsFollowUp)
+        if !entries.isEmpty {
+            Divider()
+            Text("Work to review").font(.headline)
+            Text("Choose a document to investigate or finish. The queue includes only the follow-ups you approve.")
+                .font(.callout).foregroundStyle(.secondary)
+            ForEach(entries) { entry in
+                let document = documents.first { $0.path == entry.path }
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(alignment: .firstTextBaseline) {
+                        if let document {
+                            Button(String(document.path.dropFirst(".blueprint/".count))) {
+                                ws.selectedArtifact = document.path; ws.tab = "Specification"; dismiss()
+                            }.buttonStyle(.link).font(.callout.weight(.medium))
+                        } else {
+                            Text(entry.path).font(.callout.weight(.medium))
+                        }
+                        Spacer(minLength: 8)
+                        Text(entry.status?.title ?? "Awaiting report").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text(entry.detail ?? "No specific result was recorded. Review current requirements and evidence.")
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    ForEach(entry.openCriteria) { criterion in
+                        VStack(alignment: .leading, spacing: 3) {
+                            let title = document.flatMap { WorkbookCoverage.criterionTitle(criterion.id, in: $0) }
+                            Text([criterion.id, title, criterion.status.title].compactMap { $0 }.joined(separator: " · "))
+                                .font(.caption.weight(.semibold))
+                            Text(criterion.evidence).font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if let state = ws.workbookFollowUpState(entry) {
+                        Label(state, systemImage: "checklist").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Button("Add to queue…") { followUpEntry = entry }
+                            .buttonStyle(.bordered).disabled(!ws.canAcceptDevelopmentTask)
+                            .accessibilityLabel("Add workbook follow-up for \(entry.path) to queue")
+                    }
+                }.padding(10).frame(maxWidth: .infinity, alignment: .leading).blueprintInputSurface()
+            }
+        }
+    }
+
     /// Show discovered plans, index links and attributed delivery together, without reading document bodies in the list.
     private func documentRow(_ document: Artifact, report: WorkbookCoverage.Entry?, changed: Bool, managed: Bool, unindexed: Bool) -> some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -1561,10 +1633,21 @@ private struct WorkbookOverview: View {
                 HStack(spacing: 10) {
                     if changed { Label("Changed since handoff", systemImage: "arrow.triangle.2.circlepath") }
                     if unindexed { Label("No direct index link", systemImage: "link.badge.plus") }
-                }.font(.caption).foregroundStyle(BlueprintForm.warning)
+                }.font(.caption).foregroundStyle(.secondary)
             }
             if !managed, let detail = report?.detail {
                 Text(detail).font(.caption).foregroundStyle(.secondary)
+            }
+            if !managed, let criteria = report?.criteria, !criteria.isEmpty {
+                DisclosureGroup("Acceptance criteria · \(criteria.count)") {
+                    ForEach(criteria) { criterion in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("\(criterion.id) · \(criterion.status.title)").font(.caption.weight(.medium))
+                                .foregroundStyle([WorkbookCoverage.Status.remaining, .review].contains(criterion.status) ? BlueprintForm.warning : .secondary)
+                            Text(criterion.evidence).font(.caption).foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }.font(.caption)
             }
         }.padding(.vertical, 8)
     }

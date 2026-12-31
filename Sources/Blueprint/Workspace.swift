@@ -357,7 +357,11 @@ import Combine
     var activeImprovementPass: ImprovementPass? { activePass }
     var queuedImprovementPassCount: Int { pendingPasses.count }
     private(set) var routineTiming: ImprovementTiming?
+    private var routineReportTurnID: String?
     private var routineDiscoveryReason: String?
+    private var routineLastMeaningfulReport: String?
+    private var routineEmptyReportStreak = 0
+    private var routineLastCompactionStreak = 0
     private(set) var latestImprovementUpdate = ""
     private var routineTurnEvidence = ImprovementTurnEvidence()
     private var routineEligibleSuggestionIDs: Set<UUID> = []
@@ -425,7 +429,8 @@ import Combine
     private var workbookReviewRunID: UUID?
     private(set) var workbookReviewNotice: String?
     private var pendingAutomaticWorkbookReview: UUID?
-    private var pendingWorkbookStatus: (projectID: UUID, turnID: String)?
+    private var finalizingWorkbookTurn: String?
+    private var failedWorkbookStatusTurn: String?
     private(set) var workbookStatusNotice: String?
     private var stagedIdeaProposal: IdeaProposal?
     private var stagedIdeaTitle: String?
@@ -688,6 +693,7 @@ import Combine
         scanRevision = nil; refreshRetryAfter = nil
         clearPlannerSession()
         workbookReviewNotice = nil
+        failedWorkbookStatusTurn = nil
         workbookStatusNotice = nil
         connected = false; status = "Connecting…"; invalidateAllowance(); allowanceError = nil
         do {
@@ -1121,7 +1127,7 @@ import Combine
         clearPlannerSession()
         workbookReviewNotice = nil
         pendingAutomaticWorkbookReview = nil
-        pendingWorkbookStatus = nil
+        failedWorkbookStatusTurn = nil
         workbookStatusNotice = nil
         workbookPresentationRequest = nil
         livePlanningUsage = nil; liveDevelopmentUsage = nil
@@ -1896,16 +1902,27 @@ import Combine
 
     /// Update a single owned document with a fingerprint-checked write and undo record.
     private func writeWorkbookStatus(turn: String) async {
-        defer { applyingArtifact = false; scheduleQueuedDevelopment() }
+        let owner = selected
+        var published = false
+        defer {
+            failedWorkbookStatusTurn = published ? nil : turn
+            if published, let owner, let i = projects.firstIndex(where: { $0.id == owner }),
+               projects[i].workbookStatusPendingTurnID == turn {
+                projects[i].workbookStatusPendingTurnID = nil
+                persist()
+            }
+            applyingArtifact = false
+            scheduleQueuedDevelopment()
+        }
         workbookStatusNotice = nil
         do {
-            guard let projectID = selected, await refresh(force: true), artifactWarnings.isEmpty,
+            guard let projectID = owner, await refresh(force: true), artifactWarnings.isEmpty,
                   let coverage = project?.workbookCoverage, coverage.turnID == turn, coverage.terminal == "completed" else {
                 throw BlueprintError(message: "Could not refresh the workbook before recording build coverage.")
             }
             let text = WorkbookStatusDocument.render(coverage)
             let existing = artifacts.first { $0.path == WorkbookStatusDocument.path }
-            if existing?.text == text { return }
+            if existing?.text == text { published = true; return }
             if let existing, !WorkbookStatusDocument.isManaged(existing.text) {
                 throw BlueprintError(message: "workbook-status.md contains external edits. Its contents were preserved. Review or rename the file before updating coverage.")
             }
@@ -1915,6 +1932,7 @@ import Combine
             recordChange(before, after: hash, projectID: projectID)
             try await flushProjectCheckpoint()
             _ = await refresh(force: true)
+            published = true
             workbookStatusNotice = "Build coverage recorded in workbook-status.md."
         } catch {
             workbookStatusNotice = redacted(error.localizedDescription)
@@ -2736,7 +2754,7 @@ import Combine
     private func developmentHandoff(brief: String?, originalRequest: String? = nil) -> String {
         let documents = artifacts.filter { $0.isMarkdown }.map(\.path)
         let objective = brief == nil && !documents.isEmpty ? "Implement the current Blueprint specification in the selected workspace." : "Work in the selected workspace."
-        let coverage = brief == nil ? "\n" + WorkbookCoverage.instruction(artifacts, supportingFiles: supportingWorkbookFiles) : ""
+        let coverage = brief == nil ? "\n" + WorkbookCoverage.instruction(artifacts, supportingFiles: supportingWorkbookFiles, priorCoverage: project?.workbookCoverage) : ""
         let testRecordPolicy = documents.contains(ProductTestWorkbook.path) ? "\nKeep the generated .blueprint/test-findings.md intact. Record implementation evidence in the relevant requirements or status document. Files named test-findings-external-edits-*.md are historical evidence.\n" : ""
         let references = "\n" + PlannerContext.developmentRouting(artifacts, topic: brief ?? "", selected: selectedArtifact) + coverage + testRecordPolicy + "\n"
         let warning = artifactWarnings.isEmpty ? "" : " \(artifactWarnings.count) artifact(s) could not be read during the last scan; confirm relevant requirements before proceeding.\n" + PlannerContext.bounded(artifactWarnings.joined(separator: "\n"), bytes: 2000)
@@ -2744,7 +2762,18 @@ import Combine
         let sourceContext = originalRequest.map {
             "\n\nSource planning message for background only. It may describe other tasks. Implement only the approved scope above.\n" + $0
         } ?? ""
-        return "\(objective) Follow applicable AGENTS.md.\(references) Inspect existing code, preserve unrelated changes and run relevant checks. \(DevelopmentWorkPolicy.instructions) Use the applicable user-reviewed approval flow for native application access or a restricted verification command. Request the required permission in Blueprint when possible and wait for the decision. Continue authorized independent work if a capability is blocked, and report the exact blocked operation and smallest authorized retry needed. For Blueprint's own source project, build a signed candidate in dist/Blueprint.app; the user can apply it through Blueprint's Check for local Blueprint update menu after the run finishes. Never replace a running application. Report actual results and blockers. Specification revision: \(revision). This fingerprint describes the observed artifact set; project files remain live.\(warning)\(task)\(sourceContext)"
+        let continuation = brief == nil && project?.hasSpecificationWorkRemaining == true
+            ? previousDevelopmentContext() : ""
+        return "\(objective) Follow applicable AGENTS.md.\(references) Inspect existing code, preserve unrelated changes and run relevant checks. \(DevelopmentWorkPolicy.instructions) Use the applicable user-reviewed approval flow for native application access or a restricted verification command. Request the required permission in Blueprint when possible and wait for the decision. Continue authorized independent work if a capability is blocked, and report the exact blocked operation and smallest authorized retry needed. For Blueprint's own source project, build a signed candidate in dist/Blueprint.app; the user can apply it through Blueprint's Check for local Blueprint update menu after the run finishes. Never replace a running application. Report actual results and blockers. Specification revision: \(revision). This fingerprint describes the observed artifact set; project files remain live.\(warning)\(task)\(sourceContext)\(continuation)"
+    }
+
+    /// Carry prior primary delivery evidence into a fresh continuation without expanding its approved scope.
+    private func previousDevelopmentContext() -> String {
+        guard let project, let turn = project.developmentTaskRun?.turnID else { return "" }
+        let report = project.messages.last { $0.developmentTurnID == turn && $0.productTestUpdate != true }?.developmentOutcome
+            ?? (project.buildTurnID == turn ? project.buildSummary : nil)
+        let evidence = report.map { PlannerContext.bounded(redacted(Project.readableDevelopmentReport($0)), bytes: 3500) } ?? ""
+        return "\n\nContinue the outstanding authorized work from the current workspace. Preserve completed changes, inspect earlier evidence for applicability, and avoid repeating implementation or verification already established. Previous primary report (context only):\n" + evidence
     }
 
     /// Prevent a general build from silently omitting unreadable or undiscoverable documents.
@@ -3035,6 +3064,40 @@ import Combine
                 clearEmptyDevelopmentThread(projectID: project.id, thread: thread)
                 return
             }
+            if let prior = project.routineCompactionPreviousTurnID {
+                guard turn != prior, ["inProgress", "completed", "failed", "interrupted"].contains(status) else {
+                    throw BlueprintError(message: "A new context refresh turn has not been confirmed.")
+                }
+                if let known = project.routineCompactionTurnID, known != prior {
+                    guard known == turn else {
+                        throw BlueprintError(message: "Stored history moved beyond the recorded context refresh.")
+                    }
+                } else {
+                    let types = try await history(thread: thread, turn: turn, stillCurrent: stillCurrent) { $0["type"] as? String }
+                    guard types.contains("contextCompaction") else {
+                        throw BlueprintError(message: "The newer saved turn could not be identified as the context refresh.")
+                    }
+                }
+                guard stillCurrent(), let i = projects.firstIndex(where: { $0.id == project.id }) else { return }
+                projects[i].routineCompactionTurnID = turn
+                if status == "inProgress" {
+                    projects[i].buildStatus = "Previous context refresh still active · reconnect manually"
+                    projects[i].historyNote = "Wait for the context refresh to finish before starting another development turn."
+                } else {
+                    projects[i].routineCompactionPreviousTurnID = nil
+                    projects[i].clearBuildSubmissionIntent()
+                    projects[i].buildStatus = "Interrupted"
+                    projects[i].historyNote = "The previous context refresh ended. Review the unfinished improvement sequence before continuing."
+                }
+                persist()
+                return
+            }
+            if project.routineCompactionTurnID == turn {
+                if project.buildSubmissionPending == true {
+                    throw BlueprintError(message: "No development turn was confirmed after the context refresh.")
+                }
+                return
+            }
             if project.buildSubmissionPending == true, project.buildTurnID == turn, status != "inProgress" {
                 throw BlueprintError(message: "No newer development turn was confirmed")
             }
@@ -3044,9 +3107,18 @@ import Combine
             // Read missing entries and assistant summaries, but do not retain raw command payloads
             // already present in the private history while requesting subsequent pages.
             let recorded = Set(project.recordedBuildItems ?? [])
+            let savedUpdate = project.messages.last { $0.developmentTurnID == turn }
+            var recoveredProgress = savedUpdate?.developmentProgress ?? DevelopmentProgress(id: savedUpdate?.id ?? UUID())
+            let hasSavedEvidence = recoveredProgress.observedWork != nil && !recorded.isEmpty
+            if !hasSavedEvidence { recoveredProgress.observedWork = nil }
+            var observedItems = Set<String>()
             let items = try await history(thread: thread, turn: turn, stillCurrent: stillCurrent) { item -> JSON? in
                 if item["type"] as? String == "agentMessage" { return item }
-                guard let key = BuildHistory.key(turn: turn, item: item), !recorded.contains(key) else { return nil }
+                guard let key = BuildHistory.key(turn: turn, item: item) else { return nil }
+                if (!hasSavedEvidence || !recorded.contains(key)), observedItems.insert(key).inserted, let text = eventText(item) {
+                    recordProgressActivity(item, report: redacted(text), progress: &recoveredProgress)
+                }
+                guard !recorded.contains(key) else { return nil }
                 return item
             }
             guard stillCurrent(), let i = projects.firstIndex(where: { $0.id == project.id }) else { return }
@@ -3088,7 +3160,22 @@ import Combine
                 for item in items { evidence.record(item) }
                 if evidence.hasObservedWork { projects[i].developmentTaskRun?.observedWork = true }
             }
+            if status == "completed", projects[i].workbookCoverage?.turnID == turn,
+               projects[i].workbookCoverage?.terminal != "completed",
+               projects[i].workbookCoverage?.finalInventory == nil {
+                // Recovery may occur long after submission. Conservatively reconcile against the observed workbook.
+                let refreshed = await refresh(force: true)
+                guard stillCurrent(), projects.indices.contains(i), projects[i].id == project.id else { return }
+                let issue = refreshed && artifactWarnings.isEmpty ? nil : "The recovered workbook inventory could not be read completely."
+                projects[i].workbookCoverage?.reconcileInventory(artifacts: artifacts, revision: revision, issue: issue)
+            }
+            let previousCoverage = project.workbookCoverage
             projects[i].recordWorkbookCoverage(turn: turn, state: status, summary: summary.map(redacted) ?? "", evidenceAvailable: summary != nil)
+            if status == "completed", let coverage = projects[i].workbookCoverage,
+               coverage.turnID == turn, coverage.terminal == "completed", coverage != previousCoverage {
+                projects[i].workbookStatusPendingTurnID = turn
+                workbookStatusNotice = nil
+            }
             let outcome = projects[i].recordTaskOutcome(turn: turn, state: status, summary: summary ?? "")
                 ?? (status == "completed" && projects[i].developmentTaskRun == nil ? projects[i].taskOutcome : nil)
             if status != "inProgress" {
@@ -3106,7 +3193,7 @@ import Combine
                 let endReason = unsubmittedTask ? developmentTerminalReason(latest) : projects[i].buildEndReason
                 projects[i].recordDevelopmentUpdate(turnID: turn, title: recoveredTitle, state: status, summary: redacted(summary ?? ""),
                                                     scope: projects[i].developmentTaskRun?.turnID == turn ? projects[i].developmentTaskRun?.brief.map(redacted) : nil,
-                                                    taskOutcome: outcome,
+                                                    taskOutcome: outcome, progress: recoveredProgress.hasContent ? recoveredProgress : nil,
                                                     endReason: status == "completed" ? nil : endReason, activityWarning: activityWarning)
             }
             if status == "inProgress" {
@@ -3161,6 +3248,8 @@ import Combine
         }
         projects[i].buildThread = nil
         projects[i].buildTurnID = nil
+        projects[i].routineCompactionPreviousTurnID = nil
+        projects[i].routineCompactionTurnID = nil
         projects[i].clearBuildSubmissionIntent()
         projects[i].buildStatus = "Interrupted"
         projects[i].buildEndReason = "The user detached the unconfirmed development session."
@@ -3376,10 +3465,10 @@ import Combine
     }
 
     /// Accept a scoped request once, or append it behind the existing writer.
-    private func acceptDevelopmentTask(brief: String?, originalRequest: String, runImprovements: Bool, referenceImages: [URL], workItemID: UUID? = nil, sourceProposalID: UUID? = nil, shortTitle: String? = nil, consumeComposer: Bool = true, buildInstallApproval: BuildInstallApproval? = nil) async -> Bool {
+    private func acceptDevelopmentTask(brief: String?, originalRequest: String, runImprovements: Bool, referenceImages: [URL], workItemID: UUID? = nil, sourceProposalID: UUID? = nil, shortTitle: String? = nil, consumeComposer: Bool = true, buildInstallApproval: BuildInstallApproval? = nil, forceQueue: Bool = false) async -> Bool {
         guard canAcceptDevelopmentTask, let i = index else { return false }
         let projectID = projects[i].id
-        guard shouldQueueDevelopmentTask else {
+        guard shouldQueueDevelopmentTask || forceQueue else {
             let passes = runImprovements ? ImprovementPass.queue(projects[i].routines, automatic: true) : []
             let accepted = await startDevelopment(brief: brief, passes: passes, routineOnly: false,
                 referenceImages: referenceImages, workItemID: workItemID, shortTitle: shortTitle,
@@ -3432,6 +3521,33 @@ import Combine
         projects[i].developmentQueuePaused = true
         projects[i].developmentQueueNotice = "Paused by you."
         persist()
+    }
+
+    /// Identify a workbook follow-up already waiting or running for this document.
+    func workbookFollowUpState(_ entry: WorkbookCoverage.Entry) -> String? {
+        if project?.developmentQueue?.contains(where: { $0.originalRequest == entry.followUpRequest }) == true { return "In development queue" }
+        if project?.developmentTaskRun?.originalRequest == entry.followUpRequest {
+            if building { return "Development in progress" }
+            if let coverage = project?.workbookCoverage,
+               project?.developmentTaskRun?.brief?.contains("General-build report: \(coverage.turnID ?? coverage.revision)\n") == true,
+               project?.developmentTaskRun?.deliveryOutcome == .complete { return "Follow-up completed · refresh general coverage to confirm" }
+        }
+        return nil
+    }
+
+    /// Queue the exact reported document scope for review against the current requirements.
+    @discardableResult func queueWorkbookFollowUp(_ entry: WorkbookCoverage.Entry) async -> Bool {
+        guard let coverage = project?.workbookCoverage, coverage.entries.contains(entry), entry.needsFollowUp,
+              workbookFollowUpState(entry) == nil, canAcceptDevelopmentTask, queueAcceptanceID == nil else { return false }
+        let document = artifacts.first { $0.path == entry.path }
+        let criteria = entry.openCriteria.map { criterion in
+            let title = document.flatMap { WorkbookCoverage.criterionTitle(criterion.id, in: $0) } ?? ""
+            return "- \(criterion.id) \(title) (\(criterion.status.title)): \(criterion.evidence)"
+        }.joined(separator: "\n")
+        let brief = "Review the last general-build report for \(entry.path).\nGeneral-build report: \(coverage.turnID ?? coverage.revision)\n\nReported status: \(entry.status?.title ?? "Not reported").\n\(entry.detail ?? "No document-level result was reported.")\n\(criteria)\n\nRead the current workbook and inspect the actual project. Verify these specific outstanding items against current confirmed requirements. Fix only confirmed in-scope implementation gaps where the report identifies remaining work; review-only or undocumented items require evidence and clarification before implementation. Preserve deferred and proposed work and managed coverage/Test records. Record verified outcomes, any blocked or manual checks, and remaining work in the relevant workbook documents."
+        return await acceptDevelopmentTask(brief: brief, originalRequest: entry.followUpRequest, runImprovements: false,
+            referenceImages: [], shortTitle: "Workbook · \(entry.path.replacingOccurrences(of: ".blueprint/", with: ""))",
+            consumeComposer: false, forceQueue: true)
     }
 
     /// Change only waiting entries, preserving approval and provenance.
@@ -3592,12 +3708,11 @@ import Combine
             scheduleProductTestWorkbook()
             if productTestWorkbookTask != nil { return }
         }
-        if let pending = pendingWorkbookStatus, selected == pending.projectID, connected, !busy,
+        if let turn = project?.workbookStatusPendingTurnID, turn != failedWorkbookStatusTurn, connected, !busy,
            projectPersistenceError == nil {
-            pendingWorkbookStatus = nil
             if canSynchroniseWorkbookStatus {
                 applyingArtifact = true
-                Task { [weak self] in await self?.writeWorkbookStatus(turn: pending.turnID) }
+                Task { [weak self] in await self?.writeWorkbookStatus(turn: turn) }
                 return
             }
             workbookStatusNotice = "Build coverage is available in the workbook overview. Save outstanding edits before updating its portable record."
@@ -3886,7 +4001,10 @@ import Combine
         }
         let referenceNotice = developmentReferenceNotice(referenceImages, root: projects[i].root)
         let buildRevision = revision
-        let buildHandoff = developmentHandoff(brief: brief, originalRequest: originalRequest) + referenceNotice
+        let continuingSpecification = brief == nil && !routineOnly && projects[i].hasSpecificationWorkRemaining
+        let continuingTask = retrying && brief != nil && projects[i].hasProgressRemaining
+        let continuation = continuingSpecification || continuingTask ? previousDevelopmentContext() : ""
+        let buildHandoff = developmentHandoff(brief: brief, originalRequest: originalRequest) + referenceNotice + (continuingTask ? continuation : "")
         let priorRetry = retrying ? projects[i].developmentTaskRun.map {
             (task: $0, thread: projects[i].buildThread, turn: projects[i].buildTurnID, summary: projects[i].buildSummary)
         } : nil
@@ -3899,7 +4017,8 @@ import Combine
         recordedBuildKeys = Set(projects[i].recordedBuildItems ?? [])
         buildRunID = runID; pendingPasses = passes; activePass = nil; stopBuildRequested = false; submittedDevelopmentTurn = false
         computerRecoveryRetries = 0; computerRecoveryInstruction = nil; clearComputerInteractionTracking()
-        routineTiming = nil; lastRoutineCheckpoint = nil; routineDiscoveryReason = nil
+        routineTiming = nil; routineReportTurnID = nil; lastRoutineCheckpoint = nil; routineDiscoveryReason = nil
+        routineLastMeaningfulReport = nil; routineEmptyReportStreak = 0; routineLastCompactionStreak = 0
         routineLastPassConfirmed = false
         developmentBrief = brief
         routineScope = (brief.map { "Only the explicitly requested implementation scope: " + $0 } ?? "The selected project and its confirmed specification, if present.") + referenceNotice
@@ -3957,14 +4076,14 @@ import Combine
             }
             projects[i].events.append("Fresh development session · reasoning: " + (developmentEffort ?? "server default"))
             buildThread = thread; projects[i].buildThread = thread
-            projects[i].buildTurnID = nil; projects[i].clearBuildSubmissionIntent()
+            projects[i].buildTurnID = nil; projects[i].routineCompactionPreviousTurnID = nil; projects[i].routineCompactionTurnID = nil; projects[i].clearBuildSubmissionIntent()
             persist()
             if stopBuildRequested { finishBuild("interrupted"); return false }
             if routineOnly { return await startNextPass(runID: runID) }
             else {
                 let prompt = primaryDevelopmentPrompt(handoff: buildHandoff, brief: brief, passes: passes)
                 return await submitDevelopmentTurn(prompt, runID: runID, handoffRevision: buildRevision,
-                                                   imageInput: imageInput, priorRetry: priorRetry)
+                                                   imageInput: imageInput, priorRetry: priorRetry, continuationContext: continuation)
             }
         } catch { if buildRunID == runID { finishBuild("failed", reason: error.localizedDescription); report(error) }; return false }
     }
@@ -3976,6 +4095,7 @@ import Combine
         guard let pass = pendingPasses.first else { finishBuild("completed"); return false }
         if pass.routine.minimumSeconds > 0, routineTiming == nil {
             routineTiming = ImprovementTiming(routine: pass.routine)
+            routineReportTurnID = nil
             checkpointRoutineTime()
         }
         currentActivity = "Checking included usage…"
@@ -3988,6 +4108,18 @@ import Combine
         }
         guard buildRunID == runID else { return false }
         if stopBuildRequested { finishBuild("interrupted"); return false }
+        if routineTiming != nil, routineEmptyReportStreak - routineLastCompactionStreak >= 3 {
+            guard await refreshRoutineContext(runID: runID) else { return false }
+            guard buildRunID == runID else { return false }
+            do { try await checkAllowance() } catch {
+                if buildRunID == runID {
+                    finishBuild(stopBuildRequested ? "interrupted" : "paused", reason: stopBuildRequested ? nil : error.localizedDescription)
+                }
+                return false
+            }
+            guard buildRunID == runID else { return false }
+            if stopBuildRequested { finishBuild("interrupted"); return false }
+        }
         // A general specification's routine must see the actual workbook after the preceding turn.
         let generalSpecification = projects[i].developmentTaskRun != nil && developmentBrief == nil
         if generalSpecification {
@@ -4031,16 +4163,108 @@ import Combine
                 prompt += "\nPrior turn signal: \(reason). Change investigative approach or select another unresolved checklist item. Do not repeat the same checks. If a capability is unavailable, record the blocker and continue independent work; request necessary approval through the normal flow."
                 routineDiscoveryReason = nil
             }
-            if let previous = projects[i].buildSummary, pass.number > 1 || pass.continuation > 0 {
-                prompt += "\nPrevious turn's results (continue with the next unresolved issue; do not repeat verified work):\n" + PlannerContext.bounded(previous, bytes: 3000)
+            if pass.number > 1 || pass.continuation > 0 {
+                if let previous = routineLastMeaningfulReport {
+                    prompt += "\nMost recent substantive results (reuse verified work and address the next unresolved issue):\n" + PlannerContext.bounded(previous, bytes: 3000)
+                }
+                if routineEmptyReportStreak > 0 {
+                    prompt += "\nThe preceding \(routineEmptyReportStreak) turn(s) ended without confirmed work. Begin this turn with a concrete inspection or implementation action before writing a completion message. Do not reply with only a result marker."
+                    if let next = ImprovementWorkItem.ordered(queue).first(where: { $0.status == .pending || $0.status == .working }) {
+                        prompt += "\nStart by investigating this unresolved checklist item within the original approved scope: " + next.title + ". " + PlannerContext.bounded(next.detail, bytes: 1000)
+                    } else {
+                        prompt += "\nSelect one concrete unverified acceptance check in the approved requirements and exercise it now. If an execution capability actually fails, report the exact failure and try another eligible action."
+                    }
+                }
             }
         }
         if pass.routine.isBundledMission { bundledMissionSupplied = true }
         return await submitDevelopmentTurn(prompt, runID: runID)
     }
 
+    /// Refresh a stalled routine's existing thread between writer turns and confirm termination before continuing.
+    private func refreshRoutineContext(runID: UUID) async -> Bool {
+        guard buildRunID == runID, let i = index, let thread = buildThread,
+              let prior = projects[i].routineCompactionTurnID ?? projects[i].buildTurnID else { return false }
+        currentActivity = "Refreshing agent context…"
+        projects[i].events.append("Improvement context refresh · repeated turns without confirmed work")
+        projects[i].routineCompactionPreviousTurnID = prior
+        projects[i].buildSubmissionPending = true
+        persist()
+        var requested = false
+        do {
+            try await flushProjectCheckpoint()
+            guard buildRunID == runID else { return false }
+            if stopBuildRequested {
+                projects[i].routineCompactionPreviousTurnID = nil
+                projects[i].clearBuildSubmissionIntent()
+                finishBuild("interrupted")
+                return false
+            }
+            try requireCurrentAllowance()
+            requested = true
+            _ = try await relay.request("thread/compact/start", ["threadId": thread])
+            let deadline = SuspendingClock().now.advanced(by: .seconds(180))
+            var interruptSent = false
+            while SuspendingClock().now < deadline {
+                guard buildRunID == runID, connected else { return false }
+                if let latest = try await latestTurn(thread: thread, timeout: .seconds(10)),
+                   let turn = latest["id"] as? String, turn != prior,
+                   let status = latest["status"] as? String {
+                    if let known = projects[i].routineCompactionTurnID, known != prior, known != turn {
+                        throw BlueprintError(message: "Stored history moved beyond the context refresh.")
+                    }
+                    if projects[i].routineCompactionTurnID != turn {
+                        projects[i].routineCompactionTurnID = turn
+                        persist()
+                    }
+                    if ["completed", "failed", "interrupted"].contains(status) {
+                        let items = try await history(thread: thread, turn: turn) { $0["type"] as? String }
+                        guard buildRunID == runID else { return false }
+                        projects[i].routineCompactionPreviousTurnID = nil
+                        projects[i].routineCompactionTurnID = turn
+                        projects[i].clearBuildSubmissionIntent()
+                        persist()
+                        if stopBuildRequested {
+                            finishBuild("interrupted")
+                            return false
+                        }
+                        guard status == "completed", items.contains("contextCompaction") else {
+                            finishBuild("paused", reason: "Codex did not confirm a successful context refresh. Review the routine before continuing.")
+                            return false
+                        }
+                        routineLastCompactionStreak = routineEmptyReportStreak
+                        bundledMissionSupplied = false
+                        projects[i].events.append("Improvement context refresh completed · continuing on the same thread")
+                        persist()
+                        return true
+                    }
+                    if status == "inProgress", stopBuildRequested, !interruptSent {
+                        _ = try await relay.request("turn/interrupt", ["threadId": thread, "turnId": turn])
+                        interruptSent = true
+                    }
+                }
+                try await Task.sleep(for: .seconds(1))
+            }
+            throw BlueprintError(message: "Timed out confirming the context refresh.")
+        } catch {
+            guard buildRunID == runID else { return false }
+            let reason = "Could not confirm the context refresh: " + error.localizedDescription
+            if !requested {
+                projects[i].routineCompactionPreviousTurnID = nil
+                projects[i].clearBuildSubmissionIntent()
+            }
+            finishBuild("paused", reason: reason)
+            if requested {
+                projects[i].buildStatus = "History unavailable"
+                projects[i].historyNote = "Confirm the context refresh ended before starting another development turn."
+            }
+            persist()
+            return false
+        }
+    }
+
     /// Return whether the turn was accepted or its acceptance is uncertain, rather than merely prepared.
-    private func submitDevelopmentTurn(_ prompt: String, runID: UUID, handoffRevision: String? = nil, imageInput: [JSON] = [], priorRetry: (task: DevelopmentTaskRun, thread: String?, turn: String?, summary: String?)? = nil) async -> Bool {
+    private func submitDevelopmentTurn(_ prompt: String, runID: UUID, handoffRevision: String? = nil, imageInput: [JSON] = [], priorRetry: (task: DevelopmentTaskRun, thread: String?, turn: String?, summary: String?)? = nil, continuationContext: String = "") async -> Bool {
         guard buildRunID == runID, let thread = buildThread, let i = index else { return false }
         if stopBuildRequested { finishBuild("interrupted"); return false }
         previousBuildTurn = projects[i].buildTurnID
@@ -4091,14 +4315,14 @@ import Combine
                 }
                 if handoffRevision != nil, let task = projects[i].developmentTaskRun {
                     let referenceNotice = developmentReferenceNotice(task.referenceImages.map { URL(fileURLWithPath: $0) }, root: projects[i].root)
-                    let handoff = developmentHandoff(brief: task.brief, originalRequest: task.originalRequest) + referenceNotice
+                    let handoff = developmentHandoff(brief: task.brief, originalRequest: task.originalRequest) + referenceNotice + continuationContext
                     submissionPrompt = primaryDevelopmentPrompt(handoff: handoff, brief: task.brief, passes: pendingPasses)
                     projects[i].pendingBuildRevision = revision
                 } else if generalSpecification {
-                    submissionPrompt += "\n\n" + WorkbookCoverage.instruction(artifacts, supportingFiles: supportingWorkbookFiles)
+                    submissionPrompt += "\n\n" + WorkbookCoverage.instruction(artifacts, supportingFiles: supportingWorkbookFiles, priorCoverage: project?.workbookCoverage)
                 }
                 if generalSpecification {
-                    projects[i].pendingWorkbookCoverage = WorkbookCoverage(artifacts: artifacts, revision: revision)
+                    projects[i].pendingWorkbookCoverage = WorkbookCoverage(artifacts: artifacts, revision: revision, priorCoverage: projects[i].workbookCoverage)
                 }
                 persist()
                 try await flushProjectCheckpoint()
@@ -4148,7 +4372,7 @@ import Combine
             let connection = relay.connectionID
             let result: JSON?
             do {
-                var workingPrompt = submissionPrompt + "\n\n" + InferenceBudget.focusedInspection + "\n\nKeep Blueprint’s live conversation progress current. For multi-step work, use the available plan-update tool to report a concise plain-English checklist of pending, in-progress and completed steps. Update the checklist as work changes and send brief public milestone updates explaining meaningful completed work, findings, blockers and the next action. Report only actual progress."
+                var workingPrompt = submissionPrompt + "\n\n" + InferenceBudget.focusedInspection + "\n\nKeep Blueprint’s live conversation progress current. For multi-step work, use the available plan-update tool to report a concise plain-English checklist of pending, in-progress and completed steps. Update the checklist as work changes. After a meaningful change, verification result or blocker, send a brief public milestone explaining what changed, why it matters and what you will do next. In the final report, lead with a concise summary of work completed, verification performed and remaining work or blockers; distinguish a newly built artifact from a previously built artifact you inspected. Report only actual progress."
                 do {
                     let folder = try TemporaryStorage.prepare(project: projects[i].id, run: runID)
                     workingPrompt += "\n\nTemporary storage for this development run: \(folder.path). Place disposable source copies, screenshots, logs, fixtures and test builds inside this directory; set TMPDIR for commands that accept it. Keep project changes and requested deliverables in the selected project. Stop temporary processes and remove disposable artifacts when verification is complete; retain only artifacts required for ongoing work until the run finishes. Blueprint may automatically remove this run's scratch directory after confirmed successful delivery. Do not delete other runs' or projects' data."
@@ -4871,6 +5095,24 @@ import Combine
         flushBuildActivity()
         finishRoutineTurn()
         if submittingBuildTurn { if let buildTurn { deferredBuildTerminals[buildTurn] = state }; return }
+        if state == "completed", let turn = buildTurn,
+           projects[i].workbookCoverage?.turnID == turn,
+           projects[i].workbookCoverage?.finalInventory == nil,
+           projects[i].workbookCoverage?.finalInventoryIssue == nil {
+            guard finalizingWorkbookTurn != turn else { return }
+            finalizingWorkbookTurn = turn
+            currentActivity = "Reconciling final workbook inventory…"
+            Task { [weak self] in
+                guard let self else { return }
+                let refreshed = await self.refresh(force: true)
+                guard self.buildRunID == runID, self.buildTurn == turn, let i = self.index else { return }
+                let issue = refreshed && self.artifactWarnings.isEmpty ? nil : "The final workbook inventory could not be read completely."
+                self.projects[i].workbookCoverage?.reconcileInventory(artifacts: self.artifacts, revision: self.revision, issue: issue)
+                self.finalizingWorkbookTurn = nil
+                self.completeDevelopmentTurn(state, historyRecovered: historyRecovered)
+            }
+            return
+        }
         if let liveDevelopmentUsage { projects[i].developmentTokenUsage = liveDevelopmentUsage }
         flushBuildStream()
         if !buildPartial.isEmpty {
@@ -4884,6 +5126,7 @@ import Combine
         let reportSummary = [redacted(lastBuildText), recoveryNote].filter { !$0.isEmpty }.joined(separator: "\n\n")
         var outcome: DevelopmentTaskOutcome?
         if let turnID = buildTurn {
+            if let pass = activePass, routineTiming?.routine.id == pass.routine.id { routineReportTurnID = turnID }
             projects[i].recordWorkbookCoverage(turn: turnID, state: state, summary: redacted(lastBuildText),
                                                evidenceAvailable: historyRecovered && stalledInteraction == nil && !stopBuildRequested)
             outcome = projects[i].recordTaskOutcome(turn: turnID, state: state, summary: historyRecovered && stalledInteraction == nil ? lastBuildText : "")
@@ -4897,10 +5140,20 @@ import Combine
                                                     (stopBuildRequested ? "Stop requested by the user." : unknownDevelopmentEndReason(state)),
                                                 activityWarning: projects[i].lastBuildFailureTurnID == turnID)
         }
+        let substantiveReport = redacted(Project.readableDevelopmentReport(lastBuildText))
         if let pass = activePass {
             projects[i].events.append("Improvement \(state) · " + pass.title)
             routineLastPassConfirmed = state == "completed" && historyRecovered && stalledInteraction == nil &&
-                routineTurnEvidence.hasObservedWork && !lastBuildText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                routineTurnEvidence.hasObservedWork && !substantiveReport.isEmpty
+            if !routineLastPassConfirmed {
+                routineEmptyReportStreak += 1
+            } else {
+                routineEmptyReportStreak = 0
+                routineLastCompactionStreak = 0
+                routineLastMeaningfulReport = substantiveReport
+            }
+        } else if state == "completed", historyRecovered, !substantiveReport.isEmpty {
+            routineLastMeaningfulReport = substantiveReport
         }
         var retryStalledPass = false
         if let stall = stalledInteraction, !stopBuildRequested {
@@ -4951,6 +5204,11 @@ import Combine
                 }
             }
         }
+        // A terminal routine without observed work cannot release the next approved task.
+        if activePass != nil, pendingPasses.isEmpty, state == "completed", !routineLastPassConfirmed, !stopBuildRequested {
+            finishBuild("paused", reason: "The final improvement pass ended without confirmed work and a recovered report. Review before continuing.")
+            return
+        }
         developmentProgress = DevelopmentProgress()
         buildTurn = nil; buildStream = ""; buildDelta = ""; buildPartial = ""; buildRawPreview = ""; clearCommandOutput(); lastBuildText = ""; approval = nil; approvalQueue.removeAll()
         clearComputerInteractionTracking()
@@ -4989,7 +5247,8 @@ import Combine
             if state == "completed", !stopBuildRequested, projects[i].developmentTaskRun != nil,
                projects[i].developmentTaskRun?.brief == nil, let coverage = projects[i].workbookCoverage,
                coverage.terminal == "completed", let turn = coverage.turnID, turn == projects[i].buildTurnID {
-                pendingWorkbookStatus = (projects[i].id, turn)
+                projects[i].workbookStatusPendingTurnID = turn
+                workbookStatusNotice = nil
             }
             if state == "completed", deliveryConfirmed, !stopBuildRequested, projects[i].automaticWorkbookReview == true,
                projects[i].buildSubmissionPending != true {
@@ -5043,6 +5302,8 @@ import Combine
         }
         if let i = index, projects[i].productTestFindings?.isEmpty == false { projects[i].productTestWorkbookPending = true }
         routineLastPassConfirmed = false
+        routineLastMeaningfulReport = nil; routineEmptyReportStreak = 0; routineLastCompactionStreak = 0
+        finalizingWorkbookTurn = nil
         pendingPasses = []; activePass = nil; latestImprovementUpdate = ""; developmentBrief = nil; buildRunID = nil; submittingBuildTurn = false; submittedDevelopmentTurn = false; buildInterruptSent = false; deferredBuildTerminals.removeAll()
         buildWatch = TurnWatch()
         clearComputerInteractionTracking()
@@ -5097,7 +5358,8 @@ import Combine
         let result = timing.routine.name + " · " + timing.description() + " · " + (met ? "minimum met" : "minimum unmet") + " · " + reason
         projects[i].improvementTiming = result
         projects[i].events.append(result)
-        routineTiming = nil; lastRoutineCheckpoint = nil; routineDiscoveryReason = nil
+        if let turn = routineReportTurnID { projects[i].recordRoutineTiming(turnID: turn, timing: result) }
+        routineTiming = nil; routineReportTurnID = nil; lastRoutineCheckpoint = nil; routineDiscoveryReason = nil
         persist()
     }
 
@@ -5120,6 +5382,9 @@ import Combine
         guard let method = event["method"] as? String else { return }
         let params = event["params"] as? JSON ?? [:]
         if receiveProductTestEvent(event, method: method, params: params) { return }
+        if building, params["threadId"] as? String == buildThread,
+           let compacted = project?.routineCompactionTurnID,
+           ((params["turn"] as? JSON)?["id"] as? String ?? params["turnId"] as? String) == compacted { return }
         if method == "thread/tokenUsage/updated" {
             guard let usage = ThreadTokenUsage(params) else { return }
             if planning, TurnRouting.accepts(params, thread: planThread, turn: planTurn, previous: previousPlanTurn, submitting: submittingPlanTurn),
@@ -5366,6 +5631,15 @@ import Combine
         return describe(item)
     }
 
+    /// Share the same recorded file and failure interpretation with the technical Build timeline.
+    @discardableResult private func recordProgressActivity(_ item: JSON, report: String, progress: inout DevelopmentProgress) -> Bool {
+        guard item["type"] as? String != "agentMessage" else { return false }
+        let paths = report.hasPrefix("File changes · completed\n") ? BuildActivity(report).namedPaths : []
+        let failed = BuildActivity.isFailure(report)
+        progress.recordActivity(item, namedPaths: paths, failed: failed)
+        return failed
+    }
+
     @discardableResult private func appendBuildItem(_ item: JSON, turn: String?) -> Bool {
         guard index != nil, let turn, let key = BuildHistory.key(turn: turn, item: item),
               !recordedBuildKeys.contains(key), let text = eventText(item) else { return false }
@@ -5373,7 +5647,10 @@ import Combine
         updateSpecialists(item)
         let report = redacted(text)
         pendingBuildItems.append((report, key))
-        if let i = index, item["type"] as? String != "agentMessage", BuildActivity.isFailure(report) {
+        var observedProgress = developmentProgress
+        let failed = recordProgressActivity(item, report: report, progress: &observedProgress)
+        if observedProgress != developmentProgress { developmentProgress = observedProgress }
+        if let i = index, failed {
             projects[i].buildActivityWarning = true
             projects[i].lastBuildFailureTurnID = turn
         }
@@ -5383,8 +5660,8 @@ import Combine
             projects[i].developmentTaskRun?.observedWork = true
         }
         if let i = index, item["type"] as? String == "agentMessage" {
-            let milestone = Project.readableDevelopmentReport(report).replacingOccurrences(of: "\n", with: " ")
-            let preview = String(milestone.prefix(1000))
+            let milestone = Project.readableDevelopmentReport(report)
+            let preview = String(milestone.replacingOccurrences(of: "\n", with: " ").prefix(1000))
             if !milestone.isEmpty {
                 if latestDevelopmentUpdate != preview { latestDevelopmentUpdate = preview }
                 var progress = developmentProgress
@@ -6192,14 +6469,14 @@ extension Workspace {
 
     /// Only a completed partial review with rejected resolutions is eligible for saved-report recovery.
     var canReapplyProductTestRetests: Bool {
-        canStartProductTest && latestProductTest?.status == .partial && latestProductTest?.rejectedRetestKeys.isEmpty == false
+        canStartProductTest && latestProductTest?.status == .partial && latestProductTest?.reapplicableRetestKeys(findings: productTestFindings).isEmpty == false
     }
 
     /// Revalidate rejected resolutions from the exact completed managed turn without submitting another review.
     func reapplyProductTestRetests() async {
         guard canReapplyProductTestRetests, let projectID = selected, let run = latestProductTest,
               let thread = run.threadID, let turn = run.turnID else { return }
-        let rejected = run.rejectedRetestKeys
+        let rejected = run.reapplicableRetestKeys(findings: productTestFindings)
         let connection = relay.connectionID
         applyingArtifact = true
         defer {
@@ -6452,19 +6729,15 @@ extension Workspace {
             guard let offset = projects[i].productTestFindings?.firstIndex(where: { $0.key == report.key }),
                   var finding = projects[i].productTestFindings?[offset], finding.runID != run.id else { continue }
             let checkID = "retest-" + report.key
-            if report.result == "resolved" {
+            let resolving = report.result == "resolved"
+            if resolving || (report.result == "open" && finding.resolved) {
                 let check = run.checks.first { $0.id == checkID }
-                guard !run.baseline.isEmpty,
-                      let tested = run.artifactIdentity,
-                      finding.observedArtifact.map({ tested.isChange(from: $0) }) ?? true,
-                      tested.matchesFingerprint(report.artifactFingerprint), tested.matchesFingerprint(check?.artifactFingerprint),
-                      check?.acceptance == finding.acceptance,
-                      report.method == .runtime || report.method == .automated,
-                      check?.status == .passed, check?.method == report.method else {
+                if let issue = ProductTestReport.retestValidationIssue(run: run, finding: finding, report: report, check: check) {
+                    guard resolving else { continue }
                     updateProductTestRun { current in
                         var blocked = check ?? ProductTestCheck(id: checkID, title: finding.title, method: report.method)
                         blocked.status = .blocked
-                        blocked.evidence += "\n\n\(ProductTestReport.retestRejectionPrefix) a verified current artifact and matching passed acceptance check are required, with a comparable changed artifact where the original identity is known."
+                        blocked.evidence += "\n\n\(ProductTestReport.retestRejectionPrefix) \(issue)"
                         if let position = current.checks.firstIndex(where: { $0.id == checkID }) { current.checks[position] = blocked }
                         else { current.checks.append(blocked) }
                     }

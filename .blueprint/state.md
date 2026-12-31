@@ -1,5 +1,17 @@
 # Current implementation and evidence
 
+## Completion audit and candidate · 31 December 2026
+
+The [31 December completion audit](completion-audit-2026-12-31.md) reconciles all fourteen documents outstanding in the earlier managed coverage and records the subsequent sustained improvement round, current implementation and remaining acceptance. The managed Test workbook now contains 19 reported resolutions and one outstanding finding, whose original spoken VoiceOver requirement remains open. The actual subscription-backed one-hour routine completed at 1h 0m 58s active and released its separate queued task. The settled-source regression passed and signed Blueprint 1.0.0 build 32 was published at 16:55:29 UTC. The local update inspector verified the candidate against installed 0.5.10 build 20. [Candidate and regression evidence](completion-audit-2026-12-31.md#candidate-32-delivery-and-final-acceptance). The evidence below retains the earlier chronological record.
+
+### General specification verification · revision 6395df0466da
+
+The recursive inventory found 25 Markdown documents and 17 supporting files. Both retained Build reentry sample archives decompressed successfully. The managed Test and coverage records retain their original bytes. The current completion audit supersedes earlier acceptance snapshots where it records newer results.
+
+The focused `./scripts/test.sh inspector workspace-workbook workspace-product-test` run passed. It exercised distinct duplicate-design labels and preview paths, independent explicit selection, unindexed workbook discovery, final inventory reconciliation and recovery, and Test provenance, retest and historical navigation. These fixture results supplement the recorded native and managed evidence. Spoken VoiceOver for the duplicate-design finding still requires a comparable Test retest.
+
+Strict recursive signature verification passed for Blueprint 1.0.0 build 32 in `dist/Blueprint.app` and `/Applications/Blueprint.app`. Their embedded source fingerprint, `a43d497c2eaff16ce38bac3a72a5e7d611965cb28cdfe481ba314fbb0cda807d`, matched the production inventory of the current checkout. The main executables and bundled engines matched byte for byte. Process inspection observed the installed executable running since 19:27:29 local time. The earlier inspection against build 20 remains historical. The approval and installation transaction was not observed in this run. The selected Command Line Tools still lack `xctrace`. Remaining native and managed acceptance is listed in the [completion audit](completion-audit-2026-12-31.md#remaining-acceptance-backlog).
+
 ## General specification build · revision bc1032c9d7c8
 
 The recursive inventory matched the submission at 24 Markdown documents and 17 supporting files. The managed Test findings and coverage record were preserved. The external-edits Test snapshot, alternate design concepts, and five interaction reports retain their historical or reference roles. The selected Brand Board and system appearance remain durable decisions. Reference-image ownership and automatic post-Build Test still require product decisions.
@@ -9,6 +21,12 @@ The portable coverage summary now lists every unresolved submission it counts. A
 `./scripts/build.sh` published Blueprint 0.5.10 build 22 at `dist/Blueprint.app` at 14:16:41 UTC on 31 December 2026. The source fingerprint is `077914ad13ee93993c2b396d732e1fc5c94f33b3716bff20ed09b8c693999735`. Independent strict recursive signature verification passed, and the bundled icon and mark matched their source files. Installation and relaunch await **Check for local Blueprint update…**.
 
 Native acceptance remains open for pane proportions, warning presentation, keyboard and VoiceOver behavior, recommendation retry, queue dragging, Test presentation and current documentation captures. The two managed Test findings awaiting retest still require the Test workflow. Managed-session acceptance for continuation after incomplete coverage and for an hour-long improvement routine remains open. First-frame timing requires compositor instrumentation. Both existing reentry trace archives passed integrity checks and provide historical callback and geometry evidence.
+
+## Actionable workbook and Test follow-ups (31 December 2026)
+
+The workbook overview presents each outstanding reported document, its specific evidence and open acceptance criteria with current confirmed requirement titles. It distinguishes implementation work, verification and missing reports. A user-approved document follow-up is added to the existing serial development queue with the exact report scope and no automatic routines. An idle queue remains paused. Waiting duplicates are prevented and later edits are compared with the final observed inventory when available. The Test inspector presents current findings ahead of historical coverage, with explicit individual and batch queue approval and a retest preparation action.
+
+Focused model, Workspace workbook, Product Test and inspector checks passed, including queue approval, duplicate prevention, removal and preservation of an unsent chat draft. A disposable native Blueprint instance using the mock runtime displayed two follow-up documents and three acceptance checks, opened the explicit approval dialog, added one review-only item, displayed its queued state, and showed the precise scoped task in the paused development queue. The full regression suite passed, including the native WebKit checks. The signed build 40 candidate matches the current source fingerprint. The installed application was not updated by this verification.
 
 ## Candidate publication and workbook review · revision c86740dab4ee
 
@@ -139,6 +157,8 @@ New fixture screenshots remain in the private review snapshot until explicitly a
 
 The focused `./scripts/test.sh workspace-product-test` fixture used only synthetic pixels. It verified that a private capture produced neither a portable file nor a link, a stale approval could not authorize replacement pixels, an external workbook edit blocked even the cleared capture, the approval survived private-state serialization, and retry wrote exactly the sanitized preview bytes. Discarding a later capture preserved the earlier portable file. The native review sheet has not been exercised in the installed application.
 `./scripts/build.sh` published Blueprint 0.5.10 build 16 at `dist/Blueprint.app` at 16:12:35 UTC with source fingerprint `bc17b4cbb0d348ecd6d338ca54db78dc28fe8842711400455e581047bc658aee`. Strict recursive signature verification passed. The candidate awaits **Check for local Blueprint update**.
+
+31 December Index follow-up: corrected the private screenshot review link to match the portable heading fragment. A focused Swift fixture extracted the live Index destination before and after the edit. The old fragment returned no heading and the corrected fragment resolved to this section. Native click and scroll verification is pending.
 
 ## Active Test review across projects (30 December 2026)
 
@@ -710,6 +730,12 @@ The previous signed build was version 0.5.4 build 9 dated 2026-12-28 14:54:13 UT
 - The Build inspector has **Temporary files** with measured allocated bytes, free volume capacity, managed run folders and separately marked historical name matches. Explicit selection and confirmation gate permanent cleanup. The cleanup backend checks immediate user-owned paths, identity, mounted volumes and open handles, and the Workspace blocks cleanup during active or uncertain development. Older filename matches cannot prove ownership, and arbitrary temporary paths created outside the managed convention cannot be reliably attributed.
 - Real read-only inventory measured 14 older StackUI candidates at about 9.19 GB in 0.73 seconds, and 294 Blueprint candidates at about 4.51 GB in 0.26 seconds (including the disposable measurement fixture while it existed). Existing project artifacts were preserved. The isolated signed native candidate displayed a 6.3 MB fixture, free disk capacity and separate managed/legacy rows. Select managed selected just the two managed folders; the cleanup confirmation showed the selected amount and cancellation preserved the inventory. The disposable native app and fixture files were removed afterward. Focused real-filesystem checks verified allocation, project isolation, symlink rejection, active process refusal, replacement detection and removal of idle selected and completed-run data.
 - The final signed local candidate is [dist/Blueprint.app](../dist/Blueprint.app), version 0.5.2 build 7 dated 18:28:03 UTC. Strict recursive signature verification and the final full `./scripts/test.sh` regression passed, including 15 Rust tests, transport, model, native view, storage, Workspace and WebKit checks. The subsequent requested rebuild at 18:32:50 UTC was verified, installed and relaunched as recorded above.
+
+### Temporary Files scan recovery (31 December 2026)
+
+- Directory enumeration errors propagate to the Temporary Files sheet. The error replaces the inventory and usage totals, and Refresh can retry once scanning or cleanup has finished. Successful scans replace the previous result, including an empty list with zero usage.
+- `./scripts/test.sh temporary-storage` passed using a regular file in place of the isolated scratch directory, then a restored directory with a known file, then an empty directory. Existing scoping and cleanup checks also passed. Source checks covered the error and empty branches, unavailable totals and Refresh enablement. Native rendering and clicking Refresh in the same sheet remain unverified.
+- `./scripts/build.sh` published [Blueprint 1.0.0 build 26](../dist/Blueprint.app) at 14:44:42 UTC. Strict recursive signature verification passed. The candidate is available for local update review.
 
 ## Context budgets
 

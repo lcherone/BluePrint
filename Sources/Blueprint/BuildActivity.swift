@@ -886,6 +886,12 @@ struct BuildActivityFeed: Sendable {
     private(set) var currentRunStartOffset: Int?
     var hasRunBoundary: Bool { currentRunStartOffset != nil }
 
+    /// Identify whether the prepared evidence has caught up to the current saved terminal history.
+    func matchesSnapshot(_ events: [String], summary: String?, history: History) -> Bool {
+        projectID == history.projectID && presentationBase == history.discardedCount &&
+            source.count == events.count && source.last == events.last && omittedSummary == summary
+    }
+
     /// Distinguish the latest run from previous saved history without discarding any events.
     var currentGroups: ArraySlice<BuildActivityGroup> { groups.dropFirst(currentRunGroupIndex) }
     var earlierGroups: ArraySlice<BuildActivityGroup> { groups.prefix(currentRunGroupIndex) }
@@ -1306,6 +1312,9 @@ struct BuildCompletionReport {
     private static let timingMarkerPrefix = Data(" · minimum ".utf8)
     let status: String
     let taskOutcome: DevelopmentTaskOutcome?
+    let deliveryLabel: String?
+    let hasSpecificationWorkRemaining: Bool
+    let hasProgressRemaining: Bool
     let activityWarning: Bool
     let unsupportedCompletionClaim: Bool
     let noWorkRecorded: Bool
@@ -1326,6 +1335,9 @@ struct BuildCompletionReport {
         status = project.buildStatus
         endReason = project.buildEndReason
         taskOutcome = project.taskOutcome
+        deliveryLabel = project.taskDeliveryLabel
+        hasSpecificationWorkRemaining = project.hasSpecificationWorkRemaining
+        hasProgressRemaining = project.hasProgressRemaining
         activityWarning = project.buildActivityWarning == true
         unsupportedCompletionClaim = project.developmentTaskRun?.outcome == .complete && project.developmentTaskRun?.observedWork != true
         noWorkRecorded = project.developmentTaskRun?.endedWithoutObservedWork == true
@@ -1370,10 +1382,12 @@ struct BuildCompletionReport {
     var clipboardText: String {
         var sections = ["Development status: \(status)"]
         if let endReason { sections.append("Development end reason: " + endReason) }
-        if let taskOutcome { sections.append("Task delivery: " + taskOutcome.label) }
+        if let deliveryLabel { sections.append("Task delivery: " + deliveryLabel) }
         if activityWarning { sections.append(Project.activityWarningDetail) }
         if unsupportedCompletionClaim { sections.append("The agent declared completion, but no successful work activity was recorded for the task turn.") }
-        if noWorkRecorded, !unsupportedCompletionClaim { sections.append("No successful work activity was recorded. Retry the original task in a fresh development session.") }
+        if noWorkRecorded, !unsupportedCompletionClaim {
+            sections.append(hasSpecificationWorkRemaining ? "No successful work activity was recorded. Review the report before continuing development from the current specification." : "No successful work activity was recorded. Retry the original task in a fresh development session.")
+        }
         if historyUnconfirmed { sections.append("Current development history is unconfirmed.") }
         if let turnCounts { sections.append("Recorded improvement turns: " + turnCounts) }
         if let timing { sections.append(timing) }

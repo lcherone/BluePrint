@@ -59,6 +59,19 @@ func testProjectRoundTrip() throws {
     precondition(project.improvementWorkItems?.first?.userPriority == true && project.improvementWorkItems?.first?.status == .completed)
     precondition(project.improvementWorkItems?.first?.effectivePriority == .high)
     precondition(ImprovementWorkItem.ordered(project.improvementWorkItems ?? []).map(\.title) == ["Fix crash", "Inspect keyboard focus", "Fix scroll hitch"])
+    let example = "```text\r\nBlueprint work item: completed | Fix crash | Example only\r\n```\r\nBlueprint work item: working | Inspect keyboard focus | Observed focus issue"
+    let exampleResults = ImprovementWorkItem.merge(example, into: project.improvementWorkItems ?? [])
+    precondition(exampleResults.first(where: { $0.title == "Fix crash" })?.status == .pending)
+    precondition(exampleResults.first(where: { $0.title == "Inspect keyboard focus" })?.status == .working)
+    let exampleNarrative = Project.readableDevelopmentReport(example)
+    precondition(exampleNarrative.contains("Blueprint work item: completed | Fix crash | Example only"))
+    precondition(exampleNarrative.contains("**Inspect keyboard focus** (Working). Observed focus issue"))
+    let reviewReport = "```text\r\nBlueprint test baseline: \"Fenced example\"\r\n```\r\nBlueprint test baseline: \"Current implementation\""
+    let parsedReview = ProductTestReport.parse(reviewReport)
+    precondition(parsedReview.records.count == 1)
+    if case let .baseline(value) = parsedReview.records[0] { precondition(value == "Current implementation") }
+    else { preconditionFailure("Expected only the unfenced Test baseline") }
+    precondition(parsedReview.narrative.contains("Fenced example") && !parsedReview.narrative.contains("Current implementation"))
     project.draft = ProjectDraft(text: "Unsent idea", images: ["/sample/.blueprint/assets/reference.png"])
     project.specificationDraft = SpecificationDraft(original: Artifact(path: ".blueprint/product.md", text: "Earlier", hash: "original"), text: "Unfinished edit")
     project.buildThread = "development-thread"
@@ -140,6 +153,10 @@ func testSuggestedNextSteps() throws {
     """
     precondition(ImprovementWorkItem.mergeSuggestions(mixedFence, turn: "fence-turn", into: []).map(\.title) == ["Valid after fence"])
     precondition(ImprovementWorkItem.removingSuggestionRecords(mixedFence).contains("Literal nested fence"))
+    let windowsFence = mixedFence.replacingOccurrences(of: "\n", with: "\r\n")
+    precondition(ImprovementWorkItem.mergeSuggestions(windowsFence, turn: "fence-turn", into: []).map(\.title) == ["Valid after fence"])
+    precondition(ImprovementWorkItem.removingSuggestionRecords(windowsFence).contains("Literal nested fence"))
+    precondition(!ImprovementWorkItem.removingSuggestionRecords(windowsFence).contains("Valid after fence"))
     var reviewed = items
     reviewed[0].status = .dismissed
     reviewed[0].priority = .low
@@ -301,6 +318,9 @@ func testSuggestedNextSteps() throws {
     let missing = first + "\nBlueprint task result: complete"
     precondition(project.recordTaskOutcome(turn: "batch-turn", state: "completed", summary: missing) == .unconfirmed)
     precondition(RecommendationBatch.results(in: first + "\n" + first).isEmpty)
+    precondition(RecommendationBatch.results(in: "````\n```\n" + first + "\n````").isEmpty)
+    precondition(RecommendationBatch.results(in: "```\n" + first + "\n```\n" + first).count == 1)
+    precondition(RecommendationBatch.results(in: "```\r\n" + first + "\r\n```\r\n" + first).count == 1)
     let completedSecond = "Blueprint finding result: \(ids[1]) | complete | Verified second fixture."
     let complete = [first, completedSecond, "Blueprint task result: complete"].joined(separator: "\n")
     precondition(project.recordTaskOutcome(turn: "batch-turn", state: "completed", summary: complete) == .complete)
@@ -582,9 +602,87 @@ func testPlanningContextAndLinks() throws {
     precondition(coverage.reportedCount == 2 && coverage.outstandingCount == coverage.entries.count - 1)
     precondition(coverage.entries.first(where: { $0.path == unindexed.path })?.status == .remaining)
     precondition(coverage.entries.first(where: { $0.path == ".blueprint/design.md" })?.status == nil)
+    coverage.record(turn: "fixture-turn", state: "completed", summary: coverageReport.replacingOccurrences(of: "\n", with: "\r\n"), evidenceAvailable: true)
+    precondition(coverage.reportedCount == 2 && coverage.entries.first(where: { $0.path == unindexed.path })?.status == .remaining)
     coverage.record(turn: "fixture-turn", state: "completed", summary: "", evidenceAvailable: false)
     precondition(coverage.reportedCount == 2)
     precondition(coverage.changedPaths(in: workbook) == [unindexed.path])
+    let edited = Artifact(path: first.path, text: "Changed confirmed requirement", hash: "edited")
+    var finalCoverage = WorkbookCoverage(artifacts: [first, second], revision: "initial")
+    finalCoverage.turnID = "final-turn"
+    finalCoverage.reconcileInventory(artifacts: [edited, unindexed], revision: "final", issue: nil)
+    let finalReport = """
+    Blueprint workbook: {"path":".blueprint/spec.md","status":"verified","detail":"Prior verification."}
+    Blueprint workbook: {"path":".blueprint/other.md","status":"verified","detail":"Prior verification."}
+    Blueprint workbook: {"path":".blueprint/audits/December review.md","status":"remaining","detail":"New outstanding requirement."}
+    """
+    finalCoverage.record(turn: "final-turn", state: "completed", summary: finalReport, evidenceAvailable: true)
+    precondition(finalCoverage.deliveryOutcome == .incomplete && finalCoverage.outstandingCount == 3)
+    precondition(finalCoverage.entries.first(where: { $0.path == first.path })?.status == .review)
+    precondition(finalCoverage.entries.first(where: { $0.path == second.path })?.status == .review)
+    precondition(finalCoverage.entries.first(where: { $0.path == unindexed.path })?.status == .remaining)
+    let finalStatus = WorkbookStatusDocument.render(finalCoverage)
+    precondition(finalStatus.contains("New outstanding requirement."))
+    precondition(finalStatus.contains("[audits/December review.md](audits/December%20review.md)"))
+    precondition(!finalStatus.contains("[other.md](other.md)"))
+    precondition(ArtifactLinkDestination.resolve(URL(string: "audits/December%20review.md")!, root: "/fixture", originatingArtifact: WorkbookStatusDocument.path) == .artifact(unindexed.path))
+    let matchingReport = finalReport.replacingOccurrences(of: "Prior verification.", with: "Matched final bytes.")
+        .replacingOccurrences(of: "\"path\":\".blueprint/spec.md\"", with: "\"path\":\".blueprint/spec.md\",\"hash\":\"edited\"")
+    finalCoverage.record(turn: "final-turn", state: "completed", summary: matchingReport, evidenceAvailable: true)
+    precondition(finalCoverage.entries.first(where: { $0.path == first.path })?.status == .verified)
+    precondition(finalCoverage.outstandingCount == 2)
+    precondition(finalCoverage.changedPaths(in: [edited, unindexed]).isEmpty)
+    precondition(finalCoverage.changedPaths(in: [first, unindexed]) == [first.path])
+    let explicitDigestReport = matchingReport.replacingOccurrences(of: "\"hash\":\"edited\"", with: "\"sha256\":\"edited\"")
+    finalCoverage.record(turn: "final-turn", state: "completed", summary: explicitDigestReport, evidenceAvailable: true)
+    precondition(finalCoverage.entries.first(where: { $0.path == first.path })?.status == .verified)
+    let conflictingDigestReport = explicitDigestReport.replacingOccurrences(of: "\"sha256\":\"edited\"", with: "\"sha256\":\"edited\",\"hash\":\"conflicting\"")
+    finalCoverage.record(turn: "final-turn", state: "completed", summary: conflictingDigestReport, evidenceAvailable: true)
+    precondition(finalCoverage.entries.first(where: { $0.path == first.path })?.status == .review)
+    var unavailableCoverage = WorkbookCoverage(artifacts: [first], revision: "initial")
+    unavailableCoverage.turnID = "final-turn"
+    unavailableCoverage.reconcileInventory(artifacts: [], revision: "initial", issue: "Unreadable workbook")
+    unavailableCoverage.record(turn: "final-turn", state: "completed", summary: finalReport, evidenceAvailable: true)
+    precondition(unavailableCoverage.deliveryOutcome == .incomplete && unavailableCoverage.summary.contains("Unreadable workbook"))
+    let checklist = Artifact(path: ".blueprint/checklist.md", text: "# Confirmed requirements\n- [ ] **REQ-01: First feature**\n- [ ] **REQ-02: Second feature**\n\n```md\n- [ ] **EX-01: Example only**\n```\n\n## Historical proposal\n- [ ] **OLD-01: Deferred work**", hash: "checklist")
+    let windowsChecklist = Artifact(path: checklist.path, text: checklist.text.replacingOccurrences(of: "\n", with: "\r\n"), hash: "windows-checklist")
+    let windowsCoverage = WorkbookCoverage(artifacts: [windowsChecklist], revision: "windows")
+    precondition(windowsCoverage.entries.first?.requiredCriterionIDs == ["REQ-01", "REQ-02"])
+    let windowsRequirements = ProductTestRequirementEvidence(revision: "windows", artifacts: [windowsChecklist])
+    precondition(windowsRequirements.confirms(path: checklist.path, section: ["Confirmed requirements"], quote: "- [ ] **REQ-01: First feature**\r\n- [ ] **REQ-02: Second feature**", revision: "windows"))
+    precondition(!windowsRequirements.confirms(path: checklist.path, section: ["Confirmed requirements"], quote: "- [ ] **EX-01: Example only**", revision: "windows"))
+    var criterionCoverage = WorkbookCoverage(artifacts: [checklist], revision: "criteria")
+    criterionCoverage.turnID = "criterion-turn"
+    let oneVerified = #"Blueprint workbook: {"path":".blueprint/checklist.md","status":"verified","detail":"First feature passed.","criteria":[{"id":"REQ-01","status":"verified","evidence":"Fixture verified."}]}"#
+    criterionCoverage.record(turn: "criterion-turn", state: "completed", summary: oneVerified, evidenceAvailable: true)
+    precondition(criterionCoverage.deliveryOutcome == .incomplete && criterionCoverage.outstandingCriterionCount == 1)
+    precondition(criterionCoverage.entries.first?.criteria?.contains(where: { $0.id == "REQ-02" && $0.status == .review }) == true)
+    precondition(WorkbookStatusDocument.render(criterionCoverage).contains("REQ-02"))
+    precondition(criterionCoverage.entries.first?.openCriteria.map(\.id) == ["REQ-02"])
+    precondition(WorkbookCoverage.criterionTitle("REQ-02", in: checklist) == "Second feature")
+    precondition(WorkbookCoverage.criterionTitle("EX-01", in: checklist) == nil)
+    let checkedChecklist = Artifact(path: checklist.path, text: checklist.text.replacingOccurrences(of: "[ ] **REQ-", with: "[x] **REQ-"), hash: "checked")
+    var continuationCoverage = WorkbookCoverage(artifacts: [checkedChecklist], revision: "continuation", priorCoverage: criterionCoverage)
+    continuationCoverage.turnID = "continuation-turn"
+    precondition(continuationCoverage.entries.first?.requiredCriterionIDs == ["REQ-01", "REQ-02"])
+    continuationCoverage.record(turn: "continuation-turn", state: "completed", summary: oneVerified, evidenceAvailable: true)
+    precondition(continuationCoverage.deliveryOutcome == .incomplete && continuationCoverage.outstandingCriterionCount == 1)
+    precondition(WorkbookCoverage.instruction([checkedChecklist], priorCoverage: criterionCoverage).contains("REQ-01, REQ-02"))
+    let retired = Artifact(path: checklist.path, text: "# Historical proposal\n- [x] **REQ-01: First feature**\n- [x] **REQ-02: Second feature**", hash: "retired")
+    precondition(WorkbookCoverage(artifacts: [retired], revision: "retired", priorCoverage: criterionCoverage).entries.first?.requiredCriterionIDs == nil)
+    let allVerified = #"Blueprint workbook: {"path":".blueprint/checklist.md","status":"verified","detail":"Both features passed.","criteria":[{"id":"REQ-01","status":"verified","evidence":"Fixture verified."},{"id":"REQ-02","status":"verified","evidence":"Second fixture verified."}]}"#
+    criterionCoverage.record(turn: "criterion-turn", state: "completed", summary: allVerified, evidenceAvailable: true)
+    precondition(criterionCoverage.deliveryOutcome == .complete && criterionCoverage.outstandingCriterionCount == 0)
+    criterionCoverage.record(turn: "criterion-turn", state: "completed", summary: "````\n```\n" + allVerified + "\n````", evidenceAvailable: true)
+    precondition(criterionCoverage.deliveryOutcome == .unconfirmed && criterionCoverage.outstandingCriterionCount == 2)
+    criterionCoverage.record(turn: "criterion-turn", state: "completed", summary: "```\n" + allVerified + "\n```\n" + allVerified, evidenceAvailable: true)
+    precondition(criterionCoverage.deliveryOutcome == .complete)
+    let conflictingUnchanged = allVerified.replacingOccurrences(of: "\"path\":\".blueprint/checklist.md\"", with: "\"path\":\".blueprint/checklist.md\",\"hash\":\"one\",\"sha256\":\"two\"")
+    criterionCoverage.record(turn: "criterion-turn", state: "completed", summary: conflictingUnchanged, evidenceAvailable: true)
+    precondition(criterionCoverage.deliveryOutcome == .incomplete)
+    let duplicateCriterion = allVerified.replacingOccurrences(of: "REQ-02", with: "REQ-01")
+    criterionCoverage.record(turn: "criterion-turn", state: "completed", summary: duplicateCriterion, evidenceAvailable: true)
+    precondition(criterionCoverage.deliveryOutcome == .incomplete)
     let renderedCoverage = WorkbookStatusDocument.render(coverage)
     precondition(WorkbookStatusDocument.isManaged(renderedCoverage) && !WorkbookStatusDocument.isManaged(renderedCoverage + "User edit"))
     precondition(renderedCoverage.contains("Outstanding work and review") && renderedCoverage.contains("December review.md"))
@@ -814,8 +912,8 @@ func testPlanningContextAndLinks() throws {
     precondition(htmlPage.contains("concept.html"))
     var outcomeProject = Project(name: "Outcome fixture", root: "/fixture")
     outcomeProject.recordDevelopmentUpdate(turnID: "long-scope", title: "Task", state: "completed", summary: "Completed repair. Verification passed. " + String(repeating: "details ", count: 1500) + "Final signature verified.", scope: String(repeating: "Scope only. ", count: 2000))
-    let previewBody = String(repeating: "Verified change. ", count: 22) + "\n**" + String(repeating: "Long heading", count: 12) + "**"
-    let previewReport = Message(role: "development", text: String(repeating: "Exact full report. ", count: 60), developmentOutcome: previewBody)
+    let previewBody = String(repeating: "Verified change. ", count: 64) + "\n**" + String(repeating: "Long heading", count: 24) + "**"
+    let previewReport = Message(role: "development", text: String(repeating: "Exact full report. ", count: 100), developmentOutcome: previewBody)
     precondition(previewReport.developmentPreview?.hasSuffix("\n\n…") == true)
     precondition(previewReport.developmentPreview?.contains("**") == false && previewReport.developmentOutcome == previewBody)
     var presentationProject = Project(name: "Report presentation", root: "/fixture")
@@ -836,6 +934,27 @@ func testPlanningContextAndLinks() throws {
                                                 summary: "Verified the selected typography.", taskOutcome: .complete)
     let namedReport = presentationProject.messages.last!
     precondition(DevelopmentReportPresentation(message: namedReport, preview: namedReport.text)?.title == "Review typography")
+    var incremental = Project(name: "Incremental specification", root: "/fixture")
+    incremental.buildStatus = "Completed"
+    incremental.developmentTaskRun = DevelopmentTaskRun(brief: nil, referenceImages: [], includeRoutines: false, turnID: "incremental", outcome: .incomplete, observedWork: true)
+    incremental.recordDevelopmentUpdate(turnID: "incremental", title: "Development task: Build current specification", state: "completed", summary: "Updated the workbook. Additional acceptance remains.", taskOutcome: .incomplete)
+    precondition(incremental.taskOutcome == .incomplete && incremental.developmentDisplayStatus == "Work remaining")
+    precondition(incremental.hasSpecificationWorkRemaining && !incremental.canRetryDevelopmentTask)
+    let incrementalMessage = incremental.messages.last!
+    let incrementalPresentation = DevelopmentReportPresentation(message: incrementalMessage, preview: incrementalMessage.text)!
+    precondition(incrementalPresentation.deliveryLabel == "Work remaining" && incrementalPresentation.hasProgressRemaining)
+    precondition(incrementalMessage.text.contains("Task incomplete") && incrementalMessage.developmentReaderText.contains("Work remaining"))
+    var legacyIncremental = incrementalMessage
+    legacyIncremental.developmentSpecificationBuild = nil
+    legacyIncremental.developmentObservedWork = nil
+    precondition(DevelopmentReportPresentation(message: legacyIncremental, preview: legacyIncremental.text)?.deliveryLabel == "Work remaining")
+    var resolvedItem = ImprovementWorkItem(title: "Previously resolved finding", status: .completed)
+    incremental.improvementWorkItems = [resolvedItem]
+    incremental.developmentTaskRun = DevelopmentTaskRun(brief: "Implement the finding", referenceImages: [], includeRoutines: false, turnID: "scoped", outcome: .incomplete, observedWork: true, workItemID: resolvedItem.id)
+    precondition(!incremental.canRetryDevelopmentTask)
+    resolvedItem.status = .pending
+    incremental.improvementWorkItems = [resolvedItem]
+    precondition(incremental.canRetryDevelopmentTask && incremental.developmentDisplayStatus == "Work remaining")
     presentationProject.recordDevelopmentUpdate(turnID: "warned", title: "Review typography", state: "completed",
                                                 summary: "Delivered", taskOutcome: .complete, activityWarning: true)
     presentationProject.recordDevelopmentUpdate(turnID: "warned", title: "Review typography", state: "completed",
@@ -856,6 +975,15 @@ func testPlanningContextAndLinks() throws {
     precondition(progress.steps.map(\.status) == [.pending])
     for index in 0..<6 { progress.recordUpdate("Milestone \(index)") }
     precondition(progress.updates.count == 4 && progress.updates.first == "Milestone 2")
+    progress.recordActivity(["type": "fileChange", "status": "completed"], namedPaths: [".blueprint/index.md", ".blueprint/state.md"], failed: false)
+    progress.recordActivity(["type": "fileChange", "status": "completed"], namedPaths: [".blueprint/index.md"], failed: false)
+    progress.recordActivity(["type": "commandExecution", "status": "completed", "command": "./scripts/build.sh", "exitCode": 0], namedPaths: [], failed: false)
+    progress.recordActivity(["type": "commandExecution", "status": "completed", "command": "./scripts/test.sh model", "exitCode": 1], namedPaths: [], failed: true)
+    precondition(progress.observedWork?.changeEvents == 2 && progress.observedWork?.recentPaths == [".blueprint/state.md", ".blueprint/index.md"])
+    precondition(progress.observedWork?.recognizedChecks == 2 && progress.observedWork?.confirmedChecks == 1 && progress.observedWork?.confirmedBuilds == 1 && progress.observedWork?.failures == 1)
+    let beforeInspection = progress
+    progress.recordActivity(["type": "commandExecution", "status": "completed", "command": "ls", "exitCode": 0], namedPaths: [], failed: false)
+    precondition(progress == beforeInspection, "Routine inspection must not redraw the user-facing progress record")
     presentationProject.recordDevelopmentUpdate(turnID: "progress-turn", title: "Progress fixture", state: "interrupted", summary: "Stopped", progress: progress)
     let progressReport = presentationProject.messages.last!
     precondition(progressReport.id == progress.id && progressReport.developmentProgress == progress)
@@ -872,6 +1000,11 @@ func testPlanningContextAndLinks() throws {
     let decodedOutcome = try JSONDecoder().decode(Project.self, from: encodedOutcome)
     precondition(decodedOutcome.messages.first?.developmentOutcome?.contains("Final signature verified") == true)
     precondition(DevelopmentTaskOutcome.reported(in: "Diagnosis delivered.\nBlueprint task result: complete") == .complete)
+    precondition(DevelopmentTaskOutcome.reported(in: "Example only.\n```\nBlueprint task result: complete") == .unconfirmed)
+    precondition(DevelopmentTaskOutcome.reported(in: "```\nBlueprint task result: blocked\n```\nDiagnosis delivered.\nBlueprint task result: complete") == .complete)
+    precondition(DevelopmentTaskOutcome.reported(in: "```\r\nBlueprint task result: blocked\r\n```\r\nDiagnosis delivered.\r\nBlueprint task result: complete") == .complete)
+    precondition(Project.readableDevelopmentReport("```text\nBlueprint task result: blocked\n```\nDiagnosis delivered.\nBlueprint task result: complete").contains("Blueprint task result: blocked"))
+    precondition(!Project.readableDevelopmentReport("Diagnosis delivered.\r\nBlueprint task result: complete").contains("Blueprint task result: complete"))
     precondition(DevelopmentTaskOutcome.reported(in: "Outstanding requirements.\nBlueprint task result: incomplete") == .incomplete)
     precondition(DevelopmentTaskOutcome.reported(in: "Access unavailable.\nBlueprint task result: blocked") == .blocked)
     for invalid in ["No work done.", "Blueprint task result: complete", "Report\nBlueprint task result: complete\nBlueprint task result: blocked", "Report\nBlueprint task result: complete\nRemaining work"] {
@@ -1526,6 +1659,11 @@ func testSustainedImprovementTiming() throws {
     """
     let citedReport = repeatedReport + "\n" + citationFooter
     precondition(ImprovementTiming.marker(in: citedReport) == "progress")
+    precondition(ImprovementTiming.marker(in: citedReport.replacingOccurrences(of: "\n", with: "\r\n")) == "progress")
+    precondition(ImprovementTiming.marker(in: "Example only.\n```\nBlueprint routine result: progress") == nil)
+    precondition(ImprovementTiming.marker(in: "Example only.\n```\nBlueprint routine result: progress\n" + citationFooter) == nil)
+    precondition(DevelopmentTaskOutcome.reported(in: "Delivered.\nBlueprint task result: complete\n" + citationFooter) == .complete)
+    precondition(DevelopmentTaskOutcome.reported(in: "Delivered.\nBlueprint task result: complete\n" + citationFooter + "\nExtra text") == .unconfirmed)
     let spacedCitedReport = repeatedReport + "\n \t\n" + citationFooter
     precondition(ImprovementTiming.marker(in: spacedCitedReport) == "progress")
     precondition(verified.description(summary: spacedCitedReport).hasSuffix("agent reported progress"))

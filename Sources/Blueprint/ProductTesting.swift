@@ -34,6 +34,14 @@ struct ProductTestConfiguration: Codable, Equatable {
         return nil
     }
 
+    /// Count unresolved findings whose known artifact cannot be compared under these exclusions.
+    func retestExclusionMismatchCount(findings: [ProductTestFinding]) -> Int {
+        let current = Set(exclusions.map { $0.lowercased() })
+        return findings.filter { finding in
+            !finding.resolved && finding.observedArtifact.map { $0.exclusions != current } == true
+        }.count
+    }
+
     var valid: Bool {
         (mode != .focused || !focus.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) && exclusionError == nil
     }
@@ -322,6 +330,16 @@ struct ProductTestRun: Codable, Identifiable, Equatable {
         Set(checks.filter { $0.status == .blocked && $0.id.hasPrefix("retest-") &&
             $0.evidence.contains(ProductTestReport.retestRejectionPrefix) }.map { String($0.id.dropFirst("retest-".count)) })
     }
+    /// Identify rejected resolutions whose saved artifact can still satisfy the original finding.
+    func reapplicableRetestKeys(findings: [ProductTestFinding]) -> Set<String> {
+        guard !baseline.isEmpty, let artifact = artifactIdentity, threadID != nil, turnID != nil else { return [] }
+        let rejected = rejectedRetestKeys
+        return Set(findings.compactMap { finding in
+            guard rejected.contains(finding.key), !finding.resolved, finding.runID != id,
+                  finding.observedArtifact.map({ artifact.isChange(from: $0) }) ?? true else { return nil }
+            return finding.key
+        })
+    }
     var copiedFiles: Int?
     var specialistCount: Int?
     var requirementHashes: [String: String]?
@@ -466,20 +484,44 @@ enum ProductTestReport {
         case check(Check), finding(Finding), baseline(String), retest(Retest)
     }
 
+    /// Explain which required part of an attributed retest could not be verified.
+    static func retestValidationIssue(run: ProductTestRun, finding: ProductTestFinding, report: Retest, check: ProductTestCheck?) -> String? {
+        guard !run.baseline.isEmpty else { return "the run has no recorded baseline." }
+        guard let tested = run.artifactIdentity else { return "the tested artifact fingerprint is unavailable." }
+        if report.result == "resolved", let original = finding.observedArtifact {
+            guard tested.exclusions == original.exclusions else {
+                return "the snapshot exclusions differ from the original finding. Review the exclusion policy before retesting."
+            }
+            guard tested.isChange(from: original) else {
+                return "the original and tested artifacts are unchanged or the original fingerprint is invalid."
+            }
+        }
+        guard tested.matchesFingerprint(report.artifactFingerprint) else {
+            return "the retest report does not identify the current artifact."
+        }
+        guard let check else { return "the matching acceptance check is missing." }
+        guard tested.matchesFingerprint(check.artifactFingerprint) else {
+            return "the acceptance check does not identify the current artifact."
+        }
+        guard check.acceptance == finding.acceptance else {
+            return "the acceptance criterion does not match the original finding."
+        }
+        guard report.method == .runtime || report.method == .automated, check.method == report.method else {
+            return "the report and check need the same runtime or automated verification method."
+        }
+        let expected: ProductTestCheck.Status = report.result == "resolved" ? .passed : .issue
+        guard check.status == expected else { return "the acceptance check did not report the required result." }
+        return nil
+    }
+
     /// Limit structured records and ignore quoted or fenced protocol examples.
     static func parse(_ text: String) -> (records: [Record], narrative: String) {
         var records: [Record] = []
         var narrative: [String] = []
-        var fence: Character?
-        for line in text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
-                if fence == nil { fence = trimmed.first }
-                else if fence == trimmed.first { fence = nil }
-                narrative.append(line)
-                continue
-            }
-            guard fence == nil, records.count < 500, line.utf8.count < 24_000 else { narrative.append(line); continue }
+        let eligible = Set(MarkdownBlocks.unfencedLines(text).map(\.offset))
+        for (offset, raw) in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated() {
+            let line = String(raw)
+            guard eligible.contains(offset), records.count < 500, line.utf8.count < 24_000 else { narrative.append(line); continue }
             if let check: Check = decode(line, prefix: checkPrefix), validKey(check.id), valid(check.title, limit: 200),
                check.status == .pending || (check.method != nil && valid(check.evidence ?? "", limit: 4000)) {
                 records.append(.check(check))
@@ -596,7 +638,11 @@ enum ProductTestReport {
         let openFindings = findings.filter { !$0.resolved }
         let known = openFindings.map { finding in
             let original = ProductTestArtifactIdentity.canonicalFingerprint(finding.observedArtifact?.fingerprint) ?? "Unavailable (historical finding)"
-            return "- \(finding.key) | \(finding.title) | Original artifact: \(original) | Acceptance: \(finding.acceptance)"
+            let comparable = finding.observedArtifact.map { prior in
+                prior.exclusions == Set(run.configuration.exclusions.map { $0.lowercased() })
+                    ? "matching snapshot exclusions" : "different snapshot exclusions; resolution cannot be applied"
+            } ?? "original exclusions unavailable"
+            return "- \(finding.key) | \(finding.title) | Original artifact: \(original) | \(comparable) | Acceptance: \(finding.acceptance)"
         }.joined(separator: "\n")
         let knownContext = known.utf8.count > 20_000 ? "\(PlannerContext.bounded(known, bytes: 20_000))\nRead the complete .blueprint/test-findings.md in the copied workbook for remaining finding IDs and full evidence." : known
         return """
@@ -633,7 +679,7 @@ enum ProductTestReport {
         Category must be defect, incomplete, improvement, feature, or observation. Priority must be high, normal, or low. Cite a confirmed requirement or explicitly approved design using all three requirement fields. Supply the exact workbook-relative path, every heading from the document root to the containing section (without Markdown heading markers), and a verbatim quote from that section’s own text. Use an explicitly active requirement section or the exact current Selected design line. Historical, superseded, deferred, exploratory and proposed sections are ineligible, including their descendants. Omit the citation when authority or provenance is unclear. Unconfirmed hypotheses use observation. Propose useful new functionality as feature. A finding is a report, not permission to implement.
         Blueprint test retest: {"key":"existing-finding-key","result":"resolved","method":"runtime","evidence":"Actual new artifact and reproduced acceptance check result","artifactFingerprint":"tested product artifact fingerprint"}
         Blueprint test check: {"id":"retest-existing-finding-key","title":"Verify the finding","status":"passed","method":"runtime","artifactFingerprint":"tested product artifact fingerprint","acceptance":"Full recorded acceptance criterion","evidence":"Reproduction steps, tested target and observed passing result"}
-        Retest result is resolved, open, or blocked. Only report resolved when actual runtime or automated evidence verifies the acceptance check on the tested artifact. First report the baseline and a passed check with ID retest-<finding key>, using the same verification method and artifactFingerprint. In the check's acceptance field quote the finding's full acceptance criterion verbatim. In evidence describe how the recorded reproduction steps were exercised, the tested target and the observed passing result. If the original finding has an observed artifact identity, a resolved retest must exercise a comparable changed artifact. For an older finding without that identity, verify the full recorded acceptance criterion on the identified current artifact and report resolved if it passes; disclose that the original artifact identity is unavailable and do not claim a before-and-after reproduction. For existing findings, report the retest record and matching check instead of emitting a new finding record when the acceptance check passed or was blocked. Report open only when the issue is actually observed on the tested artifact, and use blocked when verification is unavailable. Finalize with a concise human-readable report of checked, passed, issue, blocked, inapplicable and outstanding work, baseline and actual specialist participation. If the requested scope cannot be completed, leave the unresolved checks visible.
+        Retest result is resolved, open, or blocked. Only report resolved when actual runtime or automated evidence verifies the acceptance check on the tested artifact. First report the baseline and a passed check with ID retest-<finding key>, using the same verification method and artifactFingerprint. In the check's acceptance field quote the finding's full acceptance criterion verbatim. In evidence describe how the recorded reproduction steps were exercised, the tested target and the observed passing result. If the original finding has an observed artifact identity, a resolved retest must exercise a comparable changed artifact. For an older finding without that identity, verify the full recorded acceptance criterion on the identified current artifact and report resolved if it passes; disclose that the original artifact identity is unavailable and do not claim a before-and-after reproduction. For existing findings, report the retest record and matching check instead of emitting a new finding record when the acceptance check passed or was blocked. Report open only when the issue is actually observed on the tested artifact. To reopen a resolved finding, report the baseline and a matching retest-<finding key> check with status issue, the exact acceptance criterion, and the same runtime or automated method and verified artifact fingerprint as the retest record. Use blocked when verification is unavailable. Finalize with a concise human-readable report of checked, passed, issue, blocked, inapplicable and outstanding work, baseline and actual specialist participation. If the requested scope cannot be completed, leave the unresolved checks visible.
         """
     }
 }

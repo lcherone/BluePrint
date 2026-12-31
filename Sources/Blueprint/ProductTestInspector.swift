@@ -40,6 +40,10 @@ struct ProductTestInspector: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    if !ws.testingProduct {
+                        reviewSetup
+                        Divider()
+                    }
                     if let notice = ws.productTestNotice { noticeView(notice) }
                     if ws.project?.productTestWorkbookPending == true {
                         VStack(alignment: .leading, spacing: 4) {
@@ -54,6 +58,10 @@ struct ProductTestInspector: View {
                             }
                         }
                     }
+                    if !ws.productTestFindings.isEmpty {
+                        findingList(viewingHistory: review?.isHistorical == true)
+                        Divider()
+                    }
                     if let review {
                         runEvidence(review)
                     } else {
@@ -63,10 +71,6 @@ struct ProductTestInspector: View {
                             Text("Specialist agents examine the running app, check its features and design, and record improvements in your specification.")
                                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }.padding(.vertical, 16)
-                    }
-                    if !ws.productTestFindings.isEmpty {
-                        if review != nil { Divider() }
-                        findingList(viewingHistory: review?.isHistorical == true)
                     }
                 }.padding(14)
             }
@@ -95,11 +99,11 @@ struct ProductTestInspector: View {
         } message: {
             Text("The private capture is missing or invalid. Discard it or collect a new capture in Test.")
         }
-        .confirmationDialog("Approve \(approvalIDs.count) current project findings?", isPresented: $confirmApproval, titleVisibility: .visible) {
-            Button("Approve and queue \(approvalIDs.count)") { ws.approveProductTestFindings(approvalIDs) }
+        .confirmationDialog("Add \(approvalIDs.count) current project findings to the development queue?", isPresented: $confirmApproval, titleVisibility: .visible) {
+            Button("Add to development queue") { ws.approveProductTestFindings(approvalIDs) }
             Button("Cancel", role: .cancel) { }
         } message: {
-            Text(approvalIDs.compactMap { id in ws.productTestFindings.first { $0.id == id }?.title }.joined(separator: "\n") + "\n\nRelated findings may run together in batches of up to five.")
+            Text(approvalIDs.compactMap { id in ws.productTestFindings.first { $0.id == id }?.title }.joined(separator: "\n") + "\n\nRelated findings may run together in batches of up to five. Approved findings may start automatically when development is idle.")
         }
     }
 
@@ -121,57 +125,82 @@ struct ProductTestInspector: View {
             if ws.testingProduct {
                 HStack(alignment: .top, spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(ws.productTestActivity).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text(ws.productTestActivity).font(.caption).foregroundStyle(.secondary).lineLimit(3)
                 }
-            } else {
-                Text("Current project · isolated snapshot · up to \(configuration.agentLimit) specialists").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if ws.building || ws.startingBuild { Text("Wait for the current build to finish before testing.").font(.caption).foregroundStyle(.secondary) }
-                Picker("Review mode", selection: $configuration.mode) {
-                    ForEach(ProductTestConfiguration.Mode.allCases) { mode in Text(mode.rawValue).tag(mode) }
-                }.labelsHidden().accessibilityLabel("Review mode")
-                if configuration.mode == .focused {
-                    TextField("Screen, journey or discipline", text: $configuration.focus)
+            }
+        }.padding(14)
+    }
+
+    /// Keep lengthy review setup inside the same scrolling surface as results, with Run and Stop pinned above it.
+    private var reviewSetup: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Current project · isolated snapshot · up to \(configuration.agentLimit) specialists").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if ws.building || ws.startingBuild { Text("Wait for the current build to finish before testing.").font(.caption).foregroundStyle(.secondary) }
+            Picker("Review mode", selection: $configuration.mode) {
+                ForEach(ProductTestConfiguration.Mode.allCases) { mode in Text(mode.rawValue).tag(mode) }
+            }.labelsHidden().accessibilityLabel("Review mode")
+            if configuration.mode == .focused {
+                TextField("Screen, journey or discipline", text: $configuration.focus)
+            }
+            if configuration.mode == .retest {
+                let mismatches = configuration.retestExclusionMismatchCount(findings: ws.productTestFindings)
+                if mismatches > 0 {
+                    Label(mismatches == 1
+                          ? "One finding has different original snapshot exclusions."
+                          : "\(mismatches) findings have different original snapshot exclusions.", systemImage: "exclamationmark.triangle")
+                        .font(.caption).foregroundStyle(BlueprintForm.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Review the exclusions in Configure review. These findings cannot be resolved until a comparable artifact is tested.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                if ws.latestProductTest?.rejectedRetestKeys.isEmpty == false {
+            }
+            if let run = ws.latestProductTest, !run.rejectedRetestKeys.isEmpty {
+                let reapplicable = run.reapplicableRetestKeys(findings: ws.productTestFindings)
+                if !reapplicable.isEmpty {
                     Button("Reapply saved retests") { Task { await ws.reapplyProductTestRetests() } }
                         .buttonStyle(.bordered).disabled(!ws.canReapplyProductTestRetests)
                 }
-                if let run = ws.latestProductTest, [.partial, .interrupted, .failed].contains(run.status), !run.checks.isEmpty {
-                    Button("Continue remaining checks") { Task {
-                        var continued = run.configuration
-                        continued.snapshotExclusions = configuration.snapshotExclusions
-                        await ws.startProductTest(continued, continuing: true)
-                    } }
-                        .buttonStyle(.borderless).disabled(!ws.canStartProductTest || configuration.exclusionError != nil)
+                let fresh = run.rejectedRetestKeys.count - reapplicable.count
+                if fresh > 0 {
+                    Text(fresh == 1 ? "One rejected resolution needs a new comparable review." : "\(fresh) rejected resolutions need a new comparable review.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                DisclosureGroup("Configure review", isExpanded: $configure) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Stepper("Up to \(configuration.agentLimit) specialists", value: $configuration.specialists, in: 1...24)
-                        Picker("Time budget", selection: $configuration.minutes) {
-                            Text("No limit").tag(0)
-                            Text("15 minutes").tag(15)
-                            Text("30 minutes").tag(30)
-                            Text("1 hour").tag(60)
-                            Text("2 hours").tag(120)
-                        }
-                        Text("Test environment and launch instructions").font(.caption).foregroundStyle(.secondary)
-                        BlueprintEditor(text: $configuration.environment, placeholder: "Safe fixture, launch command or local test environment…")
-                            .frame(height: 70).accessibilityLabel("Test environment and launch instructions")
-                        Text("Exclude local-only files or folders").font(.caption).foregroundStyle(.secondary)
-                        BlueprintEditor(text: Binding(get: { configuration.snapshotExclusions ?? "" }, set: { configuration.snapshotExclusions = $0 }), placeholder: "One project-relative path per line")
-                            .frame(height: 60).accessibilityLabel("Test snapshot exclusions")
-                        Text("List each credential or private folder before starting. Folder paths cover everything inside. Unlisted custom secrets may be copied.")
-                            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        if let error = configuration.exclusionError {
-                            Text(error).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
-                        }
-                        Text("Additional instructions").font(.caption).foregroundStyle(.secondary)
-                        BlueprintEditor(text: $configuration.instructions, placeholder: "Specific scenarios or constraints…")
-                            .frame(height: 70).accessibilityLabel("Additional review instructions")
-                    }.padding(.top, 8)
-                }.font(.caption)
             }
-        }.padding(14)
+            if let run = ws.latestProductTest, [.partial, .interrupted, .failed].contains(run.status), !run.checks.isEmpty {
+                Button("Continue remaining checks") { Task {
+                    var continued = run.configuration
+                    continued.snapshotExclusions = configuration.snapshotExclusions
+                    await ws.startProductTest(continued, continuing: true)
+                } }
+                    .buttonStyle(.borderless).disabled(!ws.canStartProductTest || configuration.exclusionError != nil)
+            }
+            DisclosureGroup("Configure review", isExpanded: $configure) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Stepper("Up to \(configuration.agentLimit) specialists", value: $configuration.specialists, in: 1...24)
+                    Picker("Time budget", selection: $configuration.minutes) {
+                        Text("No limit").tag(0)
+                        Text("15 minutes").tag(15)
+                        Text("30 minutes").tag(30)
+                        Text("1 hour").tag(60)
+                        Text("2 hours").tag(120)
+                    }
+                    Text("Test environment and launch instructions").font(.caption).foregroundStyle(.secondary)
+                    BlueprintEditor(text: $configuration.environment, placeholder: "Safe fixture, launch command or local test environment…")
+                        .frame(height: 70).accessibilityLabel("Test environment and launch instructions")
+                    Text("Exclude local-only files or folders").font(.caption).foregroundStyle(.secondary)
+                    BlueprintEditor(text: Binding(get: { configuration.snapshotExclusions ?? "" }, set: { configuration.snapshotExclusions = $0 }), placeholder: "One project-relative path per line")
+                        .frame(height: 60).accessibilityLabel("Test snapshot exclusions")
+                    Text("List each credential or private folder before starting. Folder paths cover everything inside. Unlisted custom secrets may be copied.")
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if let error = configuration.exclusionError {
+                        Text(error).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text("Additional instructions").font(.caption).foregroundStyle(.secondary)
+                    BlueprintEditor(text: $configuration.instructions, placeholder: "Specific scenarios or constraints…")
+                        .frame(height: 70).accessibilityLabel("Additional review instructions")
+                }.padding(.top, 8)
+            }.font(.caption)
+        }
     }
 
     /// Present all evidence together for the resolved run.
@@ -266,18 +295,26 @@ struct ProductTestInspector: View {
     private func findingList(viewingHistory: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Current project findings · \(findings.count)").font(.headline)
+                Text("Findings to review · \(findings.count)").font(.headline)
                     .fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
                 Spacer()
-                Toggle("All", isOn: $showAllFindings).toggleStyle(.checkbox).font(.caption)
+                Toggle("Include closed", isOn: $showAllFindings).toggleStyle(.checkbox).font(.caption)
             }
             if viewingHistory {
                 Text("Approvals apply to current project findings. The historical report is read-only.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            Text(eligible.isEmpty ? "No findings currently ready to add to development. Expand a finding to see its status and next steps." : "\(eligible.count) findings ready to add to development. Expand each finding to review the evidence and proposed change.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if !eligible.isEmpty {
-                Button("Approve \(eligible.count) \(eligible.count == 1 ? "finding" : "findings")…") { approvalIDs = eligible; confirmApproval = true }
+                Button("Add \(eligible.count) \(eligible.count == 1 ? "finding" : "findings") to queue…") { approvalIDs = eligible; confirmApproval = true }
                     .buttonStyle(.bordered).disabled(!ws.canApproveRecommendations)
+            }
+            if findings.contains(where: { !$0.resolved && recommendations[$0.id]?.status == .completed }) {
+                Button("Prepare retest of completed work") { configuration.mode = .retest }
+                    .buttonStyle(.borderless).font(.caption)
+                Text("Run a retest to confirm whether completed development resolved the findings.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             ForEach(findings) { finding in
                 let recommendation = recommendations[finding.id]
@@ -330,9 +367,9 @@ struct ProductTestInspector: View {
                                     Button("Reopen") { ws.dismissProductTestFinding(finding.id, dismissed: false) }.buttonStyle(.borderless)
                                 } else if !finding.resolved, ws.canQueueRecommendationForAutomaticPlanning(recommendation) {
                                     Button("Dismiss") { ws.dismissProductTestFinding(finding.id, dismissed: true) }.buttonStyle(.borderless)
-                                    Button("Approve") { ws.approveProductTestFindings([finding.id]) }
+                                    Button("Add to queue…") { approvalIDs = [finding.id]; confirmApproval = true }
                                         .blueprintPrimaryAction().disabled(!ws.canApproveRecommendations)
-                                        .accessibilityLabel("Approve current project finding: \(finding.title)")
+                                        .accessibilityLabel("Add current project finding to queue: \(finding.title)")
                                 }
                             }.font(.caption)
                         }
@@ -413,9 +450,9 @@ struct ProductTestInspector: View {
         let state: String
         if recommendation?.status == .dismissed { state = "Dismissed" }
         else if finding.resolved { state = "Resolved by retest" }
-        else if recommendation?.status == .completed { state = "Retest outstanding" }
+        else if recommendation?.status == .completed { state = "Development complete · retest needed" }
         else if ws.isRecommendationReserved(finding.id) { state = "Development queued" }
-        else if finding.confirmedRequirement || finding.approved { state = "Confirmed work" }
+        else if finding.confirmedRequirement || finding.approved { state = "Confirmed work · ready for review" }
         else { state = finding.category.label }
         return finding.priority.rawValue.capitalized + " · " + state
     }

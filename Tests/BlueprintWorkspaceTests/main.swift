@@ -62,6 +62,56 @@ struct SuspendingClock {
         try FileManager.default.removeItem(at: deny)
         workspace.error = nil
         print("Workspace continued a timed routine after unsupported progress claims until the allowance paused")
+        let markerOffset = activityEnd(workspace.project)
+        let markerRecovery = ImprovementRoutine(name: "Fixture marker recovery", prompt: "mock bare marker recovery", automatic: false, passes: 1, minimumWorkingMinutes: 60)
+        await workspace.runRoutine(markerRecovery)
+        try await until("bare marker recovery continues with substantive work") { !workspace.busy }
+        let markerEvents = activity(workspace.project, since: markerOffset)
+        precondition(markerEvents.filter { $0.hasPrefix("Improvement started") }.count == 3)
+        precondition(workspace.project?.messages.last?.text.contains("Recovered useful work.") == true)
+        precondition(workspace.project?.improvementSequenceStatus == "Paused")
+        try FileManager.default.removeItem(at: deny)
+        workspace.error = nil
+        print("Workspace recovered from a marker-only turn with the prior meaningful report and concrete next action")
+
+        let contextOffset = activityEnd(workspace.project)
+        let contextRecovery = ImprovementRoutine(name: "Fixture context recovery", prompt: "mock context refresh", automatic: false, passes: 1, minimumWorkingMinutes: 60)
+        await workspace.runRoutine(contextRecovery)
+        try await until("context refresh restores productive work") { !workspace.busy }
+        let contextEvents = activity(workspace.project, since: contextOffset)
+        precondition(contextEvents.filter { $0.hasPrefix("Improvement started") }.count == 5)
+        precondition(contextEvents.filter { $0.hasPrefix("Improvement context refresh completed") }.count == 1)
+        precondition(workspace.project?.messages.last?.text.contains("Productive recovery after context refresh.") == true)
+        precondition(workspace.project?.routineCompactionPreviousTurnID == nil)
+        precondition(workspace.project?.routineCompactionTurnID == nil)
+        precondition(workspace.project?.improvementTiming?.contains("minimum unmet") == true)
+        try FileManager.default.removeItem(at: deny)
+        workspace.error = nil
+        print("Workspace refreshed context on the same thread after repeated unsupported reports and recovered productive work")
+
+        let holdRefresh = directory.appendingPathComponent("hold-context-refresh")
+        let refreshHeld = directory.appendingPathComponent("context-refresh-held")
+        try Data().write(to: holdRefresh)
+        let stopOffset = activityEnd(workspace.project)
+        let stoppedRefresh = ImprovementRoutine(name: "Fixture context refresh Stop", prompt: "mock context refresh stop", automatic: false, passes: 1, minimumWorkingMinutes: 60)
+        await workspace.runRoutine(stoppedRefresh)
+        try await until("auxiliary refresh active") { FileManager.default.fileExists(atPath: refreshHeld.path) }
+        await workspace.interrupt(plan: false)
+        try await until("Stop confirms context refresh interruption") { !workspace.busy }
+        try FileManager.default.removeItem(at: holdRefresh)
+        try FileManager.default.removeItem(at: refreshHeld)
+        precondition(workspace.project?.buildStatus == "Interrupted")
+        precondition(workspace.project?.routineCompactionPreviousTurnID == nil)
+        precondition(workspace.project?.routineCompactionTurnID != workspace.project?.buildTurnID)
+        precondition(workspace.project?.buildSubmissionPending != true)
+        precondition(workspace.project?.improvementTiming?.contains("minimum unmet") == true)
+        precondition(activity(workspace.project, since: stopOffset).filter { $0.hasPrefix("Improvement started") }.count == 4)
+        let writer = workspace.project?.buildTurnID
+        let reports = workspace.project?.messages.count
+        await workspace.reconcile()
+        precondition(workspace.project?.buildTurnID == writer && workspace.project?.messages.count == reports)
+        precondition(workspace.project?.buildStatus == "Interrupted")
+        print("Workspace stopped an active auxiliary context refresh and recovered without replacing the writer report")
 
         let repeatedOffset = activityEnd(workspace.project)
         var repeatedProgress = ImprovementRoutine.standard
@@ -1786,12 +1836,28 @@ struct SuspendingClock {
         precondition(reports.map(\.developmentTurnID) == [initialTurn, turn])
         precondition(reports.first?.text.contains("Initial timed pass report.") == true)
         precondition(finalReports.count == 1 && finalReports.first?.developmentTurnID == turn)
+        precondition(finalReports.first?.developmentRoutineTiming == completions.first)
+        precondition(finalReports.first?.text.contains("**Recorded routine duration**") == true)
+        precondition(reports.first?.developmentRoutineTiming == nil)
+        var later = saved
+        later.improvementTiming = nil
+        later.events.removeAll()
+        precondition(later.messages.last?.developmentRoutineTiming == completions.first)
+        precondition(later.messages.last?.text.contains("minimum met") == true)
         precondition(finalReports.first?.text.contains("Initial timed pass report.") == false)
         precondition(saved.buildTurnID == turn && saved.buildSummary?.contains("Final timed continuation report.") == true)
         precondition(capturedRequests == [Substring(thread + " " + initialTurn), Substring(thread + " " + turn)])
         precondition(saved.developmentQueue?.isEmpty != false && workspace.routineTiming == nil && workspace.activeImprovementPass == nil)
         precondition(!workspace.building && !workspace.startingBuild && workspace.pendingApprovalCount == 0)
-        print("Workspace crossed the target at 61 active seconds: 1 saved completion, 1 final Planning report, 2 same-thread starts, 0 extra or queued turns")
+        let followup = await workspace.build(brief: "mock task read-only diagnosis", runImprovements: false)
+        precondition(followup)
+        try await until("later scoped task preserves prior routine timing") { !workspace.busy && workspace.project?.taskOutcome == .complete }
+        precondition(workspace.project?.improvementTiming == nil)
+        let historicalReport = workspace.project?.messages.first { $0.developmentTurnID == turn }
+        precondition(historicalReport?.developmentRoutineTiming == completions.first)
+        precondition(historicalReport?.text.contains("**Recorded routine duration**") == true)
+        precondition(workspace.project?.messages.last?.developmentRoutineTiming == nil)
+        print("Workspace crossed the target at 61 active seconds, saved one final timed report and preserved it through a later scoped task")
     }
 
     /// Exercise isolated review, real event routing, durable findings, workbook conflicts and retest linkage.
@@ -1946,7 +2012,7 @@ struct SuspendingClock {
         let privateReview = await workspace.reviewProductTestScreenshot(screenshotFinding.id)
         guard let privateReview else { throw BlueprintError(message: "Expected a private synthetic screenshot") }
         let scratch = TemporaryStorage.runFolder(project: privateReview.projectID, run: privateReview.run)
-        let temporaryEntries = TemporaryStorage.scan(project: privateReview.projectID, projectRoot: root.path, name: root.lastPathComponent).entries
+        let temporaryEntries = try TemporaryStorage.scan(project: privateReview.projectID, projectRoot: root.path, name: root.lastPathComponent).entries
         let screenshotEntries = temporaryEntries.filter { $0.path == scratch.path }
         precondition(screenshotEntries.count == 1, "Expected \(scratch.path) in \(temporaryEntries.map(\.path)) from \(TemporaryStorage.root.path)")
         let cleanup = await workspace.cleanTemporaryFiles(screenshotEntries, projectID: privateReview.projectID)
@@ -2059,6 +2125,17 @@ struct SuspendingClock {
             .productTestFindings?.first { $0.key == "export-feature" }
         precondition(legacy?.snapshotFingerprint != nil && legacy?.observedArtifact == nil && legacy?.resolved == false)
         try "preserve source with fix".write(to: source, atomically: false, encoding: .utf8)
+        var changedExclusions = retest
+        changedExclusions.snapshotExclusions = retest.exclusions.joined(separator: "\n") + "\nadditional-exclusion"
+        precondition(changedExclusions.retestExclusionMismatchCount(findings: workspace.productTestFindings) > 0)
+        await workspace.startProductTest(changedExclusions)
+        try await until("retest with different snapshot exclusions rejected") { workspace.canStartProductTest }
+        let mismatched = workspace.latestProductTest?.checks.first { $0.id == "retest-form-insets" }
+        precondition(mismatched?.status == .blocked)
+        precondition(mismatched?.evidence.contains("snapshot exclusions differ from the original finding") == true)
+        precondition(workspace.latestProductTest?.rejectedRetestKeys.contains("form-insets") == true)
+        precondition(workspace.latestProductTest?.reapplicableRetestKeys(findings: workspace.productTestFindings).contains("form-insets") == false)
+        precondition(workspace.productTestFindings.first { $0.key == "form-insets" } == baselineFinding)
         for (scenario, key) in [
             ("legacy missing tested identity", "export-feature"), ("missing tested identity", "form-insets"),
             ("wrong artifact", "form-insets"), ("wrong acceptance", "form-insets"),
@@ -2183,6 +2260,55 @@ struct SuspendingClock {
         precondition(retestedOriginal.observedArtifact == updated.observedArtifact && retestedOriginal.resolvedArtifactFingerprint != nil)
         precondition(retestedOther.observedArtifact == other.observedArtifact && retestedOther.resolvedArtifactFingerprint != nil)
         precondition(retestedOriginal.resolvedArtifactFingerprint == savedRetest?.productTestRuns?.last?.artifactFingerprint)
+        // Give the resolved records the same display title while retaining the identities exercised above.
+        let originalOffset = workspace.productTestFindings.firstIndex { $0.id == original.id }!
+        workspace.projects[projectIndex].productTestFindings?[originalOffset].title = retestedOther.title
+        // Retest requires at least one open finding. Keep the unrelated export finding outstanding.
+        let exportOffset = workspace.productTestFindings.firstIndex { $0.key == "export-feature" }!
+        workspace.projects[projectIndex].productTestFindings?[exportOffset].resolved = false
+        workspace.projects[projectIndex].productTestFindings?[exportOffset].resolvedArtifactFingerprint = nil
+        let resolvedFindings = workspace.productTestFindings
+        let completedItems = workspace.project!.improvementWorkItems!
+        let target = resolvedFindings.first { $0.id == original.id }!
+        precondition(target.title == retestedOther.title && target.key != retestedOther.key)
+        for id in [original.id, other.id] {
+            precondition(completedItems.first { $0.id == id }?.status == .completed)
+        }
+        try "preserve source with a regression".write(to: source, atomically: false, encoding: .utf8)
+        for scenario in ["observation", "missing artifact", "wrong artifact", "missing check", "passing check", "verified"] {
+            var regression = retest
+            regression.instructions = "fixture reopen " + scenario
+            try await until("ready for regression retest") { workspace.canStartProductTest }
+            let previousRunID = workspace.latestProductTest?.id
+            await workspace.startProductTest(regression)
+            try await until("regression retest finished: " + scenario) {
+                workspace.canStartProductTest && workspace.project?.productTestWorkbookPending == false
+            }
+            precondition(workspace.latestProductTest?.id != previousRunID, scenario)
+            if scenario != "verified" {
+                precondition(workspace.productTestFindings == resolvedFindings, scenario)
+                precondition(workspace.project?.improvementWorkItems == completedItems, scenario)
+            }
+        }
+        let reopened = workspace.productTestFindings.first { $0.id == original.id }!
+        precondition(!reopened.resolved && reopened.resolvedArtifactFingerprint == nil)
+        precondition(reopened.observedArtifact == workspace.latestProductTest?.artifactIdentity)
+        precondition(reopened.evidence == "Fixture regression on the account form")
+        precondition(reopened.previousEvidence == Array((target.previousEvidence + [target.evidence]).suffix(5)))
+        precondition(reopened.approved == target.approved)
+        precondition(workspace.latestProductTest?.findingIDs == [original.id])
+        precondition(workspace.productTestFindings.first { $0.id == other.id } == retestedOther)
+        var expectedItems = completedItems
+        expectedItems[expectedItems.firstIndex { $0.id == original.id }!].status = .pending
+        precondition(workspace.project?.improvementWorkItems == expectedItems)
+        let regressionSave: Result<Void, Error> = await withCheckedContinuation { continuation in
+            store.flushProjects { continuation.resume(returning: $0) }
+        }
+        try regressionSave.get()
+        let savedRegression = ProjectStore.load(from: state).first { $0.id == workspace.selected }
+        precondition(savedRegression?.productTestFindings == workspace.productTestFindings)
+        precondition(savedRegression?.improvementWorkItems == expectedItems)
+
         let oldSnapshot = try json(directory.appendingPathComponent("test-thread-params.json"))["cwd"] as? String
         try await until("test ready to continue") { workspace.canStartProductTest }
         await workspace.startProductTest(configuration, continuing: true)
@@ -2520,14 +2646,46 @@ struct SuspendingClock {
         let generated = try String(contentsOf: portableStatus, encoding: .utf8)
         precondition(WorkbookStatusDocument.isManaged(generated) && generated.contains("audits/external.md") && generated.contains("Work remains"))
         precondition(workspace.workbookStatusCurrent)
+        let followUp = coverage.entries.first { $0.needsFollowUp }!
+        precondition(workspace.workbookFollowUpState(followUp) == nil)
+        let queuedFollowUp = await workspace.queueWorkbookFollowUp(followUp)
+        precondition(queuedFollowUp && workspace.project?.developmentQueuePaused == true)
+        let approvedFollowUp = workspace.project!.developmentQueue!.first!
+        precondition(approvedFollowUp.originalRequest == followUp.followUpRequest && approvedFollowUp.brief?.contains(followUp.detail!) == true)
+        precondition(workspace.workbookFollowUpState(followUp) == "In development queue")
+        let duplicateFollowUp = await workspace.queueWorkbookFollowUp(followUp)
+        precondition(!duplicateFollowUp && workspace.project?.developmentQueue?.count == 1)
+        precondition(workspace.composer == "Unsent creative draft" && !workspace.building)
+        workspace.removeQueuedTask(approvedFollowUp.id)
+        precondition(workspace.workbookFollowUpState(followUp) == nil)
+        precondition(workspace.project?.workbookStatusPendingTurnID == nil)
+        let statusIndex = workspace.projects.firstIndex { $0.id == workspace.selected }!
+        let statusArtifact = workspace.artifacts.first { $0.path == WorkbookStatusDocument.path }!
+        workspace.projects[statusIndex].specificationDraft = SpecificationDraft(original: statusArtifact, text: generated + "\nUnsaved fixture edit")
+        workspace.projects[statusIndex].workbookStatusPendingTurnID = coverage.turnID
+        workspace.persist()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in store.flush { continuation.resume() } }
+        let savedPending = ProjectStore.load(from: directory.appendingPathComponent("state")).first { $0.id == workspace.selected }
+        precondition(savedPending?.workbookStatusPendingTurnID == coverage.turnID)
+        precondition(!workspace.canSynchroniseWorkbookStatus)
+        workspace.projects[statusIndex].specificationDraft = nil
+        try FileManager.default.removeItem(at: portableStatus)
+        _ = await workspace.refresh(force: true)
+        try await until("durable pending coverage publication recovers") {
+            workspace.project?.workbookStatusPendingTurnID == nil && workspace.workbookStatusCurrent && !workspace.busy
+        }
+        precondition((try? String(contentsOf: portableStatus, encoding: .utf8)) == generated)
         let statusHistoryCount = workspace.undoCount
         await workspace.synchroniseWorkbookStatus()
         precondition(workspace.undoCount == statusHistoryCount)
         try (generated + "\nUser edit").write(to: portableStatus, atomically: true, encoding: .utf8)
+        workspace.projects[statusIndex].workbookStatusPendingTurnID = coverage.turnID
         await workspace.synchroniseWorkbookStatus()
         precondition((try? String(contentsOf: portableStatus, encoding: .utf8)) == generated + "\nUser edit")
+        precondition(workspace.project?.workbookStatusPendingTurnID == coverage.turnID && !workspace.busy)
         try generated.write(to: portableStatus, atomically: true, encoding: .utf8)
-        _ = await workspace.refresh(force: true)
+        await workspace.synchroniseWorkbookStatus()
+        precondition(workspace.project?.workbookStatusPendingTurnID == nil && workspace.workbookStatusCurrent)
         let priorCoverage = workspace.project?.workbookCoverage
         workspace.setAutomaticWorkbookReview(true)
         let scoped = await workspace.build(brief: "mock immediate build: finish scoped fixture", runImprovements: false)
@@ -2567,6 +2725,20 @@ struct SuspendingClock {
         let saved = ProjectStore.load(from: directory.appendingPathComponent("state"))
         precondition(saved.first?.workbookCoverage == workspace.project?.workbookCoverage)
         print("Workspace recovered an interrupted removal into fingerprint-checked history and restored the original document")
+        let driftMarker = directory.appendingPathComponent("workbook-completion-drift")
+        try Data().write(to: driftMarker)
+        defer { try? FileManager.default.removeItem(at: driftMarker) }
+        let driftAccepted = await workspace.build(runImprovements: false)
+        precondition(driftAccepted)
+        try await until("completion reconciles an added requirement") { !workspace.busy }
+        let driftCoverage = workspace.project!.workbookCoverage!
+        precondition(driftCoverage.entries.first(where: { $0.path == ".blueprint/completion-drift.md" })?.status == .remaining)
+        precondition(driftCoverage.deliveryOutcome == .incomplete && workspace.project?.taskOutcome == .incomplete)
+        let driftStatus = try String(contentsOf: portableStatus, encoding: .utf8)
+        precondition(driftStatus.contains("completion-drift.md"))
+        await workspace.reconcile()
+        precondition(workspace.project?.workbookCoverage == driftCoverage)
+        print("Workspace reconciled final workbook additions before recording delivery and preserved the result during history recovery")
     }
     #endif
 
@@ -2717,7 +2889,7 @@ struct SuspendingClock {
             workspace.activityProject?.events.contains(event) == true
         }
         precondition(workspace.latestDevelopmentUpdate == milestone)
-        precondition(workspace.developmentProgress.updates.last == milestone)
+        precondition(workspace.developmentProgress.updates.last == event)
         let milestoneInvalidated = Mutex(false)
         withObservationTracking {
             _ = workspace.latestDevelopmentUpdate
@@ -2730,6 +2902,13 @@ struct SuspendingClock {
             workspace.activityProject?.events.filter { $0 == event }.count == 2
         }
         precondition(!milestoneInvalidated.withLock { $0 }, "Repeating a milestone must preserve the live preview and progress card")
+
+        try "progress-change".write(to: emit, atomically: true, encoding: .utf8)
+        try await until("live recorded work shows changed files") {
+            workspace.developmentProgress.observedWork?.recentPaths.contains(".blueprint/index.md") == true &&
+            workspace.activityProject?.recordedBuildItems?.contains(where: { $0.hasSuffix("progress-change") }) == true
+        }
+        precondition(workspace.building && workspace.developmentProgressID == progressID)
 
         let projectInvalidated = Mutex(false)
         let activityInvalidated = Mutex(false)
@@ -2773,6 +2952,7 @@ struct SuspendingClock {
                      "The checkpoint must retain safe streamed text and mark the masked credential")
         precondition(history?.contains(where: { $0.contains("synthetic-disposable-output") }) == false,
                      "Saved output must mask synthetic credentials split between deltas")
+        let confirmedBeforeCheck = workspace.developmentProgress.observedWork?.confirmedChecks ?? 0
         try "status-long".write(to: emit, atomically: true, encoding: .utf8)
         try await until("longer command shows live status and output") {
             workspace.currentActivity == "Running tests" && workspace.hasCommandOutput
@@ -2784,6 +2964,7 @@ struct SuspendingClock {
                 $0.hasSuffix("\nFinal fixture command output.")
             }) == true
         }
+        precondition(workspace.developmentProgress.observedWork?.confirmedChecks == confirmedBeforeCheck + 1)
         try "status-approval".write(to: emit, atomically: true, encoding: .utf8)
         try await until("approval takes precedence over queued command status") { workspace.approval != nil }
         precondition(workspace.currentActivity == "Waiting for your input")
@@ -2922,6 +3103,15 @@ struct SuspendingClock {
         await workspace.reconcile()
         precondition(workspace.project?.messages.last?.developmentProgress == progress)
         precondition(workspace.project?.taskOutcome == .complete)
+        let unsupportedRoutine = ImprovementRoutine(name: "Unconfirmed followup", prompt: "mock unsupported progress", automatic: true, passes: 1)
+        precondition(workspace.saveRoutines([unsupportedRoutine]))
+        let unsupportedFollowup = await workspace.build(brief: "mock task read-only diagnosis", runImprovements: true)
+        precondition(unsupportedFollowup)
+        try await until("completed primary task preserves unconfirmed routine status") { !workspace.busy }
+        precondition(workspace.project?.taskOutcome == .complete)
+        precondition(workspace.project?.improvementSequenceStatus == "Paused")
+        precondition(workspace.project?.buildEndReason?.contains("without confirmed work") == true)
+        precondition(workspace.saveRoutines([automaticFixture]))
         try await verifyIncompleteSpecificationRoutines(workspace: workspace, directory: directory)
         try await verifyRetryAttachments(workspace: workspace, directory: directory)
         print("Workspace separated task delivery from terminal status, paused routines, preserved full retry scope and recovered outcomes")
@@ -2945,7 +3135,8 @@ struct SuspendingClock {
         precondition(workspace.project?.taskOutcome == .incomplete && workspace.project?.buildStatus == "Completed")
         precondition(workspace.project?.developmentTaskRun?.observedWork == true)
         precondition(workspace.project?.improvementSequenceStatus == "Completed")
-        precondition(workspace.project?.developmentDisplayStatus == "Routines finished · specification incomplete")
+        precondition(workspace.project?.developmentDisplayStatus == "Work remaining")
+        precondition(workspace.project?.hasSpecificationWorkRemaining == true && workspace.project?.canRetryDevelopmentTask == false)
         precondition(workspace.project?.developmentTaskRun?.turnID != workspace.project?.buildTurnID)
         let events = activity(workspace.project, since: initial)
         precondition(events.contains("Automatic improvement routines continuing · specification work remains"))
@@ -2956,6 +3147,8 @@ struct SuspendingClock {
         precondition(routinePrompt.contains("If an evidence-based retry still fails, record the precise verification blocker and continue independent in-scope work."))
         await workspace.reconcile()
         precondition(workspace.project?.taskOutcome == .incomplete && workspace.project?.improvementSequenceStatus == "Completed")
+        precondition(workspace.handoff.contains("Continue the outstanding authorized work from the current workspace."))
+        precondition(workspace.handoff.contains("A verified specification slice was delivered; further requirements remain."))
 
         for (mode, expected) in [("no-work", DevelopmentTaskOutcome.incomplete), ("blocked", .blocked), ("unconfirmed", .unconfirmed)] {
             let offset = activityEnd(workspace.project)
@@ -2965,6 +3158,11 @@ struct SuspendingClock {
             try await until("general specification pauses for \(mode)") { !workspace.busy }
             precondition(workspace.project?.taskOutcome == expected && workspace.project?.buildStatus == "Paused")
             precondition(!activity(workspace.project, since: offset).contains { $0.hasPrefix("Improvement started · ") })
+            if mode == "no-work" {
+                let submitted = try json(directory.appendingPathComponent("turn-started.json"))["text"] as? String ?? ""
+                precondition(submitted.contains("Continue the outstanding authorized work from the current workspace."))
+                precondition(submitted.contains("A verified specification slice was delivered; further requirements remain."))
+            }
         }
 
         let scopedMarker = directory.appendingPathComponent("partial-task-delivery")
@@ -2976,7 +3174,20 @@ struct SuspendingClock {
         try FileManager.default.removeItem(at: scopedMarker)
         precondition(workspace.project?.taskOutcome == .incomplete && workspace.project?.buildStatus == "Paused")
         precondition(workspace.project?.developmentTaskRun?.observedWork == true)
+        precondition(workspace.project?.developmentDisplayStatus == "Work remaining" && workspace.project?.canRetryDevelopmentTask == true)
         precondition(!activity(workspace.project, since: scopedOffset).contains { $0.hasPrefix("Improvement started · ") })
+        let recordedPartialWork = workspace.project?.messages.last?.developmentProgress?.observedWork
+        precondition(recordedPartialWork?.recentPaths == ["fixture.txt"] && recordedPartialWork?.changeEvents == 1)
+        precondition(recordedPartialWork?.recognizedChecks == 1 && recordedPartialWork?.confirmedChecks == 1)
+        await workspace.reconcile()
+        precondition(workspace.project?.messages.last?.developmentProgress?.observedWork == recordedPartialWork,
+                     "Recovering an incomplete turn must keep its actual changes and checks without counting them twice")
+        if let projectIndex = workspace.projects.firstIndex(where: { $0.id == workspace.selected }) {
+            workspace.projects[projectIndex].recordedBuildItems = nil
+            await workspace.reconcile()
+            precondition(workspace.project?.messages.last?.developmentProgress?.observedWork == recordedPartialWork,
+                         "A legacy saved summary without recorded identities must be rebuilt from the turn, not added twice")
+        }
 
         let release = directory.appendingPathComponent("release-held-queue-build")
         try? FileManager.default.removeItem(at: release)

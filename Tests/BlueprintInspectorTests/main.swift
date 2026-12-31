@@ -12,6 +12,7 @@ import Network
         }
         if arguments != ["--webkit"] {
             checkDesignSelection()
+            checkDesignPickerLabels()
             checkProductTestCoverageSummary()
             checkBuildActivity()
             checkBuildVisibilityTrace()
@@ -24,10 +25,35 @@ import Network
             try await checkSnapshotTimeout()
             checkHistoryImageDecode()
             checkScreenshotAnnotation()
+            try checkScreenSelectionCancellation()
             checkSavedSessionMetadata()
             if arguments == ["--pure"] { return }
         }
         try await checkWebKit()
+    }
+
+    /// Check normalized title collisions against distinct preview paths and a separate explicit selection.
+    private static func checkDesignPickerLabels() {
+        let alpha = Artifact(path: ".blueprint/designs/alpha/shared/preview.html", text: "<h1>Alpha concept</h1>", hash: nil)
+        let beta = Artifact(path: ".blueprint/designs/beta/shared/preview.html", text: "<h1>Beta concept</h1>", hash: nil)
+        let selected = Artifact(path: ".blueprint/designs/brand-board/preview.html", text: "<h1>Brand board</h1>", hash: nil)
+        let designs = [alpha, beta, selected]
+        let specification = "Selected design: [Brand Board](designs/brand-board/preview.html)."
+        let associations = DesignSelection.associations(in: specification)
+        let options = DesignPickerOption.options(for: designs)
+
+        precondition(options.map(\.path) == designs.map(\.path))
+        precondition(options.map(\.label) == [
+            "Shared (designs/alpha/shared/preview.html)",
+            "Shared (designs/beta/shared/preview.html)",
+            "Brand Board"
+        ])
+        let previews = Dictionary(uniqueKeysWithValues: designs.map { ($0.path, $0.text) })
+        let tags = Dictionary(uniqueKeysWithValues: options.map { ($0.label, $0.path) })
+        precondition(tags["Shared (designs/alpha/shared/preview.html)"].flatMap { previews[$0] } == "<h1>Alpha concept</h1>")
+        precondition(tags["Shared (designs/beta/shared/preview.html)"].flatMap { previews[$0] } == "<h1>Beta concept</h1>")
+        precondition(associations.preferredPath(designs.map(\.path)) == selected.path)
+        print("Verified duplicate design picker labels, preview paths and separate explicit selection")
     }
 
     /// Verify the overview accounts for every check and follows the selected report.
@@ -61,6 +87,11 @@ import Network
         let events = (0..<24).map { "Command · completed\nfixture row \($0)" }
         let initial = await BuildActivityFeed().projected(events, excludingSummary: nil,
                                                           history: .init(projectID: project, discardedCount: 0))!.feed
+        precondition(initial.matchesSnapshot(events, summary: nil, history: .init(projectID: project, discardedCount: 0)))
+        precondition(!initial.matchesSnapshot(events + ["Failed tool"], summary: nil, history: .init(projectID: project, discardedCount: 0)))
+        precondition(!initial.matchesSnapshot(events, summary: "Final report", history: .init(projectID: project, discardedCount: 0)))
+        precondition(!initial.matchesSnapshot(events, summary: nil, history: .init(projectID: project, discardedCount: 1)))
+        precondition(!initial.matchesSnapshot(events, summary: nil, history: .init(projectID: UUID(), discardedCount: 0)))
         let rows = initial.displayRows(compact: false, includingEarlier: true, expanded: [])
         let frames = Dictionary(uniqueKeysWithValues: rows.enumerated().map { index, row in
             (initial.presentationID(for: row.id), CGRect(x: 0, y: index * 40, width: 300, height: 40))
@@ -139,6 +170,30 @@ import Network
         precondition(markers == expectedMarkers + [.returnEnd, .returnInput, .returnEnd])
         precondition(ids == expectedIDs + [previous, switched, switched])
         print("Verified Build visibility marker order, fresh return IDs and hidden activity isolation")
+    }
+
+    /// Cancel both a pending screen selector and a running process without leaving a child alive.
+    private static func checkScreenSelectionCancellation() throws {
+        let pending = ScreenRegionCapture.SelectionProcess()
+        let neverStarted = Process()
+        neverStarted.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        neverStarted.arguments = ["30"]
+        pending.cancel()
+        let launchedAfterCancel = try pending.run(neverStarted)
+        precondition(!launchedAfterCancel)
+        precondition(!neverStarted.isRunning && pending.wasCancelled)
+
+        let active = ScreenRegionCapture.SelectionProcess()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        process.arguments = ["30"]
+        let launched = try active.run(process)
+        precondition(launched)
+        precondition(process.isRunning)
+        active.cancel()
+        process.waitUntilExit()
+        precondition(active.wasCancelled && !process.isRunning)
+        print("Screen capture cancellation prevents launch and terminates a running selector")
     }
 
     /// Verify the selected region and annotations are flattened into the same image at its native dimensions.

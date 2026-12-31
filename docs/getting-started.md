@@ -30,8 +30,8 @@ The Rust commands use the same standard toolchain lookup path as Blueprint's bui
 
 ## Install from GitHub
 
-1. Open [GitHub Releases](https://github.com/lcherone/BluePrint/releases/latest) and download the disk image for your Mac. Choose `arm64` for Apple silicon (Apple M-series chips) or `x86_64` for Intel.
-2. Open the downloaded `.dmg`, drag Blueprint into Applications, then eject the disk image.
+1. Open [GitHub Releases](https://github.com/lcherone/BluePrint/releases/latest) and download the package for your Mac (a disk image or ZIP archive). Choose `arm64` for Apple silicon (Apple M-series chips) or `x86_64` for Intel.
+2. Open the downloaded `.dmg` or extract the ZIP archive. Drag Blueprint into Applications and eject the disk image if used.
 3. Open Blueprint from Applications. The app uses an ad-hoc signature. If macOS prevents the first launch, confirm the download is from the trusted release page, then open System Settings → Privacy & Security and choose **Open Anyway** for Blueprint. See [Apple's instructions](https://support.apple.com/en-gb/102445).
 4. Install or locate Codex and [connect your ChatGPT account](#connect-codex).
 
@@ -196,7 +196,7 @@ The queue panel distinguishes the active task, approved waiting tasks and propos
 
 **Pause queue** holds subsequent work while the current task finishes. When the queue is paused, **Run next only** starts one task through the usual approval and allowance checks, leaving later entries paused. **Resume queue** restores automatic progression for all waiting tasks in their current order. You can resume while the current task is active, and the next request waits for its confirmed successful outcome.
 
-![Blueprint's paused development queue with two named tasks, reorder and review controls and Run next only or Resume queue](screenshots/development-queue-modes.jpg)
+![Blueprint’s paused native development queue with scoped tasks, a general specification build and reorder controls](screenshots/development-queue-20261231.jpg)
 
 *A native disposable queue fixture with two approved waiting tasks after the preceding task completed. Choose the next execution mode or review the waiting scope.*
 
@@ -218,7 +218,7 @@ Each part of the workflow has a different purpose.
 
 - **Prepared task** is a proposed scope you can review, approve or dismiss in Plan or the queue panel.
 - **Development queue** contains approved requests that run in order after the preceding development succeeds.
-- **Improvement checklist** contains findings, priorities and follow-up notes for relevant authorised improvement routines. Choose **Add to checklist** on a recommendation to save it there. To implement an independent recommendation, choose **Prepare task**, review its task, then run or queue it explicitly. The [native recommendation review](screenshots/recommendation-review-20261223.jpg) shows both actions and the source report link.
+- **Improvement checklist** contains findings, priorities and follow-up notes for relevant authorised improvement routines. Choose **Add to checklist** on a recommendation to save it there. To implement an independent recommendation, choose **Prepare task**, review its task, then run or queue it explicitly. The [current native recommendation review](screenshots/recommendation-review-20261231.jpg) shows both actions and the source report link.
 
 Use **Approve** to queue a recommendation's existing scope and have Blueprint prepare its plan when the entry reaches the front of the queue. **Approve all** queues eligible suggestions and can group compatible findings into one entry. Each finding retains its own result and verification. Recommendations with saved drafts stay in task review. Open **Queue** to inspect the reviewed scopes or run one entry with **Run next**. A planning failure pauses the queue and keeps the approved scope available for retry.
 
@@ -239,6 +239,10 @@ In Build activity, the current run shows completed file-change events, completed
 ### Test and retest your product
 
 Open the **Test** tab once the selected project is idle and press **Run test**. Full product review starts with ten specialist disciplines; the actual number of active agents depends on the managed runtime. Configure the maximum concurrent specialists, optional time budget and launch or fixture instructions. Choose **Focused review** to limit the scope, or **Retest** to verify saved findings.
+
+![Native Test coverage shows all five result states and three of five checks covered](screenshots/test-coverage-20261231.jpg)
+
+The screenshot uses a disposable fixture. [View the compact dark appearance](screenshots/test-coverage-compact-dark-20261231.jpg).
 
 Blueprint tests a disposable snapshot of the current project. Common dependency and build caches, recognized credential files and external symbolic links are omitted. Use **Exclude local-only files or folders** for project-specific sensitive paths, and supply safe fixture setup and launch instructions. The review cannot expand its filesystem and network permissions; requested application access is reviewed explicitly. Check the tested environment and coverage checklist, including blocked or outstanding checks, before interpreting results.
 
@@ -266,7 +270,7 @@ For a practical one-hour product polish session, create a manual routine in **Bu
 
 If the configured passes finish before reaching the minimum, Blueprint schedules another turn on the same development thread. Each turn retains the original routine and workspace scope and checks included account usage. The Build panel shows active working time, the target and remaining time separately from total session elapsed time. Once the target is met, Blueprint finishes the current turn safely, runs any remaining useful configured passes and avoids further duration-based continuations.
 
-The timer measures observed active development-turn time, excluding approval waits and between-turn gaps. An exhaustion or no-progress report before the target prompts another turn with instructions to change approach, choose an unresolved finding, or discover work in another authorized discipline. The run continues until the minimum is reached, unless stopped, failed, disconnected, paused for missing history or unavailable allowance. At the end, Blueprint records whether the minimum was met and why the routine ended.
+The timer measures observed active development-turn time, excluding approval waits and between-turn gaps. An exhaustion or no-progress report before the target prompts another turn with instructions to change approach, choose an unresolved finding, or discover work in another authorized discipline. If several successive turns have no confirmed work, Blueprint can refresh the same development thread's context before continuing. The run continues until the minimum is reached, unless stopped, failed, disconnected, paused for missing history or unavailable allowance. At the end, Blueprint records whether the minimum was met and why the routine ended. The final development report retains the recorded duration after later tasks start.
 
 Stalled Computer Use interactions pause measured working time and display a recovery status. Blueprint checks that the current turn has finished before retrying an authorised improvement pass and guides the agent toward other available verification. If recovery fails repeatedly, review the paused run before continuing.
 
@@ -340,7 +344,7 @@ These scripts exercise live account access and disposable-project workflows. The
 
 ## Publish a GitHub release
 
-The [release workflow](../.github/workflows/release.yml) runs only when a version tag of the form `vMAJOR.MINOR.PATCH` is pushed to GitHub. Both native macOS builds must pass the regression suite before a release is published with their disk images and SHA-256 checksums. No Apple Developer certificate is required for this ad-hoc distribution.
+The [release workflow](../.github/workflows/release.yml) runs only when a version tag of the form `vMAJOR.MINOR.PATCH` is pushed to GitHub. Apple silicon must pass the full regression suite. Intel must pass the focused compatibility suites, including native WebKit checks. Both native builds and packaging must succeed before the release publishes disk images or ZIP fallback archives with SHA-256 checksums. No Apple Developer certificate is required for this ad-hoc distribution.
 
 Set the application release version in `scripts/build.sh`, commit the release source, and push a matching version tag. Packaging assigns the bundle build number automatically.
 

@@ -12,32 +12,68 @@ struct ScreenCaptureDraft: Identifiable {
 
 /// Use macOS's interactive region selector and remove the private temporary image after decoding it.
 enum ScreenRegionCapture {
+    /// Cancel the native selector and wait until its private capture directory has been removed.
     static func select(projectID: UUID) async throws -> ScreenCaptureDraft? {
-        try await Task.detached(priority: .userInitiated) {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("blueprint-capture-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            defer { try? FileManager.default.removeItem(at: directory) }
-            let file = directory.appendingPathComponent("Capture.png")
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-            process.arguments = ["-i", "-s", "-x", "-t", "png", file.path]
-            process.standardOutput = FileHandle.nullDevice
-            let diagnostics = Pipe()
-            process.standardError = diagnostics
-            try process.run()
-            process.waitUntilExit()
-            let errorData = diagnostics.fileHandleForReading.readDataToEndOfFile()
-            guard FileManager.default.fileExists(atPath: file.path) else {
-                if process.terminationStatus == 0 || errorData.isEmpty { return nil }
-                throw BlueprintError(message: "Screen capture could not start. Check Screen Recording access for Blueprint in System Settings, then try again.")
+        let selection = SelectionProcess()
+        return try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) {
+                let directory = FileManager.default.temporaryDirectory.appendingPathComponent("blueprint-capture-\(UUID().uuidString)", isDirectory: true)
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                defer { try? FileManager.default.removeItem(at: directory) }
+                let file = directory.appendingPathComponent("Capture.png")
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+                process.arguments = ["-i", "-s", "-x", "-t", "png", file.path]
+                process.standardOutput = FileHandle.nullDevice
+                let diagnostics = Pipe()
+                process.standardError = diagnostics
+                guard try selection.run(process) else { return nil }
+                process.waitUntilExit()
+                if selection.wasCancelled { return nil }
+                let errorData = diagnostics.fileHandleForReading.readDataToEndOfFile()
+                guard FileManager.default.fileExists(atPath: file.path) else {
+                    if process.terminationStatus == 0 || errorData.isEmpty { return nil }
+                    throw BlueprintError(message: "Screen capture could not start. Check Screen Recording access for Blueprint in System Settings, then try again.")
+                }
+                guard process.terminationStatus == 0, let data = RasterImage.imported(file),
+                      let source = CGImageSourceCreateWithData(data as CFData, nil),
+                      let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                    throw BlueprintError(message: "The selected screenshot could not be read. Try capturing a smaller area.")
+                }
+                return ScreenCaptureDraft(projectID: projectID, image: image)
+            }.value
+        } onCancel: {
+            selection.cancel()
+        }
+    }
+
+    /// Synchronize cancellation with launch so a cancelled task cannot leave a selector running.
+    final class SelectionProcess: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var cancelled = false
+
+        var wasCancelled: Bool {
+            lock.withLock { cancelled }
+        }
+
+        /// Launch only while the selection is still active.
+        func run(_ process: Process) throws -> Bool {
+            try lock.withLock {
+                guard !cancelled else { return false }
+                try process.run()
+                self.process = process
+                return true
             }
-            guard process.terminationStatus == 0, let data = RasterImage.imported(file),
-                  let source = CGImageSourceCreateWithData(data as CFData, nil),
-                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-                throw BlueprintError(message: "The selected screenshot could not be read. Try capturing a smaller area.")
+        }
+
+        /// Terminate the launched process or prevent a pending launch.
+        func cancel() {
+            lock.withLock {
+                cancelled = true
+                if let process, process.isRunning { process.terminate() }
             }
-            return ScreenCaptureDraft(projectID: projectID, image: image)
-        }.value
+        }
     }
 }
 

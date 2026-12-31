@@ -18,7 +18,7 @@ func verifyTemporaryStorage() throws {
     try Data("old temporary data".utf8).write(to: legacy)
     try Data("original".utf8).write(to: replaced)
     try files.createSymbolicLink(at: symlink, withDestinationURL: otherFolder)
-    let inventory = TemporaryStorage.scan(project: project, projectRoot: "/fixture/\(prefix)", name: prefix)
+    let inventory = try TemporaryStorage.scan(project: project, projectRoot: "/fixture/\(prefix)", name: prefix)
     precondition(Set(inventory.entries.map(\.path)) == Set([runFolder.path, legacy.path, replaced.path]))
     precondition(inventory.entries.first(where: { $0.path == runFolder.path })?.managed == true)
     precondition(inventory.entries.first(where: { $0.path == legacy.path })?.managed == false)
@@ -46,4 +46,31 @@ func verifyTemporaryStorage() throws {
     print("Passed project scoping, disk usage, active process, replacement, symlink and cleanup checks.")
 }
 
+/// Retry the same scan after restoring the scratch directory and verify that empty is a successful result.
+func verifyScanRecovery() throws {
+    let files = FileManager.default
+    let root = TemporaryStorage.root
+    let project = UUID()
+    let name = "recovery-fixture", projectRoot = "/fixture/recovery-fixture"
+    precondition(ProcessInfo.processInfo.environment["BLUEPRINT_TEST_SCRATCH_ROOT"] == root.path)
+    try Data("unavailable directory".utf8).write(to: root)
+    do {
+        _ = try TemporaryStorage.scan(project: project, projectRoot: projectRoot, name: name)
+        preconditionFailure("A regular file cannot be scanned as a directory")
+    } catch {
+        try files.removeItem(at: root)
+    }
+    try files.createDirectory(at: root, withIntermediateDirectories: false)
+    let fixture = root.appendingPathComponent(name + "-known")
+    try Data(repeating: 1, count: 8192).write(to: fixture)
+    let recovered = try TemporaryStorage.scan(project: project, projectRoot: projectRoot, name: name)
+    precondition(recovered.entries.map(\.path) == [fixture.path])
+    precondition(recovered.bytes >= 8192)
+    try files.removeItem(at: fixture)
+    let empty = try TemporaryStorage.scan(project: project, projectRoot: projectRoot, name: name)
+    precondition(empty.entries.isEmpty && empty.bytes == 0)
+    print("Passed scan failure, recovery with measured usage, and successful empty scan checks.")
+}
+
+try verifyScanRecovery()
 try verifyTemporaryStorage()

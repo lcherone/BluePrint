@@ -62,3 +62,16 @@ Bulk approval groups findings of the same priority that share a source path and 
 The Workspace mock fixture approved six related findings and one independent finding. It produced three queue entries (five, one, one), exactly three isolated planning turns and three writer turns, and preserved separate completion evidence for all seven findings. Model checks covered scope size, priority, individual incomplete and blocked outcomes, duplicate or missing result records, and persistence. The complete regression suite passed, including the native WebKit isolation checks. These are controlled lifecycle results; live token and elapsed-time savings after installation remain unmeasured.
 
 The signed Blueprint 0.5.10 build 16 candidate was published at 17:29:56 UTC with source SHA-256 `d811a6d6c80737e4f641282ecefd3ca75d4d39177cdea7ebf023a154470a9957`. Strict recursive signature verification passed. Review through Check for local Blueprint update.
+
+## Managed comparison of individual and batched recommendations · 31 December 2026
+
+Two disposable projects started with byte-identical synthetic arithmetic source and the same three failing public-command tests. The three same-priority findings identified different operators in the same file, and each had its own acceptance check. One project approved the recommendations individually; the other approved all three together. Both used Blueprint's normal isolated planning and serial writing flows with the same account and reasoning configuration. All six individual finding outcomes (three per variant) were confirmed complete, both queues emptied, and the independent final Python subprocess suite passed all three tests in each project.
+
+Observed cumulative App Server usage per thread, retaining the greatest reported counter for each thread:
+
+| Variant | Planning threads | Development threads | Total input | Cached input | Uncached input | Output | Total tokens |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Individual | 3 | 3 | 539,704 | 511,596 | 28,108 | 2,578 | 542,282 |
+| Batched | 1 | 1 | 142,803 | 126,060 | 16,743 | 1,062 | 143,865 |
+
+In this one controlled live comparison, batching reduced total observed token counters by 73.47%, uncached input by 40.43%, output by 58.81%, and distinct planning/development threads from six to two. Cached input is included in total input; these observed counters are not account allowance units or a prediction of savings for arbitrary projects. Actual implementation and verified outcomes were equivalent. No paid fallback or external service was used.

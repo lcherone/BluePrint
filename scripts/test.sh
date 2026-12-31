@@ -106,8 +106,8 @@ run_suite() {
             compile_fixture build-install-checks --library --define BLUEPRINT_INSTALL_HELPER Sources/Blueprint/BuildAndInstall.swift Tests/BlueprintBuildInstallTests/main.swift
             "$checkdir/build-install-checks" "$PWD" ;;
         temporary-storage)
-            compile_fixture temporary-storage-checks Sources/Blueprint/TemporaryStorage.swift Tests/BlueprintTemporaryStorageTests/main.swift
-            "$checkdir/temporary-storage-checks" ;;
+            compile_fixture temporary-storage-checks --define BLUEPRINT_TEMPORARY_STORAGE_TEST Sources/Blueprint/TemporaryStorage.swift Tests/BlueprintTemporaryStorageTests/main.swift
+            BLUEPRINT_TEST_SCRATCH_ROOT="$(cd "$checkdir" && pwd -P)/storage-scratch" "$checkdir/temporary-storage-checks" ;;
         workspace)
             ensure_helper
             compile_fixture workspace-checks --library Sources/Blueprint/{Models,ProductTesting,MarkdownBlocks,TeamPrompt,Protocol,BuildActivity,BuildAndInstall,TemporaryStorage,Workspace}.swift Tests/BlueprintWorkspaceTests/main.swift

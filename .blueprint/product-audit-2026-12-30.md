@@ -8,6 +8,10 @@ The installed Blueprint 0.5.7, build 12 (10:09:40 UTC) was observed during an ac
 
 The source inventory and review covered all 16 Swift files (22,438 lines), the Rust helper, build and installation scripts, local and managed integration clients, test suites, bundled resources, the README, user guide and workbook. The source and documentation snapshot manifest covered 53 textual files and had the SHA-256 `c9950797a517dc746d165dc99e68c2e2db6e931c10682ab6f112e23ab5b89e36`. This captures the source at audit start. The concurrent Blueprint improvement run changed source and workbook files during the audit, so later candidates require their own verification. The fixture contained only synthetic project content.
 
+## Follow-up on 31 December 2026
+
+The [current completion audit](completion-audit-2026-12-31.md) supersedes the 30 December status table below wherever it records newer evidence. It includes source changes, the complete earlier coverage mapping, the additional implementation and verification round, and the remaining native/managed acceptance and product decisions. The original audit findings and criteria remain available for provenance.
+
 ## Current follow-up status (30 December 2026)
 
 The findings and acceptance criteria below retain the original audit evidence. Use this status and the linked verification records when selecting outstanding work. A reported implementation with remaining acceptance checks is still partial; keep those checks active until exercised.

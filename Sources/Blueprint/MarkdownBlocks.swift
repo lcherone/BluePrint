@@ -79,7 +79,8 @@ enum MarkdownBlocks {
     /// Merge continuation lines into their preceding list row.
     static func listItems(_ text: String) -> [MarkdownListItem] {
         var items: [MarkdownListItem] = []
-        for line in text.components(separatedBy: "\n") {
+        for raw in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let line = String(raw)
             if let item = listItem(line) {
                 items.append(item)
             } else if !items.isEmpty {
@@ -98,7 +99,7 @@ enum MarkdownBlocks {
 
     /// Split a pipe-delimited row, retaining escaped pipes and optional outer separators.
     static func tableCells(_ line: String) -> [String] {
-        var content = line.trimmingCharacters(in: .whitespaces)
+        var content = line.trimmingCharacters(in: .whitespacesAndNewlines)
         if content.hasPrefix("|") { content.removeFirst() }
         var cells: [String] = []
         var cell = ""
@@ -118,14 +119,14 @@ enum MarkdownBlocks {
 
     /// Omit the Markdown alignment separator while retaining actual data rows.
     static func tableRows(_ text: String) -> [[String]] {
-        text.components(separatedBy: "\n").enumerated().compactMap { index, line in
-            index == 1 && isTableSeparator(line) ? nil : tableCells(line)
+        text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated().compactMap { index, line in
+            index == 1 && isTableSeparator(String(line)) ? nil : tableCells(String(line))
         }
     }
 
     /// Read the alignment row separately from display values so source cell text remains intact.
     static func tableAlignments(_ text: String) -> [MarkdownTableAlignment] {
-        let lines = text.split(separator: "\n", maxSplits: 2, omittingEmptySubsequences: false)
+        let lines = text.split(maxSplits: 2, omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         guard lines.count > 1, isTableSeparator(String(lines[1])) else { return [] }
         return tableCells(String(lines[1])).map { marker in
             if marker.hasSuffix(":") { return marker.hasPrefix(":") ? .center : .trailing }
@@ -167,6 +168,40 @@ enum MarkdownBlocks {
         let run = content.prefix { $0 == character }
         guard run.count >= 3 else { return nil }
         return (character, run.count, content.dropFirst(run.count))
+    }
+
+    /// Keep exact source positions for protocol records outside fenced code examples.
+    static func unfencedLines(_ text: String) -> [(offset: Int, line: Substring)] {
+        var active: (marker: Character, count: Int)?
+        var lines: [(offset: Int, line: Substring)] = []
+        for (offset, line) in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated() {
+            if let candidate = fence(String(line)) {
+                if let open = active {
+                    if candidate.marker == open.marker, candidate.count >= open.count,
+                       candidate.suffix.trimmingCharacters(in: .whitespaces).isEmpty { active = nil }
+                } else {
+                    active = (candidate.marker, candidate.count)
+                }
+            } else if active == nil {
+                lines.append((offset, line))
+            }
+        }
+        return lines
+    }
+
+    /// Remove the runtime's exact, terminal memory-citation block from a delivery report.
+    static func withoutRuntimeCitationFooter(_ report: String) -> String {
+        let lines = report.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        guard let last = lines.lastIndex(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+              lines[last] == "</oai-mem-citation>",
+              let footer = lines[..<last].lastIndex(of: "<oai-mem-citation>"), last - footer >= 5,
+              lines[footer + 1] == "<citation_entries>",
+              let entriesEnd = lines[footer...last].firstIndex(of: "</citation_entries>"),
+              entriesEnd + 1 < last - 1, lines[entriesEnd + 1] == "<rollout_ids>",
+              lines[last - 1] == "</rollout_ids>",
+              lines[entriesEnd + 2..<(last - 1)].allSatisfy({ UUID(uuidString: String($0)) != nil }),
+              unfencedLines(report).contains(where: { $0.offset == footer }) else { return report }
+        return lines[..<footer].joined(separator: "\n")
     }
 
     /// Keep inline messages bounded by source size and markup density; the full reader retains the original text.
@@ -297,7 +332,7 @@ enum MarkdownBlocks {
 
         for block in parse(text) {
             if block.kind == "table" {
-                let lines = block.body.components(separatedBy: "\n")
+                let lines = block.body.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
                 if lines.count > 2 {
                     // Repeat the header and alignment row on every table page.
                     appendRows(kind: "table", header: Array(lines.prefix(2)), rows: Array(lines.dropFirst(2)))
@@ -307,7 +342,8 @@ enum MarkdownBlocks {
                 var rows: [String] = []
                 var lines: [String] = []
                 // Preserve the raw marker and keep continuation lines attached to their item.
-                for line in block.body.components(separatedBy: "\n") {
+                for raw in block.body.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+                    let line = String(raw)
                     if listItem(line) != nil, !lines.isEmpty {
                         rows.append(lines.joined(separator: "\n"))
                         lines = []
@@ -334,13 +370,17 @@ enum MarkdownBlocks {
         var codeLanguage: String?
         func flush() {
             if !pending.isEmpty {
-                result.append(MarkdownBlock(id: result.count, kind: kind, body: pending.joined(separator: "\n"),
+                let source = pending.joined(separator: "\n")
+                let body = source.hasSuffix("\r") ? String(source.dropLast()) : source
+                result.append(MarkdownBlock(id: result.count, kind: kind, body: body,
                                             language: kind == "code" ? codeLanguage : nil))
                 pending.removeAll()
             }
         }
         let lines = text.components(separatedBy: "\n")
-        for (index, line) in lines.enumerated() {
+        for (index, rawLine) in lines.enumerated() {
+            // Classify without the carriage return while retaining literal source blocks for citation.
+            let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
             let candidateFence = fence(line)
             if let active = codeFence {
                 if let candidateFence, candidateFence.marker == active.marker,
@@ -350,7 +390,7 @@ enum MarkdownBlocks {
                     codeLanguage = nil
                     kind = "prose"
                 } else {
-                    pending.append(line)
+                    pending.append(rawLine)
                 }
             } else if let candidateFence {
                 flush()
@@ -376,7 +416,7 @@ enum MarkdownBlocks {
                 kind = "prose"
             } else if kind == "prose", !pending.isEmpty, matches(underlineHeading, line) {
                 let marker = line.trimmingCharacters(in: .whitespaces).hasPrefix("=") ? "# " : "## "
-                result.append(MarkdownBlock(id: result.count, kind: "heading", body: marker + pending.joined(separator: " ")))
+                result.append(MarkdownBlock(id: result.count, kind: "heading", body: marker + pending.map { $0.trimmingCharacters(in: .newlines) }.joined(separator: " ")))
                 pending.removeAll()
             } else if matches(divider, line) {
                 flush()
@@ -387,22 +427,22 @@ enum MarkdownBlocks {
                 if kind != "quote" { flush(); kind = "quote" }
                 pending.append(String(line[range.upperBound...]))
             } else if kind == "table" && line.contains("|") {
-                pending.append(line)
+                pending.append(rawLine)
             } else if line.contains("|"), index + 1 < lines.count, lines[index + 1].contains("|"),
                       isTableSeparator(lines[index + 1]), tableCells(line).count == tableCells(lines[index + 1]).count {
                 flush()
                 kind = "table"
-                pending.append(line)
+                pending.append(rawLine)
             } else if kind == "table" && isTableSeparator(line) {
-                pending.append(line)
+                pending.append(rawLine)
             } else if listItem(line) != nil {
                 if kind != "list" { flush(); kind = "list" }
-                pending.append(line)
+                pending.append(rawLine)
             } else if kind == "list" && (line.hasPrefix("  ") || line.hasPrefix("\t")) {
-                pending.append(line)
+                pending.append(rawLine)
             } else {
                 if kind != "prose" { flush(); kind = "prose" }
-                pending.append(line)
+                pending.append(rawLine)
             }
         }
         flush()

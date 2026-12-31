@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import threading
 import time
+import uuid
 
 folder = Path(__file__).resolve().parent
 send_lock = threading.Lock()
@@ -19,6 +20,8 @@ pending = {}
 thread_count = 0
 turn_count = 0
 allowance_count = 0
+# A new peer must never attribute a new turn to a previous process’s saved report.
+peer_id = uuid.uuid4().hex
 
 def stored_turn(thread):
     """Expose a separately persisted read-only history fixture when configured."""
@@ -252,6 +255,8 @@ def finish_timed_routine_turn(thread, turn, marker, report):
         if not (folder / marker).exists():
             complete(thread, turn, "failed")
             return
+        event_item(thread, turn, {"type": "commandExecution", "id": "timed-check-" + turn["id"],
+            "status": "completed", "command": "swift test", "exitCode": 0})
         event_item(thread, turn, {"type": "agentMessage", "id": "timed-report-" + turn["id"],
             "text": report + "\nBlueprint routine result: progress"})
         complete(thread, turn, "completed")
@@ -324,6 +329,11 @@ def approval_wait(thread, turn):
         if choice == "update-progress":
             event("turn/plan/updated", {"threadId": thread, "turnId": turn["id"],
                 "plan": [{"step": "Check progress observation", "status": "inProgress"}]})
+            threading.Thread(target=approval_wait, args=(thread, turn), daemon=True).start()
+            return
+        if choice == "progress-change":
+            event_item(thread, turn, {"type": "fileChange", "id": choice, "status": "completed",
+                "changes": [{"path": ".blueprint/index.md", "kind": {"type": "update"}, "diff": "Synthetic progress change"}]})
             threading.Thread(target=approval_wait, args=(thread, turn), daemon=True).start()
             return
         if choice in ("checkpoint-first", "checkpoint-second"):
@@ -493,7 +503,7 @@ for line in sys.stdin:
                 reply(identifier, result)
         elif method in ("thread/start", "thread/resume"):
             thread_count += 1
-            thread = params.get("threadId", "mock-thread-" + str(thread_count))
+            thread = params.get("threadId", f"mock-thread-{peer_id}-{thread_count}")
             read_only = params.get("sandbox") == "read-only"
             threads[thread] = "image" if read_only and params.get("config", {}).get("features.image_generation") else "readOnly" if read_only else "workspaceWrite"
             cwd = str(Path(params.get("cwd", ".")).resolve())
@@ -558,6 +568,20 @@ for line in sys.stdin:
                 threading.Thread(target=delayed_session_listing, args=(identifier, result), daemon=True).start()
             else:
                 reply(identifier, result)
+        elif method == "thread/compact/start":
+            thread = params["threadId"]
+            assert turns[thread]["status"] == "completed"
+            turn_count += 1
+            turn = {"id": f"mock-compact-{peer_id}-{turn_count}", "status": "inProgress", "items": []}
+            turns[thread] = turn
+            (folder / "routine-compaction-thread").write_text(thread)
+            reply(identifier, {})
+            event("turn/started", {"threadId": thread, "turn": {"id": turn["id"]}})
+            if (folder / "hold-context-refresh").exists():
+                (folder / "context-refresh-held").touch()
+                continue
+            event_item(thread, turn, {"type": "contextCompaction", "id": "mock-context-compaction"})
+            complete(thread, turn, "completed")
         elif method == "thread/turns/list":
             turn = stored_turn(params.get("threadId"))
             data = [{k: turn[k] for k in ("id", "status", "error") if k in turn}] if turn else []
@@ -628,7 +652,7 @@ for line in sys.stdin:
                     send({"id": identifier, "error": {"code": -32000, "message": "Fixture did not observe durable planning or image request"}})
                     continue
             previous = turns.get(thread)
-            turn = {"id": "mock-turn-" + str(turn_count), "status": "inProgress", "items": []}
+            turn = {"id": f"mock-turn-{peer_id}-{turn_count}", "status": "inProgress", "items": []}
             if "Submitted Markdown paths (JSON strings):\n" in prompt:
                 inventory = prompt.rsplit("Submitted Markdown paths (JSON strings):\n", 1)[1].split("Supporting reference paths", 1)[0]
                 turn["workbookPaths"] = [json.loads(line) for line in inventory.splitlines() if line.startswith('"')]
@@ -711,7 +735,24 @@ for line in sys.stdin:
                                        "expected": "Expected product behavior", "evidence": "Earlier evidence only", "action": "Improve the account form",
                                        "acceptance": "Exercise the account form"}
                         reports.append("Blueprint test finding: " + json.dumps(restatement))
-                    reports += ["Blueprint test retest: " + json.dumps(result), "Blueprint test check: " + json.dumps(check)]
+                    if "fixture reopen " in prompt:
+                        scenario = next(line.split("fixture reopen ", 1)[1].strip()
+                                        for line in prompt.splitlines() if "fixture reopen " in line)
+                        result.update(result="open", evidence="Fixture regression on the account form")
+                        check.update(status="issue", evidence="Replayed the account form and observed incorrect insets.")
+                        if scenario == "observation":
+                            result["method"] = "observation"
+                        elif scenario == "missing artifact":
+                            result.pop("artifactFingerprint")
+                        elif scenario == "wrong artifact":
+                            check["artifactFingerprint"] = "0" * 64
+                        elif scenario == "passing check":
+                            check["status"] = "passed"
+                        reports.append("Blueprint test retest: " + json.dumps(result))
+                        if scenario not in ("observation", "missing check"):
+                            reports.append("Blueprint test check: " + json.dumps(check))
+                    else:
+                        reports += ["Blueprint test retest: " + json.dumps(result), "Blueprint test check: " + json.dumps(check)]
                     if key != "export-feature":
                         reports += ["Blueprint test check: " + json.dumps({"id": "retest-export-feature", "title": "Export feature", "status": "blocked", "method": "observation", "evidence": "Not implemented"})]
                 else:
@@ -957,7 +998,18 @@ for line in sys.stdin:
                 event("item/started", {"threadId": thread, "turnId": turn["id"],
                     "item": started_item})
                 (folder / "turn-started.json").write_text(json.dumps({"threadId": thread, "turnId": turn["id"], "text": prompt, "effort": params.get("effort")}))
-                if "GENERAL SPECIFICATION COVERAGE" in prompt and (folder / "workbook-fixture").exists():
+                if "GENERAL SPECIFICATION COVERAGE" in prompt and (folder / "workbook-completion-drift").exists():
+                    added = folder / "Project" / ".blueprint" / "completion-drift.md"
+                    added.write_text("# Newly discovered confirmed requirement\nImplement later.\n")
+                    report = ["Fixture completed the submitted requirements; one new requirement remains."]
+                    for path in turn["workbookPaths"]:
+                        report.append("Blueprint workbook: " + json.dumps({"path": path, "status": "verified", "detail": "Fixture verification passed."}))
+                    report.append("Blueprint workbook: " + json.dumps({"path": ".blueprint/completion-drift.md", "status": "remaining", "detail": "New outstanding requirement."}))
+                    report.append("Blueprint task result: complete")
+                    event_item(thread, turn, {"type": "commandExecution", "id": "completion-drift-check", "status": "completed", "command": "verify fixture", "exitCode": 0})
+                    event_item(thread, turn, {"type": "agentMessage", "id": "completion-drift-report", "text": "\n".join(report)})
+                    complete(thread, turn, "completed")
+                elif "GENERAL SPECIFICATION COVERAGE" in prompt and (folder / "workbook-fixture").exists():
                     event_item(thread, turn, {"type": "commandExecution", "id": "fixture-workbook-check-" + turn["id"],
                         "status": "completed", "command": "verify workbook fixture", "exitCode": 0})
                     report = ["Reviewed the workbook fixture. The external audit remains."]
@@ -1009,6 +1061,34 @@ for line in sys.stdin:
                     complete(thread, turn, "completed")
                 elif "mock burst build" in text:
                     threading.Thread(target=burst_activity, args=(thread, turn), daemon=True).start()
+                elif "mock context refresh" in text:
+                    if " · continuation 4." in text:
+                        assert (folder / "routine-compaction-thread").read_text() == thread
+                        assert "First productive fixture report." in prompt
+                        assert "Unproductive narrative." not in prompt
+                        event_item(thread, turn, {"type": "commandExecution", "id": "context-recovered-check", "status": "completed", "command": "swift test", "exitCode": 0})
+                        event_item(thread, turn, {"type": "agentMessage", "id": "context-recovered-report", "text": "Productive recovery after context refresh.\nBlueprint routine result: progress"})
+                        (folder / "deny-allowance").touch()
+                    elif " · continuation " in text:
+                        event_item(thread, turn, {"type": "agentMessage", "id": f"unproductive-{turn['id']}", "text": "Unproductive narrative.\nBlueprint routine result: no progress"})
+                    else:
+                        event_item(thread, turn, {"type": "commandExecution", "id": "context-first-check", "status": "completed", "command": "swift test", "exitCode": 0})
+                        event_item(thread, turn, {"type": "agentMessage", "id": "context-first-report", "text": "First productive fixture report.\nBlueprint routine result: progress"})
+                    complete(thread, turn, "completed")
+                elif "mock bare marker recovery" in text:
+                    if " · continuation 2." in text:
+                        assert "First meaningful fixture result." in prompt
+                        assert "Begin this turn with a concrete inspection or implementation action" in prompt
+                        assert "Previous turn's results" not in prompt
+                        event_item(thread, turn, {"type": "commandExecution", "id": "bare-marker-recovered-check", "status": "completed", "command": "swift test", "exitCode": 0})
+                        event_item(thread, turn, {"type": "agentMessage", "id": "bare-marker-recovery-report", "text": "Recovered useful work.\nBlueprint routine result: progress"})
+                        (folder / "deny-allowance").touch()
+                    elif " · continuation 1." in text:
+                        event_item(thread, turn, {"type": "agentMessage", "id": "bare-marker-only-report", "text": "Blueprint routine result: no progress"})
+                    else:
+                        event_item(thread, turn, {"type": "commandExecution", "id": "bare-marker-first-check", "status": "completed", "command": "swift test", "exitCode": 0})
+                        event_item(thread, turn, {"type": "agentMessage", "id": "bare-marker-first-report", "text": "First meaningful fixture result.\nBlueprint routine result: progress"})
+                    complete(thread, turn, "completed")
                 elif "mock unsupported progress" in text:
                     event_item(thread, turn, {"type": "collabAgentToolCall", "id": f"delegate-{turn['id']}",
                         "status": "completed", "tool": "wait"})

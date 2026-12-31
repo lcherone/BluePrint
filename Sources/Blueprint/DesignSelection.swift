@@ -161,7 +161,36 @@ enum DesignSelection {
     }
 }
 
+/// A viewing choice identified by its exact artifact path.
+struct DesignPickerOption: Identifiable {
+    let path: String
+    let label: String
+    var id: String { path }
+
+    /// Preserve concept order and qualify only titles shared by multiple options.
+    static func options(for designs: [Artifact]) -> [Self] {
+        let titled = designs.map { (design: $0, title: $0.designTitle) }
+        let counts = Dictionary(titled.map { ($0.title, 1) }, uniquingKeysWith: +)
+        return titled.map { design, title in
+            let label = counts[title, default: 0] > 1 ? "\(title) (\(design.workbookRelativePath))" : title
+            return Self(path: design.path, label: label)
+        }
+    }
+}
+
 extension Artifact {
+    /// The display path relative to the portable workbook directory.
+    var workbookRelativePath: String {
+        path.hasPrefix(".blueprint/") ? String(path.dropFirst(".blueprint/".count)) : path
+    }
+
+    /// Human-readable concept names, including when a design folder contains several previews.
+    var designTitle: String {
+        let url = URL(fileURLWithPath: path)
+        let name = self.name == "preview.html" ? url.deletingLastPathComponent().lastPathComponent : url.deletingPathExtension().lastPathComponent
+        return name.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ").capitalized
+    }
+
     /// A scanned project raster image available to the Designs library, separate from concept snapshots.
     var isDesignLibraryImage: Bool {
         path.hasPrefix(".blueprint/assets/") && ["png", "jpg", "jpeg", "webp"].contains((path as NSString).pathExtension.lowercased())

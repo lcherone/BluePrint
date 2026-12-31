@@ -53,9 +53,9 @@ Open **Queue** to see the running task, approved waiting requests and proposals 
 
 The queue belongs to the selected project and survives restart. Interruption, unconfirmed delivery, changed approved artifacts or unavailable usage may pause it for review. Resume deliberately after resolving the reported reason or reopening Blueprint.
 
-![Development queue with two clearly named approved waiting tasks, reorder controls, Run next only and Resume queue](docs/screenshots/development-queue-modes.jpg)
+![Development queue with scoped tasks followed by a general specification build, drag handles, reorder controls, Run next only and Resume queue](docs/screenshots/development-queue-20261231.jpg)
 
-*Review waiting tasks in order and choose whether to run just the next change or resume the queue. [See a real task awaiting approval with its follow-up waiting](docs/screenshots/development-queue-active.jpg).*
+*Current native queue in a disposable fixture. Review waiting tasks in order and choose whether to run just the next change or resume the queue. [See a real task awaiting approval with its follow-up waiting](docs/screenshots/development-queue-active.jpg).*
 
 [Manage the development queue](docs/getting-started.md#manage-the-development-queue) · [Verified serial execution](docs/integration.md#development-queue-verification-23-december)
 
@@ -95,13 +95,17 @@ Review concrete opportunities reported by a development or improvement pass, wit
 
 You can discuss saved recommendations and add checklist follow-ups in Plan. Checklist work remains subject to the current improvement run's authorised scope.
 
-![Actual recommendation review with a reported 4.09:1 footer contrast, required task review and separate Discuss, Add to checklist and Prepare task controls](docs/screenshots/recommendation-review-20261223.jpg)
+![Native recommendation review with Approve, Approve all, Discuss, Add to checklist, Prepare task and source report controls](docs/screenshots/recommendation-review-20261231.jpg)
 
-*In a live disposable project, Blueprint surfaced a specific contrast problem and a measurable improvement target. Review the finding and choose the next action. See the [next-step workflow](.blueprint/next-steps.md) for its lifecycle and approval behavior.*
+*Current native recommendation review using synthetic findings. In an [earlier managed-session example](docs/screenshots/recommendation-review-20261223.jpg), Blueprint surfaced a specific contrast problem and a measurable improvement target. See the [next-step workflow](.blueprint/next-steps.md) for its lifecycle and approval behavior.*
 
 ### Test the whole product
 
 Open **Test** and choose **Run test** for a coordinated product review. Specialist agents inspect the current project, exercise workflows using isolated test fixtures, and report coverage across functionality, usability, branding, layout, accessibility, reliability, performance and engineering. Review evidence and proposed changes in Test, where findings link to the living specification and existing development queue. Use **Retest** after implementing changes to check the original acceptance criteria. See the [Test workspace](.blueprint/product-testing.md).
+
+![Native Test workspace showing a partial review with three of five checks covered and all five result states](docs/screenshots/test-coverage-20261231.jpg)
+
+*Current native Test presentation in an isolated fixture. [View the compact dark appearance](docs/screenshots/test-coverage-compact-dark-20261231.jpg).*
 
 ### Configure your improvement team
 
@@ -120,7 +124,7 @@ The **Team prompt generator** helps you steer specialist effort across engineeri
 
 Add your own instructions or import prompts from Markdown files. Set **Minimum working time** in the [routine editor](docs/screenshots/current-routines.jpg) to sustain improvement across passes. The Build inspector reports active time, progress and whether the target was met. A routine pauses or ends when it needs your input, available usage or recovery from an interrupted session.
 
-See [the routine and timing guide](docs/getting-started.md#sustained-improvement-routines) for scheduling, recovery and actual capacity limits. The active-time scheduling policy is covered by deterministic lifecycle tests; a complete live one-hour application routine remains to be verified.
+See [the routine and timing guide](docs/getting-started.md#sustained-improvement-routines) for scheduling, recovery and actual capacity limits. A live managed-account fixture completed 1 hour and 58 seconds of observed active work, passed 63 acceptance tests and released a separately approved queued task. [Recorded evidence](.blueprint/improvement-duration.md#31-december-managed-one-hour-acceptance).
 
 [Brand identity skill](Resources/Skills/brand-identity/SKILL.md) · [Comprehensive README skill](Resources/Skills/comprehensive-readme/SKILL.md) · [Default product improvement mission](Resources/ProductImprovement.md)
 
@@ -193,4 +197,4 @@ The suite covers filesystem and artifact protection, transport recovery and resp
 - [Interface specification](.blueprint/interface.md) and [brand identity guidelines and assets](.blueprint/branding.md) – current design decisions and reference studies.
 - [Product social preview artwork](docs/assets/branding/social-preview.png) – established Blueprint identity alongside an authentic Fieldnote workspace capture.
 
-The Fieldnote images use disposable demonstration projects. The planning, development queue, completion report and recommendation captures record actual native interactions during managed-account runs. The current design comparison shows the refreshed interface using copied Fieldnote design artifacts and a representative planning conversation in an isolated fixture. Configuration examples also use representative local fixture data. The [original single-concept screenshot](docs/screenshots/fieldnote-design.jpg) and animated tour preserve the earlier live workflow. See [integration findings](docs/integration.md) for verified live behavior and version-specific evidence.
+The Fieldnote images use disposable demonstration projects. The earlier Fieldnote planning, development queue, completion report and recommendation captures record actual native interactions during managed-account runs. The current queue, recommendation and Test screenshots use a separate native acceptance fixture with synthetic data. The current design comparison shows the refreshed interface using copied Fieldnote design artifacts and a representative planning conversation in an isolated fixture. Configuration examples also use representative local fixture data. The [original single-concept screenshot](docs/screenshots/fieldnote-design.jpg) and animated tour preserve the earlier live workflow. See [integration findings](docs/integration.md) for verified live behavior and version-specific evidence.

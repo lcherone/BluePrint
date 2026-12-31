@@ -1,60 +1,90 @@
-<!-- Blueprint managed workbook coverage 81e5caabb40e7bb9c712a5e30b9ab4b86820949007c2e117ea54d4963291798f -->
+<!-- Blueprint managed workbook coverage 287cf79d15cd06729b33ba9486997853f3c030ffc575288c89a5d6ca0f792c05 -->
 # Workbook build coverage
 
-Last completed general specification turn, submitted revision `bc1032c9d7c8`. Results are agent-reported. Confirm them against the actual requirements, code and verification evidence. Paths refer to the submitted files. Durable requirements remain in the current workbook.
+Last completed general specification turn, submitted revision `6395df0466da`. Results are agent-reported. Confirm them against the actual requirements, code and verification evidence. Paths include submitted files and any documents discovered during completion. Final observed revision: 60708a7ab0d7. Durable requirements remain in the current workbook.
 
-Workbook coverage: 24 of 24 submitted documents reported. 14 documents require further work or review. The managed coverage record itself is excluded from the lists below.
+Workbook coverage: 25 of 25 submitted documents reported. 13 documents require further work or review. 20 individual acceptance criteria remain open. The coverage record is listed only if it requires further work or review.
 
 ## Outstanding work and review
 
-- build-and-install.md · Work remains
-  Built and independently verified signed candidate 22. Reviewed installation and relaunch through the running app remain pending.
-- chat-flow.md · Work remains
-  Reviewed chronological conversation, draft handling and live progress against recorded view and Workspace checks. Native scroll following, focus and first-frame timing remain open.
-- improvement-duration.md · Work remains
-  Current model checks passed for routine scheduling and active duration. The recorded one-minute Workspace fixture covers serial continuation. Managed one-hour completion and report delivery remain open.
-- index.md · Work remains
-  Matched the full recursive inventory to the submission and linked build 22 and revision bc1032c9d7c8. Native and managed acceptance and full line-by-line reconciliation remain open.
-- interface.md · Work remains
-  Reviewed the Brand Board choice, Build layout, routine controls and shared native forms. Prior WebKit checks cover preview isolation at 1024 and 390 pixels. Native pane proportions and keyboard behavior remain open.
-- next-steps.md · Work remains
-  Reviewed approval, exact batch scope, provenance and completion against model checks and recorded Workspace fixtures. Native Retry, save recovery and focus restoration remain open.
-- product-audit-2026-12-30.md · Work remains
-  Reviewed the follow-up status and verified a new signed candidate for delivery. Native warning comparison, reviewed installation, routine editor accessibility, pane stability and current documentation captures remain open. Reference-image ownership still needs a product decision.
-- product-testing.md · Work remains
-  Reviewed snapshot provenance, finding identity, retest matching and historical report scope against recorded Workspace Product Test results. Native presentation and two managed retests remain open. Automatic post-Build Test is a proposal.
-- product.md · Work remains
-  Updated the coverage requirement and verified it with passing model and Workspace workbook suites. Native layout and accessibility, managed queue progression and one-hour routine acceptance remain open.
-- state.md · Work remains
-  Recorded the coverage fix, passing focused checks, build 22 fingerprint, signature verification and outstanding acceptance. Older historical sections received selective review.
-- task-queue.md · Work remains
-  Reviewed serial dispatch, reviewed scope and retry attachments against recorded Workspace fixtures. Valid and rejected native drags and managed continuation after incomplete coverage remain open.
-- test-findings.md · Work remains
-  Preserved the managed record. No finding is marked Outstanding confirmed work. Coverage breakdown and unreadable-workbook guidance still await managed retest.
-- token-efficiency.md · Work remains
-  Reviewed bounded context, usage evidence and recommendation batching. Recorded fixtures establish turn counts. Live batching savings and sustained allowance behavior remain unmeasured.
-- ui-polish.md · Work remains
-  Reviewed the priority matrix and recorded compact and regular fixture work. Native warning comparison, pane stability, VoiceOver, keyboard focus and refreshed captures remain open.
+- [build-and-install.md](build-and-install.md) · Work remains
+  Candidate and installed build 32 both passed strict recursive signature verification. Their executables and engines matched.
+  - Reviewed local update · Work remains: The installed application is running. The approval and installation transaction was not observed.
+- [chat-flow.md](chat-flow.md) · Work remains
+  The completion audit records chronological interleaving, scroll following and draft focus in native fixtures.
+  - Native presentation timing · Work remains: Existing callbacks and geometry do not establish when frames were presented.
+- [completion-audit-2026-12-31.md](completion-audit-2026-12-31.md) · Work remains
+  The audit records the prior completed implementation and sustained round. Focused rechecks passed on the source fingerprint embedded in build 32.
+  - CA-01 · Reported verified: Workspace workbook recheck reconciled a newly added plan before delivery and preserved the result through history recovery.
+  - CA-02 · Reported verified: The audit records a focused delivery regression that preserved primary delivery and withheld queue progression after an unsupported routine.
+  - CA-03 · Reported verified: Recorded model checks cover missing and duplicate criterion results and fenced examples.
+  - CA-04 · Reported verified: The audit records corrected release documentation and a comparable managed Index-link retest.
+  - CA-05 · Work remains: Recorded matched inputs, callbacks, geometry and process samples found no large callback hitch. Larger matched samples and presented-frame traces remain open. The selected Command Line Tools lack xctrace.
+  - CA-06 · Reported verified: Recorded native fixtures exercised chat following, draft focus, layout transitions and consistent saved warnings.
+  - CA-07 · Reported verified: Recorded native valid and rejected drags, persisted order after relaunch and single-entry Run next passed.
+  - CA-08 · Work remains: Recorded native recovery and exact focus return passed. The extra Tab stop and spoken VoiceOver remain open.
+  - CA-09 · Reported verified: Recorded managed routine completed at 1h 0m 58s of active work, delivered the durable report and released the separate queued task.
+  - CA-10 · Work remains: Focused Test checks passed. Spoken VoiceOver for the duplicate-design finding still requires comparable Test retest evidence.
+  - CA-11 · Work remains: Build 32 candidate and installed signatures passed, executable and engine bytes matched, and the installed process was observed. The reviewed update transaction remains unverified.
+  - CA-12 · Work remains: Prior managed callbacks, image generation, native annotation, batching and sustained allowance passed. Fresh sign-in completion, actual expiry or exhaustion and physical screen-region capture remain open.
+- [index.md](index.md) · Work remains
+  Updated current candidate and installed status, and linked the focused rechecks. Final inventory contains 25 Markdown documents and 17 supporting files.
+  - Current delivery and open checks · Work remains: The linked completion audit retains five open acceptance items.
+- [interface.md](interface.md) · Work remains
+  Preserved the explicit Brand Board selection, exploratory Studio reference and native appearance. Prior native evidence covers split stability and adaptive review contrast.
+  - Viewing designs with the same title · Work remains: Focused inspector verified distinct labels, paths and preview content with independent explicit selection. Prior native accessibility names were distinct. Spoken VoiceOver remains open.
+- [next-steps.md](next-steps.md) · Work remains
+  Recorded recommendation evidence covers retry, save recovery, dismissal navigation, batching and return to the initiating control.
+  - Native recommendation keyboard and assistive navigation · Work remains: One extra Tab stop after nested-sheet dismissal and spoken VoiceOver remain open.
+- [product-audit-2026-12-30.md](product-audit-2026-12-30.md) · Work remains
+  The 31 December follow-up supersedes earlier acceptance snapshots. AUD-08 remains a proposal on attachment ownership and discard.
+  - AUD-05 · Work remains: Signed installed build 32 matches the candidate and is running. The reviewed installation transaction was not observed.
+- [product-testing.md](product-testing.md) · Work remains
+  Focused Test checks passed for provenance, exclusions, interrupted replay, screenshot privacy, historical navigation and retest matching. Automatic post-Build Test remains proposed.
+  - Comparable native retest · Work remains: The duplicate-design finding still needs spoken VoiceOver evidence in a comparable managed retest.
+- [product.md](product.md) · Work remains
+  Workbook reconciliation, reviewed optimisation, isolated planning and managed queue progression have recorded implementation evidence. Open product decisions remain in the index.
+  - Workbook lifecycle and optimisation · Reported verified: Focused Workspace recheck passed exact unindexed reads, stale review rejection, application and undo, interrupted removal recovery and final coverage reconciliation.
+  - Native interaction and accessibility · Work remains: Presented-frame timing, recommendation traversal and spoken accessibility remain open.
+  - Managed integration acceptance · Work remains: Fresh sign-in completion, actual expiry or exhaustion and physical screen-region selection remain unverified.
+- [state.md](state.md) · Work remains
+  Recorded three passing focused suites, the matched signed bundles and the observed installed process. Preserved chronological verification evidence.
+  - Current candidate and acceptance · Work remains: The existing candidate matches live source. The linked audit retains the acceptance checks that require further evidence.
+- [test-findings.md](test-findings.md) · Work remains
+  Managed bytes were preserved. The record contains 19 resolutions and one outstanding confirmed finding.
+  - design-picker-duplicate-concept-names · Work remains: Focused label, preview and selection checks passed. Prior native evidence confirms distinct accessibility names and previews. Spoken VoiceOver remains unverified.
+- [token-efficiency.md](token-efficiency.md) · Work remains
+  Recorded controlled managed batching reduced reported tokens by 73.47% for equivalent fixture outcomes. The managed hour-long routine completed within allowance.
+  - Managed allowance exhaustion · Work remains: Successful operation within allowance was observed previously. Actual managed exhaustion and expiry remain unverified.
+- [ui-polish.md](ui-polish.md) · Work remains
+  Recorded native checks cover layout, warnings, routine editor and keyboard return. The current focus and presentation gaps remain linked to the completion audit.
+  - 13. Designs as a visual review workspace · Work remains: Distinct picker labels and independent previews are verified. Spoken VoiceOver retest remains open.
+  - 18. Keyboard, focus and accessibility pass · Work remains: Recommendation controls regained their exact initiating focus in prior fixtures. One extra Tab stop and spoken VoiceOver remain open.
+  - 20. Perceived responsiveness and bounded rendering · Work remains: Existing native callbacks and geometry samples do not measure presented frames.
 
 
 ## Reported delivery and reviewed context
 
 - branding.md · Reference reviewed
-  Reviewed the cobalt plan mark, Brand Board selection and alternate design studies. The signed candidate's icon and mark matched their source files.
+  Reviewed the cobalt identity, system appearance and Brand Board selection. Studio and Midnight remain design references.
 - evidence/2026-12-28-composer-redraws/README.md · Reference reviewed
-  Reviewed the historical composer playback and process sampling conditions. This run collected no new redraw measurements.
+  Historical line-wrap playback and process sampling evidence.
 - evidence/2026-12-28-interaction-latency/README.md · Reference reviewed
-  Reviewed historical input latency and the recorded event, queue and handler boundaries. This run collected no new latency measurements.
+  Historical native input-to-handler measurements and unsampled interaction conditions.
 - evidence/2026-12-28-scroll-layout/README.md · Reference reviewed
-  Reviewed the historical matched wheel-event captures and layout observations. Current native scrolling and timing remain open.
+  Historical matched wheel input and active layout observations.
 - evidence/2026-12-29-build-header-observation/README.md · Reference reviewed
-  Reviewed compact and regular Build return observations and the recorded feed evaluation and layout boundaries.
+  Historical compact and regular Build header observations and follow-up trace points.
 - evidence/2026-12-30-build-reentry-trace/README.md · Reference reviewed
-  Reviewed compact and regular callback and geometry evidence. Both compressed trace archives passed integrity checks. The compositor trace tool was unavailable.
+  Historical Build return callback and geometry evidence. Both retained process sample archives decompressed successfully.
 - header-polish.md · Reported verified
-  Existing native captures cover the compact identity, separate connection indicator and regular and compact appearances. Candidate 22 preserved the matching bundled brand assets.
+  Prior native captures cover the compact Blueprint identity, separate connection indicator and regular and compact appearance.
 - idea-studio.md · Reported verified
-  Reviewed the existing native import, review, promotion and recovery evidence. The current model suite passed persisted conversation, exact large import, safe naming and exclusive promotion checks.
+  Recorded acceptance covers folder-free planning, exact large-prompt import, review and cancellation, exclusive promotion, archive recovery and compact native layouts.
+- improvement-duration.md · Reported verified
+  The later continuation policy supersedes early exhaustion. Recorded deterministic timing and managed one-hour completion passed, including durable report delivery and subsequent queue progression.
+- task-queue.md · Reported verified
+  Recorded queue checks cover valid and rejected native reorders, persistence, Run next, scope safeguards and managed progression after an incomplete general build.
 - test-findings-external-edits-6314d6cf0336580502a37a459923af402eb9c0d107f73e942e29b4fd0d7edd67.md · Reference reviewed
-  Reviewed the preserved external-edits Test findings snapshot as historical evidence.
+  Preserved historical external-edits snapshot with superseded finding states and its recorded unresolved heading fragment.
 

@@ -46,10 +46,39 @@ struct DevelopmentProgress: Codable, Equatable, Identifiable {
         let status: Status
     }
 
+    /// Compact evidence from server-reported activity, retained independently of the technical log.
+    struct ObservedWork: Codable, Equatable {
+        var changeEvents = 0
+        var recentPaths: [String] = []
+        var recognizedChecks = 0
+        var confirmedChecks = 0
+        var confirmedBuilds = 0
+        var failures = 0
+
+        /// Retain the latest distinct named changes without accumulating the full file history.
+        mutating func recordChanges(_ paths: [String]) {
+            changeEvents += 1
+            for path in paths where !path.isEmpty {
+                recentPaths.removeAll { $0 == path }
+                recentPaths.append(path)
+            }
+            recentPaths = Array(recentPaths.suffix(8))
+        }
+
+        var summary: String {
+            [changeEvents > 0 ? "\(changeEvents) recorded file-change \(changeEvents == 1 ? "event" : "events")" : nil,
+             confirmedBuilds > 0 ? "\(confirmedBuilds) confirmed \(confirmedBuilds == 1 ? "build" : "builds")" : nil,
+             recognizedChecks > 0 ? "\(confirmedChecks) of \(recognizedChecks) checks confirmed" : nil,
+             failures > 0 ? "\(failures) recorded \(failures == 1 ? "failure" : "failures")" : nil]
+                .compactMap { $0 }.joined(separator: " · ")
+        }
+    }
+
     var id = UUID()
     var steps: [Step] = []
     var explanation = ""
     var updates: [String] = []
+    var observedWork: ObservedWork?
 
     /// Accept a complete server plan snapshot, including explicit reopened or removed steps.
     mutating func applyPlan(_ params: JSON, redacting: (String) -> String) {
@@ -70,7 +99,26 @@ struct DevelopmentProgress: Codable, Equatable, Identifiable {
         if updates.count > 4 { updates.removeFirst(updates.count - 4) }
     }
 
-    var hasContent: Bool { !steps.isEmpty || !explanation.isEmpty || !updates.isEmpty }
+    /// Update the user-facing evidence only for a completed change, recognized check or recorded failure.
+    mutating func recordActivity(_ item: JSON, namedPaths: [String], failed: Bool) {
+        var evidence = observedWork ?? ObservedWork()
+        if item["type"] as? String == "fileChange", item["status"] as? String == "completed" {
+            evidence.recordChanges(namedPaths)
+        }
+        if item["type"] as? String == "commandExecution", let command = item["command"] as? String {
+            let completed = item["status"] as? String == "completed"
+            let check = VerificationCommandKind.evidence(command, exitCode: completed ? VerificationCommandKind.reportedExitCode(item) : nil)
+            if check.recognized { evidence.recognizedChecks += 1 }
+            if check.confirmed {
+                evidence.confirmedChecks += 1
+                if case .build? = VerificationCommandKind.recognize(command) { evidence.confirmedBuilds += 1 }
+            }
+        }
+        if failed { evidence.failures += 1 }
+        if !evidence.summary.isEmpty { observedWork = evidence }
+    }
+
+    var hasContent: Bool { !steps.isEmpty || !explanation.isEmpty || !updates.isEmpty || observedWork != nil }
 }
 
 struct Message: Codable, Identifiable {
@@ -87,22 +135,35 @@ struct Message: Codable, Identifiable {
     var developmentOutcome: String?
     var developmentActivityWarning: Bool?
     var developmentProgress: DevelopmentProgress?
+    var developmentRoutineTiming: String?
+    var developmentSpecificationBuild: Bool?
+    var developmentObservedWork: Bool?
 
     /// Keep long development details behind the full-message action in conversation.
     var developmentPreview: String? {
-        guard role == "development", text.count > 420 else { return nil }
+        let previewLimit = developmentOutcome == nil ? 400 : 1200
+        guard role == "development", text.count > previewLimit + 20 else { return nil }
         let report = developmentOutcome ?? text
-        guard report.count > 400 else { return report }
-        let prefix = report.prefix(400)
+        guard report.count > previewLimit else { return report }
+        let prefix = report.prefix(previewLimit)
         if let lineEnd = prefix.lastIndex(where: \.isNewline),
-           prefix.distance(from: prefix.startIndex, to: lineEnd) >= 200 {
+           prefix.distance(from: prefix.startIndex, to: lineEnd) >= previewLimit / 2 {
             return prefix[..<lineEnd].trimmingCharacters(in: .whitespacesAndNewlines) + "\n\n…"
         }
         if let wordEnd = prefix.lastIndex(where: \.isWhitespace),
-           prefix.distance(from: prefix.startIndex, to: wordEnd) >= 320 {
+           prefix.distance(from: prefix.startIndex, to: wordEnd) >= previewLimit * 4 / 5 {
             return prefix[..<wordEnd].trimmingCharacters(in: .whitespacesAndNewlines) + "…"
         }
         return String(prefix) + "…"
+    }
+
+    /// Present the delivery label in readers while preserving the exact saved message for copying.
+    var developmentReaderText: String {
+        guard let report = DevelopmentReportPresentation(message: self, preview: text),
+              let outcome = report.outcome, let label = report.deliveryLabel, label != outcome.label,
+              let boundary = text.range(of: "\n\n"),
+              text[..<boundary.lowerBound].hasSuffix(outcome.label) else { return text }
+        return String(text[..<boundary.lowerBound].dropLast(outcome.label.count)) + label + text[boundary.lowerBound...]
     }
 }
 
@@ -113,6 +174,12 @@ struct DevelopmentReportPresentation {
     let outcome: DevelopmentTaskOutcome?
     let narrative: String
     let activityWarning: Bool
+    let specificationBuild: Bool
+    let observedWork: Bool
+
+    var deliveryLabel: String? { outcome?.presentationLabel(specification: specificationBuild, observedWork: observedWork) }
+
+    var hasProgressRemaining: Bool { outcome == .incomplete && observedWork }
 
     /// Recognize only the generated header in a bounded preview of the same saved report.
     init?(message: Message, preview: String) {
@@ -133,6 +200,9 @@ struct DevelopmentReportPresentation {
         guard fields.count == 1 || outcome != nil else { return nil }
         narrative = String(preview[boundary.upperBound...])
         activityWarning = message.developmentActivityWarning == true
+        specificationBuild = message.developmentSpecificationBuild ?? (title == "Build current specification")
+        let evidence = message.developmentProgress?.observedWork
+        observedWork = message.developmentObservedWork ?? ((evidence?.changeEvents ?? 0) > 0 || (evidence?.confirmedChecks ?? 0) > 0)
     }
 }
 
@@ -453,22 +523,7 @@ struct ImprovementWorkItem: Codable, Identifiable, Equatable {
     /// Recognize exact protocol records outside fenced examples and quoted text.
     private static func suggestionRecords(_ report: String) -> [SuggestionRecord] {
         var records: [SuggestionRecord] = []
-        var fence: (marker: Character, length: Int)?
-        for (offset, line) in report.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
-            let fenceStart = line.unicodeScalars.first { !CharacterSet.whitespaces.contains($0) }
-            if fenceStart == "`" || fenceStart == "~" {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                let marker: Character = fenceStart == "`" ? "`" : "~"
-                let length = trimmed.prefix(while: { $0 == marker }).count
-                if length >= 3 {
-                    if let open = fence {
-                        if marker == open.marker, length >= open.length,
-                           trimmed.dropFirst(length).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { fence = nil }
-                    } else { fence = (marker, length) }
-                    continue
-                }
-            }
-            guard fence == nil, line.hasPrefix(suggestionPrefix) else { continue }
+        for (offset, line) in MarkdownBlocks.unfencedLines(report) where line.hasPrefix(suggestionPrefix) {
             let fields = line.dropFirst(suggestionPrefix.count).split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             guard fields.count == 4, fields.dropFirst().allSatisfy({ !$0.isEmpty }), fields[1].count <= 200 else { continue }
@@ -485,7 +540,7 @@ struct ImprovementWorkItem: Codable, Identifiable, Equatable {
     static func removingSuggestionRecords(_ report: String) -> String {
         let recognized = Set(suggestionRecords(report).map(\.line))
         guard !recognized.isEmpty else { return report }
-        return report.split(separator: "\n", omittingEmptySubsequences: false).enumerated()
+        return report.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated()
             .filter { !recognized.contains($0.offset) }.map(\.element).joined(separator: "\n")
     }
 
@@ -539,7 +594,7 @@ struct ImprovementWorkItem: Codable, Identifiable, Equatable {
     static func merge(_ report: String, into existing: [Self], eligibleSuggestions: Set<UUID>? = nil) -> [Self] {
         var items = existing
         let prefix = "Blueprint work item: "
-        for line in report.split(separator: "\n") where line.hasPrefix(prefix) {
+        for (_, line) in MarkdownBlocks.unfencedLines(report) where line.hasPrefix(prefix) {
             let fields = line.dropFirst(prefix.count).split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             guard fields.count == 3 else { continue }
@@ -960,10 +1015,14 @@ enum DevelopmentTaskOutcome: String, Codable {
 
     /// Accept only one exact final result line; missing or conflicting declarations require review.
     static func reported(in summary: String) -> Self {
-        let lines = summary.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        let markers = lines.filter { $0.hasPrefix(reportPrefix) }
-        guard lines.count > 1, markers.count == 1, let marker = markers.first, lines.last == marker,
-              let outcome = Self(rawValue: String(marker.dropFirst(reportPrefix.count))), outcome != .unconfirmed else { return .unconfirmed }
+        let report = MarkdownBlocks.withoutRuntimeCitationFooter(summary)
+        let lines = report.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        let narrative = lines.indices.filter { !lines[$0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let markers = MarkdownBlocks.unfencedLines(report).filter { $0.line.hasPrefix(reportPrefix) }
+        guard narrative.count > 1, markers.count == 1, let declaration = markers.first,
+              narrative.last == declaration.offset else { return .unconfirmed }
+        let marker = declaration.line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let outcome = Self(rawValue: String(marker.dropFirst(reportPrefix.count))), outcome != .unconfirmed else { return .unconfirmed }
         return outcome
     }
 
@@ -974,6 +1033,12 @@ enum DevelopmentTaskOutcome: String, Codable {
         case .blocked: return "Task blocked"
         case .unconfirmed: return "Task outcome unconfirmed"
         }
+    }
+
+    /// Give partial delivery a forward-looking label without changing the stored outcome contract.
+    func presentationLabel(specification: Bool, observedWork: Bool) -> String {
+        if self == .incomplete && (specification || observedWork) { return "Work remaining" }
+        return label
     }
 }
 
@@ -1035,7 +1100,7 @@ enum RecommendationBatch {
     static func results(in summary: String) -> [UUID: (outcome: DevelopmentTaskOutcome, evidence: String)] {
         var results: [UUID: (outcome: DevelopmentTaskOutcome, evidence: String)] = [:]
         var seen: Set<UUID> = []
-        for line in summary.split(whereSeparator: \.isNewline) where line.hasPrefix(resultPrefix) {
+        for (_, line) in MarkdownBlocks.unfencedLines(summary) where line.hasPrefix(resultPrefix) {
             let fields = line.dropFirst(resultPrefix.count).split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             guard let first = fields.first, let id = UUID(uuidString: first) else { continue }
@@ -1179,9 +1244,14 @@ struct Project: Codable, Identifiable {
     var recordedBuildItems: [String]?
     var buildTurnID: String?
     var buildSubmissionPending: Bool?
+    /// Track an auxiliary context refresh without attributing it to development delivery.
+    var routineCompactionPreviousTurnID: String?
+    var routineCompactionTurnID: String?
     var pendingBuildRevision: String?
     /// Coverage belongs to a confirmed general specification turn, never to a scoped task.
     var workbookCoverage: WorkbookCoverage?
+    /// Persist a confirmed coverage publication until its portable record is written or reviewed.
+    var workbookStatusPendingTurnID: String?
     var pendingWorkbookCoverage: WorkbookCoverage?
     var workbookReview: WorkbookReviewProposal?
     var automaticWorkbookReview: Bool?
@@ -1319,22 +1389,41 @@ struct Project: Codable, Identifiable {
     /// Display delivery separately from the saved server/sequence lifecycle state.
     var developmentDisplayStatus: String {
         if buildStatus == "Completed" {
-            if developmentTaskRun?.canImproveIncompleteSpecification == true, improvementSequenceStatus == "Completed" {
-                return "Routines finished · specification incomplete"
-            }
             if buildActivityWarning == true, taskOutcome == nil || taskOutcome == .complete {
                 return Self.activityWarningStatus
             }
-            return taskOutcome?.label ?? "Sequence finished"
+            return taskDeliveryLabel ?? "Sequence finished"
         }
-        if buildStatus == "Paused", let outcome = taskOutcome, outcome != .complete { return outcome.label }
+        if buildStatus == "Paused", let outcome = taskOutcome, outcome != .complete { return taskDeliveryLabel ?? outcome.label }
         return buildStatus
+    }
+
+    /// The broad workbook remains an active development target after a partial result.
+    var hasSpecificationWorkRemaining: Bool {
+        guard let run = developmentTaskRun else { return false }
+        return run.brief == nil && taskOutcome == .incomplete
+    }
+
+    var hasProgressRemaining: Bool { taskOutcome == .incomplete && developmentTaskRun?.observedWork == true }
+
+    var taskDeliveryLabel: String? {
+        taskOutcome?.presentationLabel(specification: developmentTaskRun.map { $0.brief == nil } ?? false,
+                                       observedWork: developmentTaskRun?.observedWork == true)
     }
 
     /// A task still in the queue must resume through its saved approval and dispatch checks.
     var canRetryDevelopmentTask: Bool {
         guard let taskOutcome, taskOutcome != .complete else { return false }
         if let run = developmentTaskRun {
+            if hasSpecificationWorkRemaining { return false }
+            if !run.linkedWorkItemIDs.isEmpty {
+                let linked = (improvementWorkItems ?? []).filter { run.linkedWorkItemIDs.contains($0.id) }
+                let open = linked.filter { item in
+                    [.suggested, .pending, .blocked].contains(item.status) && productTestFindings?.contains(where: { $0.id == item.id && $0.resolved }) != true
+                }
+                guard linked.count == run.linkedWorkItemIDs.count, !open.isEmpty,
+                      linked.allSatisfy({ [.suggested, .pending, .blocked, .completed].contains($0.status) }) else { return false }
+            }
             guard let queuedID = run.queuedTaskID else { return true }
             return run.turnID != nil && developmentQueue?.contains { $0.id == queuedID } != true
         }
@@ -1360,7 +1449,7 @@ struct Project: Codable, Identifiable {
         let linked = developmentTaskRun?.linkedWorkItemIDs ?? []
         if linked.count > 1, reported == .complete {
             let results = RecommendationBatch.results(in: summary)
-            let declarationCount = summary.split(whereSeparator: \.isNewline).count { $0.hasPrefix(RecommendationBatch.resultPrefix) }
+            let declarationCount = MarkdownBlocks.unfencedLines(summary).count { $0.line.hasPrefix(RecommendationBatch.resultPrefix) }
             if declarationCount != linked.count || !linked.allSatisfy({ results[$0]?.outcome == .complete }) {
                 reported = .unconfirmed
             }
@@ -1414,11 +1503,13 @@ struct Project: Codable, Identifiable {
 
     /// Hide protocol markers in the narrative while presenting each recommendation in its own card.
     static func readableDevelopmentReport(_ summary: String) -> String {
-        ImprovementWorkItem.removingSuggestionRecords(ActivityText.agentNarrative(summary)).split(separator: "\n", omittingEmptySubsequences: false)
-            .filter {
-                !$0.hasPrefix("Blueprint routine result: ") && !$0.hasPrefix(DevelopmentTaskOutcome.reportPrefix) && !$0.hasPrefix(WorkbookCoverage.reportPrefix) && !$0.hasPrefix(RecommendationBatch.resultPrefix)
-            }
-            .map { line in
+        let narrative = ImprovementWorkItem.removingSuggestionRecords(ActivityText.agentNarrative(summary))
+        let eligible = Set(MarkdownBlocks.unfencedLines(narrative).map(\.offset))
+        return narrative.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated()
+            .compactMap { offset, line -> String? in
+                guard eligible.contains(offset) else { return String(line) }
+                guard !line.hasPrefix("Blueprint routine result: "), !line.hasPrefix(DevelopmentTaskOutcome.reportPrefix),
+                      !line.hasPrefix(WorkbookCoverage.reportPrefix), !line.hasPrefix(RecommendationBatch.resultPrefix) else { return nil }
                 let prefix = "Blueprint work item: "
                 guard line.hasPrefix(prefix) else { return String(line) }
                 let fields = line.dropFirst(prefix.count).split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
@@ -1460,9 +1551,30 @@ struct Project: Codable, Identifiable {
         newProject = false
     }
 
+    /// Place locally observed routine duration before the agent's report so it survives preview truncation and history recovery.
+    private static func routineTimingSection(_ timing: String?) -> String {
+        timing.map { "**Recorded routine duration**\n\n" + $0 + "\n\n" } ?? ""
+    }
+
+    /// Keep final routine timing on its own confirmed report after later builds clear the live sequence.
+    mutating func recordRoutineTiming(turnID: String, timing: String) {
+        guard let index = messages.lastIndex(where: { $0.developmentTurnID == turnID && $0.productTestUpdate != true }),
+              let outcome = messages[index].developmentOutcome,
+              let boundary = outcome.range(of: "\n\n"), messages[index].text.hasPrefix(outcome) else { return }
+        let prior = Self.routineTimingSection(messages[index].developmentRoutineTiming)
+        var narrative = outcome[boundary.upperBound...]
+        if !prior.isEmpty, narrative.hasPrefix(prior) { narrative = narrative.dropFirst(prior.count) }
+        let updated = String(outcome[..<boundary.upperBound]) + Self.routineTimingSection(timing) + narrative
+        messages[index].text = updated + messages[index].text.dropFirst(outcome.count)
+        messages[index].developmentOutcome = updated
+        messages[index].developmentRoutineTiming = timing
+    }
+
     /// Save or reconcile a development result once per server turn, while preserving any pending chat request.
     mutating func recordDevelopmentUpdate(turnID: String, title: String, state: String, summary: String, scope: String? = nil, historyRecovered: Bool = true, taskOutcome: DevelopmentTaskOutcome? = nil, progress: DevelopmentProgress? = nil, endReason: String? = nil, activityWarning: Bool = false) {
         let description = Self.readableDevelopmentReport(summary)
+        let recordedTiming = messages.last(where: { $0.developmentTurnID == turnID })?.developmentRoutineTiming
+        let timingSection = Self.routineTimingSection(recordedTiming)
         let suggestions = (improvementWorkItems ?? []).filter { $0.suggestion?.sourceTurns.first == turnID }.prefix(3)
         let nextSteps = suggestions.isEmpty ? "" : "\n\n**Suggested next steps**\n" + suggestions.map { "- \($0.title)" }.joined(separator: "\n")
         let report = description.isEmpty ? "No agent completion report was recovered." : description
@@ -1471,24 +1583,32 @@ struct Project: Codable, Identifiable {
         if taskOutcome == .unconfirmed, developmentTaskRun?.outcome == .complete, developmentTaskRun?.observedWork != true {
             availability += "\n\nThe agent declared completion, but no successful work activity was recorded for the task turn."
         } else if taskOutcome != nil, developmentTaskRun?.turnID == turnID, developmentTaskRun?.endedWithoutObservedWork == true {
-            availability += "\n\nNo successful work activity was recorded. Retry the original task in a fresh development session."
+            availability += hasSpecificationWorkRemaining
+                ? "\n\nNo successful work activity was recorded. Review the result before continuing from the current specification."
+                : "\n\nNo successful work activity was recorded. Retry the original task in a fresh development session."
         }
         if let coverage = workbookCoverage, coverage.turnID == turnID {
             availability += "\n\n" + coverage.summary
         }
         let status = taskOutcome.map { "turn \(state) · " + $0.label } ?? state
         let diagnostic = endReason.map { "\n\nDevelopment end reason: " + $0 } ?? ""
-        let outcome = "**\(title)** · \(status)\n\n" + report + availability + diagnostic + nextSteps
-        var update = Message(role: "development", text: outcome + requested, developmentTurnID: turnID, developmentOutcome: outcome)
+        let outcome = "**\(title)** · \(status)\n\n" + timingSection + report + availability + diagnostic + nextSteps
+        var update = Message(role: "development", text: outcome + requested, developmentTurnID: turnID, developmentOutcome: outcome, developmentRoutineTiming: recordedTiming)
+        if let task = developmentTaskRun, task.turnID == turnID {
+            update.developmentSpecificationBuild = task.brief == nil
+            update.developmentObservedWork = task.observedWork
+        }
         if activityWarning { update.developmentActivityWarning = true }
         if let progress, progress.hasContent { update.id = progress.id; update.developmentProgress = progress }
         if let index = messages.lastIndex(where: { $0.developmentTurnID == turnID }) {
+            if let specification = update.developmentSpecificationBuild { messages[index].developmentSpecificationBuild = specification }
+            if let observed = update.developmentObservedWork { messages[index].developmentObservedWork = observed }
             if let progress, progress.hasContent { messages[index].developmentProgress = progress }
             if activityWarning { messages[index].developmentActivityWarning = true }
             // Recovery can supply a previously missing report; preserve the original timestamp and title.
             if taskOutcome != nil, let existing = messages[index].developmentOutcome,
                let titleEnd = existing.range(of: "** · "), messages[index].text.hasPrefix(existing) {
-                let recovered = String(existing[..<titleEnd.upperBound]) + status + "\n\n" + report + availability + diagnostic + nextSteps
+                let recovered = String(existing[..<titleEnd.upperBound]) + status + "\n\n" + timingSection + report + availability + diagnostic + nextSteps
                 if recovered != existing {
                     messages[index].text = recovered + messages[index].text.dropFirst(existing.count)
                     messages[index].developmentOutcome = recovered
@@ -1576,10 +1696,12 @@ struct Project: Codable, Identifiable {
         if buildSubmissionPending == true, buildTurnID != turn, var coverage = pendingWorkbookCoverage {
             coverage.turnID = turn
             workbookCoverage = coverage
+            workbookStatusPendingTurnID = nil
         }
         // A summary belongs to its confirmed turn and must not survive a new turn identity.
         if buildTurnID != turn { buildSummary = nil }
         buildTurnID = turn
+        routineCompactionTurnID = nil
         clearBuildSubmissionIntent()
         BuildHistory.retainLatestTurnIdentities(in: &self)
     }
@@ -2098,28 +2220,18 @@ struct ImprovementTiming {
         return Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
     }
 
-    /// Interpret only an explicit terminal marker, allowing a trailing runtime citation footer.
+    /// Interpret only an explicit terminal marker outside code and before a valid citation footer.
     static func marker(in summary: String) -> String? {
-        marker(on: reportLines(in: summary).last)
+        let report = MarkdownBlocks.withoutRuntimeCitationFooter(summary)
+        let lines = report.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        guard let final = lines.lastIndex(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+              MarkdownBlocks.unfencedLines(report).contains(where: { $0.offset == final }) else { return nil }
+        return marker(on: lines[final])
     }
 
     /// Keep runtime memory citations out of the terminal marker and the progress evidence.
-    private static func reportLines(in summary: String) -> ArraySlice<Substring> {
-        let lines = summary.trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: \.isNewline)
-        guard lines.last == "</oai-mem-citation>",
-              let footer = lines.lastIndex(of: "<oai-mem-citation>"),
-              lines[footer...].count >= 6,
-              lines[footer + 1] == "<citation_entries>",
-              let entriesEnd = lines[footer...].firstIndex(of: "</citation_entries>"),
-              lines[entriesEnd + 1] == "<rollout_ids>",
-              lines[lines.count - 2] == "</rollout_ids>",
-              lines[entriesEnd + 2..<(lines.count - 2)].allSatisfy({ UUID(uuidString: String($0)) != nil }) else {
-            return lines[...]
-        }
-        let reportEnd = lines[..<footer].lastIndex {
-            !$0.trimmingCharacters(in: .whitespaces).isEmpty
-        }
-        return reportEnd.map { lines[...$0] } ?? lines[..<0]
+    private static func reportLines(in summary: String) -> [Substring] {
+        MarkdownBlocks.withoutRuntimeCitationFooter(summary).trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: \.isNewline)
     }
 
     /// Recognize the supported values only on the terminal report line.
@@ -2135,7 +2247,7 @@ struct ImprovementTiming {
     /// Identify weak or exhausted progress so the scheduler can change approach before the minimum.
     mutating func stopReason(summary: String, evidence: ImprovementTurnEvidence) -> String? {
         let report = Self.reportLines(in: summary)
-        let marker = Self.marker(on: report.last)
+        let marker = Self.marker(in: summary)
         if marker == "exhausted" { return "Agent reported useful in-scope work exhausted" }
         // A review-only pass can produce useful findings without touching files, but must report progress
         // and have completed an action. Failed tools, delegation alone and unreported read-only work are insufficient.
@@ -2218,17 +2330,33 @@ struct WorkbookCoverage: Codable, Equatable {
         }
     }
 
+    struct Criterion: Codable, Equatable, Identifiable {
+        let id: String
+        let status: Status
+        let evidence: String
+    }
+
     struct Entry: Codable, Equatable, Identifiable {
         var id: String { path }
         let path: String
         let hash: String
         var status: Status?
         var detail: String?
+        var addedAtCompletion: Bool?
+        var requiredCriterionIDs: [String]?
+        var criteria: [Criterion]?
+
+        var needsFollowUp: Bool { status == nil || status == .remaining || status == .review }
+        var openCriteria: [Criterion] { (criteria ?? []).filter { $0.status == .remaining || $0.status == .review } }
+        var followUpRequest: String { "Workbook follow-up: \(path)" }
     }
 
     private struct Record {
         let status: Status
         let detail: String
+        let hash: String?
+        let invalidHash: Bool
+        let criteria: [Criterion]?
     }
 
     static let reportPrefix = "Blueprint workbook: "
@@ -2236,12 +2364,87 @@ struct WorkbookCoverage: Codable, Equatable {
     var turnID: String?
     var entries: [Entry]
     var terminal: String?
+    var finalInventory: [String: String]?
+    var finalRevision: String?
+    var finalInventoryIssue: String?
 
-    init(artifacts: [Artifact], revision: String) {
+    init(artifacts: [Artifact], revision: String, priorCoverage: WorkbookCoverage? = nil) {
         self.revision = revision
+        let previous = Dictionary(uniqueKeysWithValues: (priorCoverage?.entries ?? []).map { ($0.path, $0) })
         entries = artifacts.filter { $0.isMarkdown }.compactMap { artifact in
-            artifact.hash.map { Entry(path: artifact.path, hash: $0) }
+            guard let hash = artifact.hash else { return nil }
+            let activeIDs = Set(Self.namedCriteria(artifact, includeCompleted: true) ?? [])
+            let priorIDs = Set(previous[artifact.path]?.requiredCriterionIDs ?? []).intersection(activeIDs)
+            let required = priorIDs.union(Self.namedOpenCriteria(artifact) ?? [])
+            return Entry(path: artifact.path, hash: hash, requiredCriterionIDs: required.isEmpty ? nil : required.sorted())
         }.sorted { $0.path < $1.path }
+    }
+
+    /// Retain the completion inventory alongside the original submitted paths and fingerprints.
+    mutating func reconcileInventory(artifacts: [Artifact], revision: String, issue: String?) {
+        finalInventoryIssue = issue
+        guard issue == nil else { return }
+        let current = Dictionary(uniqueKeysWithValues: artifacts.filter { $0.isMarkdown }.compactMap { artifact in
+            artifact.hash.map { (artifact.path, $0) }
+        })
+        finalInventory = current
+        finalRevision = revision
+        let submitted = Set(entries.map(\.path))
+        for path in current.keys.sorted() where !submitted.contains(path) {
+            if let hash = current[path] { entries.append(Entry(path: path, hash: hash, addedAtCompletion: true)) }
+        }
+        let documents = Dictionary(uniqueKeysWithValues: artifacts.filter { $0.isMarkdown }.map { ($0.path, $0) })
+        for index in entries.indices {
+            guard let document = documents[entries[index].path] else { continue }
+            let required = Set(entries[index].requiredCriterionIDs ?? []).union(Self.namedOpenCriteria(document) ?? [])
+            entries[index].requiredCriterionIDs = required.isEmpty ? nil : required.sorted()
+        }
+        entries.sort { $0.path < $1.path }
+    }
+
+    /// Recognise explicit open acceptance IDs such as **REQ-01: ...** in actual Markdown task rows.
+    private static func namedOpenCriteria(_ document: Artifact) -> [String]? {
+        namedCriteria(document, includeCompleted: false)
+    }
+
+    /// Include checked rows only when carrying forward previously tracked active criteria.
+    private static func namedCriteria(_ document: Artifact, includeCompleted: Bool) -> [String]? {
+        guard document.text.contains("[ ] **") || (includeCompleted && document.text.lowercased().contains("[x] **")) else { return nil }
+        let activeBlocks = ProductTestReport.requirementSections(in: document).flatMap(\.blocks)
+        let rows = activeBlocks.flatMap { MarkdownBlocks.listItems($0) }
+        let ids = Set(rows.compactMap { item -> String? in
+            guard item.taskCompleted == false || (includeCompleted && item.taskCompleted == true),
+                  item.text.hasPrefix("**"), let colon = item.text.firstIndex(of: ":") else { return nil }
+            let id = String(item.text[item.text.index(item.text.startIndex, offsetBy: 2)..<colon])
+            guard id.range(of: #"^[A-Za-z][A-Za-z0-9_-]*-[0-9]+$"#, options: .regularExpression) != nil else { return nil }
+            return id
+        })
+        return ids.isEmpty ? nil : ids.sorted()
+    }
+
+    /// Resolve a reported acceptance ID to its current confirmed requirement text.
+    static func criterionTitle(_ id: String, in document: Artifact) -> String? {
+        let prefix = "**\(id):"
+        return ProductTestReport.requirementSections(in: document).flatMap(\.blocks)
+            .flatMap { MarkdownBlocks.listItems($0) }
+            .first { $0.taskCompleted != nil && $0.text.hasPrefix(prefix) }
+            .map { String($0.text.dropFirst(prefix.count)).replacingOccurrences(of: "**", with: "").trimmingCharacters(in: .whitespaces) }
+    }
+
+    /// Require distinct, evidenced criterion declarations when the report includes a structured checklist.
+    private static func parseCriteria(_ raw: Any?) -> [Criterion]? {
+        guard let raw else { return [] }
+        guard let fields = raw as? [[String: Any]], fields.count <= 256 else { return nil }
+        var seen = Set<String>()
+        var criteria: [Criterion] = []
+        for field in fields {
+            guard let id = field["id"] as? String, !id.isEmpty, id.utf8.count <= 240, seen.insert(id).inserted,
+                  let result = field["status"] as? String, let status = Status(rawValue: result),
+                  let evidence = field["evidence"] as? String,
+                  !evidence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            criteria.append(Criterion(id: id, status: status, evidence: PlannerContext.bounded(evidence, bytes: 800)))
+        }
+        return criteria
     }
 
     /// Record at most one valid, specific declaration for each submitted document.
@@ -2254,9 +2457,9 @@ struct WorkbookCoverage: Codable, Equatable {
         var records: [String: Record] = [:]
         var seen: Set<String> = []
         var duplicates: Set<String> = []
-        for line in summary.split(whereSeparator: \.isNewline) {
+        for (_, line) in MarkdownBlocks.unfencedLines(summary) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard trimmed.hasPrefix(Self.reportPrefix),
+            guard line.hasPrefix(Self.reportPrefix),
                   let fields = (try? JSONSerialization.jsonObject(with: Data(trimmed.dropFirst(Self.reportPrefix.count).utf8))) as? [String: Any],
                   let path = fields["path"] as? String else { continue }
             // Count every attributable declaration before validating its result.
@@ -2264,23 +2467,75 @@ struct WorkbookCoverage: Codable, Equatable {
             guard let rawStatus = fields["status"] as? String, let status = Status(rawValue: rawStatus),
                   let detail = fields["detail"] as? String,
                   !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            records[path] = Record(status: status, detail: detail)
+            let criteria = Self.parseCriteria(fields["criteria"])
+            let hash = fields["hash"] as? String
+            let sha256 = fields["sha256"] as? String
+            // Managed agents can use the digest's explicit name. Conflicting declarations cannot confirm a revision.
+            let invalidFingerprint = (fields["hash"] != nil && hash == nil) || (fields["sha256"] != nil && sha256 == nil)
+            let conflictingFingerprint = hash != nil && sha256 != nil && hash != sha256
+            let fingerprint = invalidFingerprint || conflictingFingerprint ? nil : hash ?? sha256
+            records[path] = Record(status: status, detail: detail, hash: fingerprint, invalidHash: invalidFingerprint || conflictingFingerprint, criteria: criteria)
         }
         for index in entries.indices {
             let path = entries[index].path
             let record = duplicates.contains(path) ? nil : records[path]
             entries[index].status = record?.status
             entries[index].detail = record.map { PlannerContext.bounded($0.detail, bytes: 1200) }
+            var criteria = record?.criteria ?? []
+            for id in entries[index].requiredCriterionIDs ?? [] {
+                if let offset = criteria.firstIndex(where: { $0.id == id }) {
+                    if criteria[offset].status == .reference {
+                        criteria[offset] = Criterion(id: id, status: .review, evidence: "An open named acceptance criterion needs its own implementation and verification result.")
+                    }
+                } else {
+                    criteria.append(Criterion(id: id, status: .review, evidence: "No specific acceptance result was reported."))
+                }
+            }
+            entries[index].criteria = criteria.isEmpty ? nil : criteria
+            if record != nil, record?.criteria == nil {
+                entries[index].status = .review
+                entries[index].detail = "Criterion declarations are invalid or conflicting and require review."
+            } else if record?.invalidHash == true, entries[index].status == .verified || entries[index].status == .reference {
+                entries[index].status = .review
+                entries[index].detail = "Conflicting or invalid fingerprint declarations require review."
+            } else if entries[index].status == .verified || entries[index].status == .reference {
+                if criteria.contains(where: { $0.status == .remaining }) { entries[index].status = .remaining }
+                else if criteria.contains(where: { $0.status == .review }) { entries[index].status = .review }
+            }
+            if let inventory = finalInventory {
+                guard let currentHash = inventory[path] else {
+                    entries[index].status = .review
+                    entries[index].detail = "Document removed during development; reconcile its enduring requirements before marking delivery complete."
+                    continue
+                }
+                let changed = entries[index].addedAtCompletion == true || entries[index].hash != currentHash
+                if let record, [.verified, .reference].contains(record.status),
+                   (changed || record.hash != nil) && record.hash != currentHash {
+                    entries[index].status = .review
+                    let reason = changed ? "Document was added or changed during development; its final fingerprint was not verified. " :
+                        "The reported fingerprint differs from the observed document. "
+                    entries[index].detail = reason + PlannerContext.bounded(record.detail, bytes: 1000)
+                }
+            }
         }
     }
 
     /// Counts describe the submitted inventory; changed documents need fresh review.
     var reportedCount: Int { entries.filter { $0.status != nil }.count }
-    var outstandingCount: Int { entries.filter { $0.status == nil || $0.status == .remaining || $0.status == .review }.count }
+    var outstandingCount: Int { entries.filter(\.needsFollowUp).count }
+    var outstandingCriterionCount: Int {
+        let criteria: [Criterion] = entries.flatMap { $0.criteria ?? [] }
+        return criteria.filter { $0.status == Status.remaining || $0.status == Status.review }.count
+    }
+    var hasOutstandingWork: Bool { outstandingCount > 0 || finalInventoryIssue != nil }
 
     var summary: String {
-        "Workbook coverage: \(reportedCount) of \(entries.count) submitted documents reported. " +
-            (outstandingCount == 1 ? "1 document requires further work or review." : "\(outstandingCount) documents require further work or review.")
+        let added = entries.filter { $0.addedAtCompletion == true }.count
+        let inventory = added == 0 ? "submitted documents" : "documents (\(added) added during development)"
+        return "Workbook coverage: \(reportedCount) of \(entries.count) \(inventory) reported. " +
+            (outstandingCount == 1 ? "1 document requires further work or review." : "\(outstandingCount) documents require further work or review.") +
+            (outstandingCriterionCount == 0 ? "" : " \(outstandingCriterionCount) individual acceptance criteria remain open.") +
+            (finalInventoryIssue.map { " Final inventory needs review: " + $0 } ?? "")
     }
 
     /// Keep unresolved documents in the next planning context ahead of long historical reports.
@@ -2294,12 +2549,12 @@ struct WorkbookCoverage: Codable, Equatable {
     /// A successful server turn cannot establish a complete delivery when plans remain unaccounted for.
     var deliveryOutcome: DevelopmentTaskOutcome {
         guard terminal == "completed", reportedCount > 0 else { return .unconfirmed }
-        return outstandingCount == 0 ? .complete : .incomplete
+        return hasOutstandingWork ? .incomplete : .complete
     }
 
     /// Identify new, changed and removed Markdown documents independently of design snapshots.
     func changedPaths(in artifacts: [Artifact]) -> [String] {
-        let previous = Dictionary(uniqueKeysWithValues: entries.map { ($0.path, $0.hash) })
+        let previous = finalInventory ?? Dictionary(uniqueKeysWithValues: entries.map { ($0.path, $0.hash) })
         let current = Dictionary(uniqueKeysWithValues: artifacts.filter { $0.isMarkdown }.compactMap { artifact in
             artifact.hash.map { (artifact.path, $0) }
         })
@@ -2307,7 +2562,7 @@ struct WorkbookCoverage: Codable, Equatable {
     }
 
     /// Give the model an explicit, revision-bound inventory and request an auditable coverage record.
-    static func instruction(_ artifacts: [Artifact], supportingFiles: [WorkbookSupportingFile] = []) -> String {
+    static func instruction(_ artifacts: [Artifact], supportingFiles: [WorkbookSupportingFile] = [], priorCoverage: WorkbookCoverage? = nil) -> String {
         let paths = artifacts.filter { $0.isMarkdown }.map(\.path).sorted()
         let others = artifacts.count - paths.count + supportingFiles.count
         let encoder = JSONEncoder()
@@ -2323,6 +2578,13 @@ struct WorkbookCoverage: Codable, Equatable {
         let statusInstruction = statusFile.map { WorkbookStatusDocument.isManaged($0.text) } == false
             ? "workbook-status.md contains external or user-authored content. Review it explicitly and preserve it for user review."
             : ".blueprint/workbook-status.md is reserved for Blueprint's managed coverage record. Read it as attributed status context when present and preserve it unchanged. Blueprint refreshes it after the sequence."
+        let carriedCriteria = WorkbookCoverage(artifacts: artifacts, revision: "", priorCoverage: priorCoverage).entries.compactMap { entry -> String? in
+            guard let ids = entry.requiredCriterionIDs, !ids.isEmpty else { return nil }
+            return entry.path + ": " + ids.joined(separator: ", ")
+        }.joined(separator: "\n")
+        let carriedInstruction = carriedCriteria.isEmpty ? "" : "\nRequired named criteria (including previously tracked checked rows):\n" +
+            PlannerContext.bounded(carriedCriteria, bytes: 8_000) +
+            "\nEach previously tracked ID still present in an active requirements section requires its own result. Reuse still-applicable verification evidence and report any actual regression or outstanding work."
         return """
         GENERAL SPECIFICATION COVERAGE
         The current scanned workbook contains \(paths.count) Markdown documents and \(others) supporting artifacts. Inventory every document, including unindexed and nested plans. Start at .blueprint/index.md when present, then inspect the exact contents of every Markdown document below or found by recursive enumeration. Classify confirmed requirements, active plans, partial deliveries, historical evidence, design decisions, deferred ideas and ambiguous proposals at section level. Only implement confirmed intent. Account for every active requirement against existing code and verification. If an item is ambiguous, unreadable, blocked or unfinished, report it explicitly and preserve it for later builds. Update the existing index, relevant requirements and status with specific results and outstanding checks; retain enduring requirements, designs, evidence and unfinished sections. Do not delete or retire documents through an ordinary build. Workbook coverage is separate from a successful compilation.
@@ -2331,8 +2593,11 @@ struct WorkbookCoverage: Codable, Equatable {
         Supporting reference paths (preserve and inspect relevant references):
         \(supporting)
         \(statusInstruction) Confirm outstanding work against the current documents and code. Treat .blueprint/test-findings.md as an attributed Test record. Implement only entries explicitly marked Outstanding confirmed work, and keep the managed document intact. Proposed, observation, dismissed and resolved entries do not authorize development; verify actual fixes through the Test retest lifecycle.
-        In the final report, include exactly one plain-text line for each submitted Markdown path, before the task/routine result marker, in this format:
+        Before the final report, enumerate the current workbook again. Include exactly one plain-text line for each submitted or newly discovered Markdown path, before the task/routine result marker. For added or edited files that are verified or reference, compute the lowercase SHA-256 of the exact final file bytes after the last edit (for example using shasum -a 256). Include it in the hash field; sha256 is an equivalent spelling, and conflicting values require review. A removed file requires review. Use this format:
         Blueprint workbook: {"path":".blueprint/example.md","status":"remaining","detail":"Specific sections inspected, delivered and verified, and outstanding work or uncertainty."}
+        For a changed verified or reference document, include "hash":"<64 lowercase hexadecimal characters from the final file>".
+        Include a criteria array for active requirements in mixed documents, with one object per acceptance criterion: {"id":"REQ-01","status":"remaining","evidence":"Exact missing implementation or observed verification."}. For named open Markdown checklist rows in explicitly confirmed requirements sections, such as - [ ] **REQ-01: Title**, use the exact ID; every such ID requires its own result, including when the document is updated to checked during development. Use stable section/criterion names for prose requirements. Preserve still-applicable prior evidence and explicitly identify unresolved checks. A verified or reference document cannot override an unresolved criterion.
+        \(carriedInstruction)
         Status must be one of reference (context, decisions, historical or deferred material reviewed), verified (all in-scope active requirements satisfied with concrete supporting evidence), remaining (any active requirements or checks outstanding), or review (ambiguous or unreadable). For mixed documents choose remaining or review if any in-scope requirement is unresolved. These are attributed agent reports; do not claim evidence you did not obtain. Include concrete check results and references in detail. A missing or conflicting entry leaves coverage unresolved.
         """
     }
@@ -2360,15 +2625,18 @@ enum WorkbookStatusDocument {
             let rows = entries.map { entry in
                 let relative = String(entry.path.dropFirst(".blueprint/".count))
                 let label = escaped(relative)
+                let destination = entry.status == .verified || entry.status == .reference ? nil : link(for: entry.path, in: coverage)
+                let title = destination.map { "[\(label)](\($0))" } ?? label
                 let detail = escaped(entry.detail ?? "The agent has not supplied a coverage result for this document.")
-                return "- \(label) · \(entry.status?.title ?? "Not reported")\n  \(detail)"
+                let criteria = (entry.criteria ?? []).map { "  - \(escaped($0.id)) · \($0.status.title): \(escaped($0.evidence))" }
+                return (["- \(title) · \(entry.status?.title ?? "Not reported")", "  \(detail)"] + criteria).joined(separator: "\n")
             }
             return "## \(title)\n\n" + (rows.isEmpty ? empty : rows.joined(separator: "\n")) + "\n"
         }
         let body = """
         # Workbook build coverage
 
-        Last completed general specification turn, submitted revision `\(coverage.revision)`. Results are agent-reported. Confirm them against the actual requirements, code and verification evidence. Paths refer to the submitted files. Durable requirements remain in the current workbook.
+        Last completed general specification turn, submitted revision `\(coverage.revision)`. Results are agent-reported. Confirm them against the actual requirements, code and verification evidence. Paths include submitted files and any documents discovered during completion. Final observed revision: \(coverage.finalRevision ?? "unavailable or historical"). Durable requirements remain in the current workbook.
 
         \(coverage.summary) The coverage record is listed only if it requires further work or review.
 
@@ -2378,6 +2646,15 @@ enum WorkbookStatusDocument {
 
         """
         return marker + digest(body) + " -->\n" + body
+    }
+
+    /// Link to actionable requirements while keeping historical delivery paths as text.
+    private static func link(for artifactPath: String, in coverage: WorkbookCoverage) -> String? {
+        guard artifactPath != path, WorkbookReviewProposal.permitsEdit(artifactPath),
+              coverage.finalInventory.map({ $0[artifactPath] != nil }) ?? true else { return nil }
+        let relative = String(artifactPath.dropFirst(".blueprint/".count))
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~/"))
+        return relative.addingPercentEncoding(withAllowedCharacters: allowed)
     }
 
     /// Escape report text and file labels so they cannot introduce new Markdown instructions or links.

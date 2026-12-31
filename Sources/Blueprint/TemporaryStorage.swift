@@ -4,7 +4,7 @@ import Darwin
 /// Project-scoped disposable development data and explicitly reviewed older candidates.
 enum TemporaryStorage {
     static let root: URL = {
-        #if BLUEPRINT_WORKSPACE_FOCUSED
+        #if BLUEPRINT_WORKSPACE_FOCUSED || BLUEPRINT_TEMPORARY_STORAGE_TEST
         if let fixtureRoot = ProcessInfo.processInfo.environment["BLUEPRINT_TEST_SCRATCH_ROOT"] {
             return URL(fileURLWithPath: fixtureRoot, isDirectory: true)
         }
@@ -50,10 +50,10 @@ enum TemporaryStorage {
     }
 
     /// Discover managed folders and older project-name matches without traversing unrelated temporary data.
-    static func scan(project: UUID, projectRoot: String, name: String) -> Inventory {
+    static func scan(project: UUID, projectRoot: String, name: String) throws -> Inventory {
         let names = Set([name, URL(fileURLWithPath: projectRoot).lastPathComponent].map { $0.lowercased() })
         let prefix = "blueprint-scratch-\(project.uuidString.lowercased())-"
-        let urls = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        let urls = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
         let entries = urls.compactMap { url -> Entry? in
             let basename = url.lastPathComponent.lowercased()
             let managed = basename.hasPrefix(prefix) && UUID(uuidString: String(basename.dropFirst(prefix.count))) != nil
